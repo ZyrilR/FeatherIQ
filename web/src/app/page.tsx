@@ -54,9 +54,13 @@ export default function HomePage() {
         body: JSON.stringify({
           filename: videoFile.name,
           contentType: videoFile.type || "video/mp4",
+          fileSize: videoFile.size,
         }),
       });
-      if (!urlRes.ok) throw new Error("Failed to get upload URL");
+      if (!urlRes.ok) {
+        const errData = await urlRes.json().catch(() => ({}));
+        throw new Error(errData.error || "Failed to get upload URL");
+      }
       const { key, uploadUrl } = await urlRes.json();
 
       const putRes = await fetch(uploadUrl, {
