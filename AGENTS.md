@@ -26,5 +26,21 @@ Whenever you modify:
 - Database tables or columns (`db/schema.sql`)
 - API endpoints or payload shapes (`web/src/app/api/`)
 - The Vision AI pipeline inputs/outputs or model stack (`cv-worker/`)
+- Project milestones or feature completion status (Section 5 below)
 
 **Update this `AGENTS.md` (and `README.md` if setup steps change) in the same task** so project context never drifts from the code.
+
+## 5. Current Stage & Roadmap
+**Current Stage:** v1 end-to-end prototype complete and verified locally (Gitflow: `main` + `develop` on private GitHub repo `ZyrilR/FeatherIQ`).
+
+### Completed (v1)
+- [x] Next.js PWA (`web/`): video upload, 4-corner court calibrator, and live-polling match dashboard.
+- [x] Neon PostgreSQL (`production` branch): linked via `neon.ts`, schema applied (`players`, `matches`, `shots`, `analysis_jobs`).
+- [x] Cloudflare R2 (`featheriq-videos`): CORS configured, raw uploads auto-deleted after processing, `9.5 GiB` total / `250 MiB` per-file quota with `ContentLength`-signed presigned URLs.
+- [x] `cv-worker/`: local `.venv` + `--once` mode + `YOLO11n-pose` / `ByteTrack` / `MOG2` baseline + FFmpeg H.264 HUD + Gemini `gemini-3.5-flash-lite` (Interactions API) coaching verified end-to-end.
+
+### Next Up (v2)
+- [ ] **Vision AI & Low-Angle Support:** Upgrade `ShuttleTracker` from `MOG2` to **TrackNetV2/V3**, add court-polygon ROI masking to ignore spectators, and add an inner-line calibration preset for cropped/low-angle clips.
+- [ ] **Storage Hygiene:** Add Cloudflare R2 1-day lifecycle rule on `raw/` and a dashboard **Delete Match** action (removes `annotated/` video from R2 + Neon row).
+- [ ] **Auth:** Wire **Neon Auth (Better Auth)** to gate uploads and scope matches to `matches.player_id`.
+- [ ] **Production Deploy:** Deploy `web/` to Vercel (add Vercel origin to R2 CORS) and verify `cv-worker/FeatherIQ_Colab_Worker.ipynb` on Google Colab T4 GPU.
