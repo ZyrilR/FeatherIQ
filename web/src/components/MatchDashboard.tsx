@@ -1,0 +1,232 @@
+"use client";
+
+import React, { useEffect, useState } from "react";
+import { Activity, Award, Flame, Gauge, Loader2, Target } from "lucide-react";
+
+interface ShotRow {
+  id: string;
+  shot_number: number;
+  player_label: string;
+  shot_type: string;
+  speed_kmh: number;
+  speed_mph: number;
+  quality_score: number;
+  timestamp_sec: number;
+  is_unforced_error: boolean;
+}
+
+interface MatchRecord {
+  id: string;
+  title: string;
+  match_format: string;
+  target_player_label: string;
+  status: "queued" | "processing" | "completed" | "failed";
+  fps?: number;
+  speed_confidence?: string;
+  error_message?: string;
+  summary_stats?: {
+    total_shots?: number;
+    max_speed_kmh?: number;
+    avg_quality_score?: number;
+    distance_covered_ft?: Record<string, number>;
+  };
+  coaching_feedback?: {
+    summary?: string;
+    strengths?: string[];
+    lacking?: string[];
+    drills?: string[];
+  };
+}
+
+export default function MatchDashboard({ matchId }: { matchId: string }) {
+  const [match, setMatch] = useState<MatchRecord | null>(null);
+  const [shots, setShots] = useState<ShotRow[]>([]);
+  const [videoUrl, setVideoUrl] = useState<string | null>(null);
+
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let active = true;
+
+    const load = async () => {
+      const res = await fetch(`/api/matches/${matchId}`);
+      if (!res.ok) return;
+      const data = await res.json();
+      if (!active) return;
+
+      setMatch(data.match);
+      setShots(data.shots || []);
+      setVideoUrl(data.annotatedVideoUrl || null);
+
+      if (data.match.status === "queued" || data.match.status === "processing") {
+        timer = setTimeout(load, 4000);
+      }
+    };
+
+    load();
+    return () => {
+      active = false;
+      if (timer) clearTimeout(timer);
+    };
+  }, [matchId]);
+
+  if (!match) {
+    return (
+      <div className="flex items-center gap-2 rounded-2xl border border-slate-800 bg-slate-900/60 p-8 text-slate-400">
+        <Loader2 className="h-5 w-5 animate-spin text-sky-400" />
+        Loading match analytics...
+      </div>
+    );
+  }
+
+  if (match.status === "queued" || match.status === "processing") {
+    return (
+      <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-8 text-center">
+        <Loader2 className="mx-auto h-8 w-8 animate-spin text-sky-400" />
+        <h3 className="mt-4 text-lg font-semibold text-white">
+          {match.status === "queued"
+            ? "Waiting for Google Colab Vision AI Worker..."
+            : "Analyzing Shuttle Speed, Footwork & Shot Quality..."}
+        </h3>
+        <p className="mt-1 text-sm text-slate-400">
+          Make sure your Google Colab notebook cell is running. This page updates automatically.
+        </p>
+      </div>
+    );
+  }
+
+  if (match.status === "failed") {
+    return (
+      <div className="rounded-2xl border border-rose-500/40 bg-rose-950/20 p-6 text-rose-200">
+        <h3 className="font-semibold">Analysis Failed</h3>
+        <p className="mt-1 text-sm text-rose-300">{match.error_message || "Unknown error."}</p>
+      </div>
+    );
+  }
+
+  const stats = match.summary_stats || {};
+  const feedback = match.coaching_feedback || {};
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 className="text-xl font-bold text-white">{match.title}</h2>
+          <p className="text-xs text-slate-400">
+            {match.match_format.toUpperCase()} · Claimed Player: {match.target_player_label} ·{" "}
+            {match.fps || 30} FPS ({match.speed_confidence || "estimated"} speed confidence)
+          </p>
+        </div>
+      </div>
+
+      {videoUrl && (
+        <div className="overflow-hidden rounded-2xl border border-slate-800 bg-black">
+          <video src={videoUrl} controls className="max-h-[480px] w-full" />
+        </div>
+      )}
+
+      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+        <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
+          <div className="flex items-center gap-2 text-xs text-slate-400">
+            <Gauge className="h-4 w-4 text-sky-400" /> Peak Shuttle Speed
+          </div>
+          <div className="mt-2 text-2xl font-bold text-white">
+            {stats.max_speed_kmh ? `${Math.round(stats.max_speed_kmh)} km/h` : "--"}
+          </div>
+        </div>
+        <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
+          <div className="flex items-center gap-2 text-xs text-slate-400">
+            <Award className="h-4 w-4 text-emerald-400" /> Avg Shot Quality
+          </div>
+          <div className="mt-2 text-2xl font-bold text-white">
+            {stats.avg_quality_score ?? "--"} / 10
+          </div>
+        </div>
+        <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
+          <div className="flex items-center gap-2 text-xs text-slate-400">
+            <Activity className="h-4 w-4 text-amber-400" /> Total Shots
+          </div>
+          <div className="mt-2 text-2xl font-bold text-white">{stats.total_shots ?? shots.length}</div>
+        </div>
+        <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
+          <div className="flex items-center gap-2 text-xs text-slate-400">
+            <Flame className="h-4 w-4 text-fuchsia-400" /> Your Distance
+          </div>
+          <div className="mt-2 text-2xl font-bold text-white">
+            {stats.distance_covered_ft?.[match.target_player_label] ?? "--"} ft
+          </div>
+        </div>
+      </div>
+
+      {/* Gemini Coaching AI Panel */}
+      <div className="rounded-2xl border border-sky-500/30 bg-slate-900/80 p-6 space-y-4">
+        <div className="flex items-center gap-2 text-sky-400 font-semibold">
+          <Target className="h-5 w-5" />
+          Gemini AI Skill Assessment ({match.target_player_label})
+        </div>
+        {feedback.summary && <p className="text-sm text-slate-200">{feedback.summary}</p>}
+        <div className="grid gap-4 md:grid-cols-3">
+          <div>
+            <h4 className="text-xs font-semibold uppercase tracking-wider text-emerald-400">
+              Strengths
+            </h4>
+            <ul className="mt-2 space-y-1 text-sm text-slate-300 list-disc pl-4">
+              {(feedback.strengths || []).map((item, i) => (
+                <li key={i}>{item}</li>
+              ))}
+            </ul>
+          </div>
+          <div>
+            <h4 className="text-xs font-semibold uppercase tracking-wider text-rose-400">
+              What You&apos;re Lacking
+            </h4>
+            <ul className="mt-2 space-y-1 text-sm text-slate-300 list-disc pl-4">
+              {(feedback.lacking || []).map((item, i) => (
+                <li key={i}>{item}</li>
+              ))}
+            </ul>
+          </div>
+          <div>
+            <h4 className="text-xs font-semibold uppercase tracking-wider text-amber-400">
+              Recommended Drills
+            </h4>
+            <ul className="mt-2 space-y-1 text-sm text-slate-300 list-disc pl-4">
+              {(feedback.drills || []).map((item, i) => (
+                <li key={i}>{item}</li>
+              ))}
+            </ul>
+          </div>
+        </div>
+      </div>
+
+      {/* Shot-by-Shot Table */}
+      <div className="overflow-x-auto rounded-2xl border border-slate-800 bg-slate-900/60">
+        <table className="w-full text-left text-sm">
+          <thead className="border-b border-slate-800 text-xs uppercase text-slate-400">
+            <tr>
+              <th className="px-4 py-3">#</th>
+              <th className="px-4 py-3">Player</th>
+              <th className="px-4 py-3">Shot</th>
+              <th className="px-4 py-3">Speed</th>
+              <th className="px-4 py-3">Quality</th>
+              <th className="px-4 py-3">Time</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-slate-800/70 text-slate-200">
+            {shots.map((s) => (
+              <tr key={s.id}>
+                <td className="px-4 py-2.5">{s.shot_number}</td>
+                <td className="px-4 py-2.5 font-medium">{s.player_label}</td>
+                <td className="px-4 py-2.5">{s.shot_type}</td>
+                <td className="px-4 py-2.5">
+                  {Math.round(s.speed_kmh)} km/h ({Math.round(s.speed_mph)} mph)
+                </td>
+                <td className="px-4 py-2.5">{s.quality_score} / 10</td>
+                <td className="px-4 py-2.5 text-slate-400">{s.timestamp_sec}s</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}

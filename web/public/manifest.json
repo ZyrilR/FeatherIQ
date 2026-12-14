@@ -1,0 +1,21 @@
+{
+  "name": "FeatherIQ — Badminton Skill & Rally Analytics",
+  "short_name": "FeatherIQ",
+  "description": "AI-powered badminton match analysis, shuttle speed tracking, and skill assessment.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#090d16",
+  "theme_color": "#0ea5e9",
+  "icons": [
+    {
+      "src": "/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png"
+    },
+    {
+      "src": "/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png"
+    }
+  ]
+}
