@@ -1,5 +1,14 @@
-import { S3Client, PutObjectCommand, GetObjectCommand } from "@aws-sdk/client-s3";
+import {
+  S3Client,
+  PutObjectCommand,
+  GetObjectCommand,
+  ListObjectsV2Command,
+} from "@aws-sdk/client-s3";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
+
+// 9.5 GiB hard cap leaves a ~500 MiB safety buffer under Cloudflare R2's 10 GB free tier.
+export const MAX_BUCKET_BYTES = Math.floor(9.5 * 1024 * 1024 * 1024);
+export const MAX_SINGLE_UPLOAD_BYTES = 250 * 1024 * 1024; // 250 MiB per clip
 
 function getR2Client() {
   const accountId = process.env.R2_ACCOUNT_ID;
@@ -17,13 +26,40 @@ function getR2Client() {
   });
 }
 
-export async function createUploadPresignedUrl(key: string, contentType: string) {
+export async function getBucketUsageBytes(): Promise<number> {
+  const bucket = process.env.R2_BUCKET_NAME || "featheriq-videos";
+  const client = getR2Client();
+  let totalBytes = 0;
+  let continuationToken: string | undefined;
+
+  do {
+    const resp = await client.send(
+      new ListObjectsV2Command({
+        Bucket: bucket,
+        ContinuationToken: continuationToken,
+      })
+    );
+    for (const obj of resp.Contents ?? []) {
+      totalBytes += obj.Size ?? 0;
+    }
+    continuationToken = resp.IsTruncated ? resp.NextContinuationToken : undefined;
+  } while (continuationToken);
+
+  return totalBytes;
+}
+
+export async function createUploadPresignedUrl(
+  key: string,
+  contentType: string,
+  contentLength?: number
+) {
   const bucket = process.env.R2_BUCKET_NAME || "featheriq-videos";
   const client = getR2Client();
   const cmd = new PutObjectCommand({
     Bucket: bucket,
     Key: key,
     ContentType: contentType,
+    ...(typeof contentLength === "number" ? { ContentLength: contentLength } : {}),
   });
   return getSignedUrl(client, cmd, { expiresIn: 900 });
 }
