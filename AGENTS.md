@@ -9,8 +9,8 @@ Players upload a 15–90s video recorded from a **single stationary rear-court c
 ## 2. Architecture ($0/month Free-Tier Stack)
 - `web/` — **Next.js (App Router, TypeScript, Tailwind CSS)** Progressive Web App (hosted on Vercel).
 - `db/` — **Neon PostgreSQL** (`db/schema.sql`). Stores `players`, `matches`, `shots`, and `analysis_jobs`.
-- **Cloudflare R2** — Object storage (10 GB free) for `.mp4` videos only. **Raw uploads must be deleted after processing** to stay within the 10 GB limit.
-- `cv-worker/` — **Python + PyTorch + OpenCV + FFmpeg** running on **Google Colab** (GPU). Polls Neon `analysis_jobs`, downloads from R2, runs Vision AI (`pipeline.py`), calls **Google Gemini (`gemini-2.5-flash`)** for coaching feedback, and uploads the annotated `.mp4` back to R2.
+- **Cloudflare R2** — Object storage (10 GB free) for `.mp4` videos only. **Raw uploads must be deleted after processing** to stay within the 10 GB limit, and `POST /api/upload-url` requires `fileSize` to enforce a **9.5 GiB** total bucket cap (`507`) and **250 MiB** per-upload cap (`413`) with `ContentLength`-signed presigned URLs.
+- `cv-worker/` — **Python + PyTorch + OpenCV + FFmpeg** running on **Google Colab** (GPU). Polls Neon `analysis_jobs`, downloads from R2, runs Vision AI (`pipeline.py`), calls **Google Gemini (`gemini-3.5-flash-lite`)** for coaching feedback, and uploads the annotated `.mp4` back to R2.
 
 ## 3. Domain & Engineering Rules
 - **BWF Court Dimensions:** Standard court is `6.1m` wide × `13.4m` long. Homography maps the 4 normalized user-selected corners `[TL, TR, BR, BL]` to these exact meter coordinates.

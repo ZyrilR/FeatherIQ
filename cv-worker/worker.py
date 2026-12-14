@@ -7,6 +7,7 @@ deletes the raw upload to preserve free 10 GB storage, and marks the job complet
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import tempfile
@@ -20,7 +21,16 @@ from google import genai
 
 from pipeline import analyze_video
 
-load_dotenv()
+_BASE_DIR = Path(__file__).resolve().parent
+for _env_path in (
+    _BASE_DIR / ".env.local",
+    _BASE_DIR.parent / ".env.local",
+    _BASE_DIR / ".env",
+    _BASE_DIR.parent / ".env",
+):
+    if _env_path.exists():
+        load_dotenv(_env_path, override=False)
+load_dotenv(override=False)
 
 DATABASE_URL = os.environ["DATABASE_URL"]
 R2_BUCKET = os.environ["R2_BUCKET_NAME"]
@@ -35,6 +45,18 @@ s3 = boto3.client(
 )
 
 
+COACHING_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "summary": {"type": "string"},
+        "strengths": {"type": "array", "items": {"type": "string"}},
+        "lacking": {"type": "array", "items": {"type": "string"}},
+        "drills": {"type": "array", "items": {"type": "string"}},
+    },
+    "required": ["summary", "strengths", "lacking", "drills"],
+}
+
+
 def generate_coaching_feedback(
     target_player: str, summary: dict, shots: list[dict]
 ) -> dict:
@@ -47,7 +69,6 @@ def generate_coaching_feedback(
             "drills": [],
         }
 
-    client = genai.Client(api_key=GEMINI_API_KEY)
     player_shots = [s for s in shots if s["player_label"] == target_player]
     prompt = f"""
 You are an elite badminton coach analyzing a match clip for player {target_player}.
@@ -57,15 +78,27 @@ Return ONLY valid JSON with keys: "summary" (string), "strengths" (list of 2-3 s
 Match summary: {json.dumps(summary)}
 Player {target_player} shots: {json.dumps(player_shots[:60])}
 """
-    resp = client.models.generate_content(
-        model="gemini-2.5-flash",
-        contents=prompt,
-        config={"response_mime_type": "application/json"},
-    )
     try:
-        return json.loads(resp.text)
-    except Exception:
-        return {"summary": resp.text, "strengths": [], "lacking": [], "drills": []}
+        client = genai.Client(api_key=GEMINI_API_KEY)
+        interaction = client.interactions.create(
+            model="gemini-3.5-flash-lite",
+            input=prompt,
+            response_format={
+                "type": "text",
+                "mime_type": "application/json",
+                "schema": COACHING_SCHEMA,
+            },
+        )
+        text = interaction.output_text or ""
+        return json.loads(text)
+    except Exception as exc:
+        print(f"[FeatherIQ] Gemini coaching fallback (error: {exc})")
+        return {
+            "summary": f"AI coaching unavailable for this run ({exc}).",
+            "strengths": [],
+            "lacking": [],
+            "drills": [],
+        }
 
 
 def process_next_job() -> bool:
@@ -203,8 +236,22 @@ def process_next_job() -> bool:
 
 
 if __name__ == "__main__":
-    print("[FeatherIQ] Worker started. Polling Neon for pending jobs...")
-    while True:
+    parser = argparse.ArgumentParser(description="FeatherIQ Vision AI worker")
+    parser.add_argument(
+        "--once",
+        action="store_true",
+        help="Process at most one pending job and exit.",
+    )
+    args = parser.parse_args()
+
+    if args.once:
+        print("[FeatherIQ] Running single-job mode (--once)...")
         ran = process_next_job()
         if not ran:
-            time.sleep(5)
+            print("[FeatherIQ] No pending jobs found.")
+    else:
+        print("[FeatherIQ] Worker started. Polling Neon for pending jobs...")
+        while True:
+            ran = process_next_job()
+            if not ran:
+                time.sleep(5)
