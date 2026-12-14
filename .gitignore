@@ -1,0 +1,21 @@
+# Dependencies & Build Artifacts
+node_modules/
+.next/
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Environment Secrets
+.env
+.env.local
+.env*.local
+
+# Temporary Video / Model Weights
+*.mp4
+*.mov
+*.avi
+*.pt
+*.onnx
+tmp/
+.neon
