@@ -1,0 +1,210 @@
+"""
+FeatherIQ Google Colab Worker
+Polls Neon PostgreSQL `analysis_jobs` for pending videos, downloads from Cloudflare R2,
+runs Vision AI pipeline, generates Gemini coaching feedback, uploads annotated video to R2,
+deletes the raw upload to preserve free 10 GB storage, and marks the job complete.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+import time
+from pathlib import Path
+
+import boto3
+import psycopg2
+from dotenv import load_dotenv
+from google import genai
+
+from pipeline import analyze_video
+
+load_dotenv()
+
+DATABASE_URL = os.environ["DATABASE_URL"]
+R2_BUCKET = os.environ["R2_BUCKET_NAME"]
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
+
+s3 = boto3.client(
+    "s3",
+    endpoint_url=f"https://{os.environ['R2_ACCOUNT_ID']}.r2.cloudflarestorage.com",
+    aws_access_key_id=os.environ["R2_ACCESS_KEY_ID"],
+    aws_secret_access_key=os.environ["R2_SECRET_ACCESS_KEY"],
+    region_name="auto",
+)
+
+
+def generate_coaching_feedback(
+    target_player: str, summary: dict, shots: list[dict]
+) -> dict:
+    """Use Google Gemini free tier to produce structured coaching feedback."""
+    if not GEMINI_API_KEY:
+        return {
+            "summary": "Gemini API key not configured. Add GEMINI_API_KEY to enable AI coaching.",
+            "strengths": [],
+            "lacking": [],
+            "drills": [],
+        }
+
+    client = genai.Client(api_key=GEMINI_API_KEY)
+    player_shots = [s for s in shots if s["player_label"] == target_player]
+    prompt = f"""
+You are an elite badminton coach analyzing a match clip for player {target_player}.
+Return ONLY valid JSON with keys: "summary" (string), "strengths" (list of 2-3 strings),
+"lacking" (list of 2-3 specific weaknesses), and "drills" (list of 2-3 actionable drills).
+
+Match summary: {json.dumps(summary)}
+Player {target_player} shots: {json.dumps(player_shots[:60])}
+"""
+    resp = client.models.generate_content(
+        model="gemini-2.5-flash",
+        contents=prompt,
+        config={"response_mime_type": "application/json"},
+    )
+    try:
+        return json.loads(resp.text)
+    except Exception:
+        return {"summary": resp.text, "strengths": [], "lacking": [], "drills": []}
+
+
+def process_next_job() -> bool:
+    """Claim one pending job atomically and process it. Returns True if a job ran."""
+    conn = psycopg2.connect(DATABASE_URL)
+    conn.autocommit = False
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT j.id, j.match_id, m.raw_video_key, m.court_corners,
+                       m.match_format, m.target_player_label
+                FROM analysis_jobs j
+                JOIN matches m ON m.id = j.match_id
+                WHERE j.status = 'pending'
+                ORDER BY j.created_at ASC
+                LIMIT 1
+                FOR UPDATE OF j SKIP LOCKED
+                """
+            )
+            row = cur.fetchone()
+            if not row:
+                conn.rollback()
+                return False
+
+            job_id, match_id, raw_key, corners, match_format, target_player = row
+            cur.execute(
+                "UPDATE analysis_jobs SET status = 'claimed', updated_at = NOW() WHERE id = %s",
+                (job_id,),
+            )
+            cur.execute(
+                "UPDATE matches SET status = 'processing' WHERE id = %s",
+                (match_id,),
+            )
+            conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp = Path(tmpdir)
+        raw_path = tmp / "input.mp4"
+        out_path = tmp / "annotated.mp4"
+        annotated_key = f"annotated/{match_id}.mp4"
+
+        try:
+            print(f"[FeatherIQ] Downloading {raw_key}...")
+            s3.download_file(R2_BUCKET, raw_key, str(raw_path))
+
+            print(f"[FeatherIQ] Running Vision AI on match {match_id}...")
+            result = analyze_video(
+                raw_path, out_path, corners, match_format=match_format
+            )
+
+            print("[FeatherIQ] Generating Gemini coaching insights...")
+            coaching = generate_coaching_feedback(
+                target_player, result["summary"], result["shots"]
+            )
+
+            print(f"[FeatherIQ] Uploading annotated video to {annotated_key}...")
+            s3.upload_file(
+                str(out_path),
+                R2_BUCKET,
+                annotated_key,
+                ExtraArgs={"ContentType": "video/mp4"},
+            )
+
+            # Auto-delete raw gigabyte upload to protect free 10 GB R2 tier
+            s3.delete_object(Bucket=R2_BUCKET, Key=raw_key)
+
+            conn = psycopg2.connect(DATABASE_URL)
+            with conn:
+                with conn.cursor() as cur:
+                    for s in result["shots"]:
+                        cur.execute(
+                            """
+                            INSERT INTO shots (
+                                match_id, shot_number, player_label, shot_type,
+                                speed_kmh, speed_mph, quality_score,
+                                landing_x_m, landing_y_m, timestamp_sec, is_unforced_error
+                            ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                            """,
+                            (
+                                match_id, s["shot_number"], s["player_label"], s["shot_type"],
+                                s["speed_kmh"], s["speed_mph"], s["quality_score"],
+                                s["landing_x_m"], s["landing_y_m"], s["timestamp_sec"],
+                                s["is_unforced_error"],
+                            ),
+                        )
+                    cur.execute(
+                        """
+                        UPDATE matches
+                        SET status = 'completed',
+                            annotated_video_key = %s,
+                            fps = %s,
+                            speed_confidence = %s,
+                            summary_stats = %s,
+                            coaching_feedback = %s,
+                            completed_at = NOW()
+                        WHERE id = %s
+                        """,
+                        (
+                            annotated_key,
+                            result["summary"]["fps"],
+                            result["summary"]["speed_confidence"],
+                            json.dumps(result["summary"]),
+                            json.dumps(coaching),
+                            match_id,
+                        ),
+                    )
+                    cur.execute(
+                        "UPDATE analysis_jobs SET status = 'done', updated_at = NOW() WHERE id = %s",
+                        (job_id,),
+                    )
+            conn.close()
+            print(f"[FeatherIQ] Completed match {match_id}!")
+        except Exception as exc:
+            conn = psycopg2.connect(DATABASE_URL)
+            with conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "UPDATE matches SET status = 'failed', error_message = %s WHERE id = %s",
+                        (str(exc), match_id),
+                    )
+                    cur.execute(
+                        "UPDATE analysis_jobs SET status = 'failed', updated_at = NOW() WHERE id = %s",
+                        (job_id,),
+                    )
+            conn.close()
+            print(f"[FeatherIQ] Failed match {match_id}: {exc}")
+
+    return True
+
+
+if __name__ == "__main__":
+    print("[FeatherIQ] Worker started. Polling Neon for pending jobs...")
+    while True:
+        ran = process_next_job()
+        if not ran:
+            time.sleep(5)
