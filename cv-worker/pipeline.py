@@ -119,6 +119,8 @@ PLAYER_COLORS = {
 
 COCO_LEFT_WRIST = 9
 COCO_RIGHT_WRIST = 10
+COCO_LEFT_ANKLE = 15
+COCO_RIGHT_ANKLE = 16
 
 
 @dataclass
@@ -154,6 +156,9 @@ class FlightArc:
     peak_px_per_sec: float
     arc_rise_px: float
     mean_conf: float
+    cx_poly: Tuple[float, float, float] = (0.0, 0.0, 0.0)
+    cy_poly: Tuple[float, float, float] = (0.0, 0.0, 0.0)
+    poly_f0: int = 0
 
 
 def classify_fps_confidence(fps: float) -> str:
@@ -491,16 +496,45 @@ def _extract_player_geometry(
     kpts_conf: Optional[np.ndarray],
 ) -> Tuple[float, float, List[Tuple[float, float]], Tuple[float, float, float, float]]:
     """
-    Extract grounded shoe-sole point (box[3]), wrist/racket points, and upper-body racket box.
+    Extract grounded shoe-sole point (box[3] for Y, ankle-weighted X during lunges),
+    wrist/racket points, and upper-body racket box.
     Always uses box[3] for floor Y so low-angle cameras do not lift ankles onto the horizon.
     """
     x1, y1, x2, y2 = float(box[0]), float(box[1]), float(box[2]), float(box[3])
     bw = max(1.0, x2 - x1)
     bh = max(1.0, y2 - y1)
 
-    foot_x = (x1 + x2) / 2.0
+    box_cx = (x1 + x2) / 2.0
+    foot_x = box_cx
     foot_y = y2
-    racket_pts: List[Tuple[float, float]] = [((x1 + x2) / 2.0, y1 + 0.30 * bh)]
+    racket_pts: List[Tuple[float, float]] = [(box_cx, y1 + 0.30 * bh)]
+
+    if kpts_xy is not None and kpts_conf is not None and len(kpts_xy) > COCO_RIGHT_ANKLE:
+        ankles: List[Tuple[float, float, float]] = []
+        for ankle_idx in (COCO_LEFT_ANKLE, COCO_RIGHT_ANKLE):
+            a_conf = float(kpts_conf[ankle_idx])
+            ax = float(kpts_xy[ankle_idx][0])
+            ay = float(kpts_xy[ankle_idx][1])
+            if (
+                a_conf >= 0.30
+                and (x1 - 0.05 * bw) <= ax <= (x2 + 0.05 * bw)
+                and (y1 + 0.55 * bh) <= ay <= (y2 + 0.08 * bh)
+            ):
+                ankles.append((ax, ay, a_conf))
+
+        if len(ankles) == 2:
+            weighted_sum = 0.0
+            weight_total = 0.0
+            for ax, ay, a_conf in ankles:
+                w_i = a_conf * (0.5 + max(0.0, (ay - y1) / bh))
+                weighted_sum += ax * w_i
+                weight_total += w_i
+            if weight_total > 1e-6:
+                foot_x = weighted_sum / weight_total
+        elif len(ankles) == 1:
+            foot_x = 0.75 * ankles[0][0] + 0.25 * box_cx
+
+        foot_x = max(x1 + 0.08 * bw, min(x2 - 0.08 * bw, foot_x))
 
     if kpts_xy is not None and kpts_conf is not None and len(kpts_xy) > COCO_RIGHT_WRIST:
         for wrist_idx in (COCO_LEFT_WRIST, COCO_RIGHT_WRIST):
@@ -557,15 +591,14 @@ def _fit_gravity_ballistic_arc(
         ys = np.array([p[2] for p in pts_list], dtype=np.float64)
         ws = np.array([max(0.2, p[3]) for p in pts_list], dtype=np.float64)
 
-        deg_x = 2 if len(pts_list) >= 6 and (taus[-1] - taus[0]) >= 5 else 1
-        cx = np.polyfit(taus, xs, deg_x, w=ws)
-        if deg_x == 1:
-            cx = np.array([0.0, cx[0], cx[1]], dtype=np.float64)
+        # Force linear X to prevent perspective/noise sideways curve fitting
+        lin_x = np.polyfit(taus, xs, 1, w=ws)
+        cx = np.array([0.0, lin_x[0], lin_x[1]], dtype=np.float64)
 
         if len(pts_list) >= 4 and (taus[-1] - taus[0]) >= 3:
             cy = np.polyfit(taus, ys, 2, w=ws)
             # In image space (+y down), gravity requires quadratic term cy[0] >= 0
-            if cy[0] < -0.015:
+            if cy[0] < 0.0:
                 lin_y = np.polyfit(taus, ys, 1, w=ws)
                 cy = np.array([0.0, lin_y[0], lin_y[1]], dtype=np.float64)
         else:
@@ -651,6 +684,9 @@ def _fit_gravity_ballistic_arc(
         peak_px_per_sec=peak_px_per_frame * fps,
         arc_rise_px=max_rise_px,
         mean_conf=float(np.mean([p[3] for p in inliers])),
+        cx_poly=(float(cx[0]), float(cx[1]), float(cx[2])),
+        cy_poly=(float(cy[0]), float(cy[1]), float(cy[2])),
+        poly_f0=int(f0),
     )
     return arc, fitted_map
 
@@ -818,6 +854,161 @@ def build_ballistic_arcs(
     return ballistic_pts, arc_ids, kept_arcs
 
 
+def _detect_corridor_motion_peak(
+    prev_gray: np.ndarray,
+    curr_gray: np.ndarray,
+    next_gray: np.ndarray,
+    pred_xy: Tuple[float, float],
+    radius_px: int,
+    airspace_polygon: Optional[np.ndarray] = None,
+    max_floor_y_px: Optional[int] = None,
+) -> Optional[Tuple[float, float, float]]:
+    """Find a moving bright shuttle streak inside a ballistic prediction corridor."""
+    h, w = curr_gray.shape[:2]
+    px, py = pred_xy
+    x0 = max(0, int(math.floor(px - radius_px)))
+    y0 = max(0, int(math.floor(py - radius_px)))
+    x1 = min(w, int(math.ceil(px + radius_px)) + 1)
+    y1 = min(h, int(math.ceil(py + radius_px)) + 1)
+    if x1 - x0 < 5 or y1 - y0 < 5:
+        return None
+
+    prev_roi = prev_gray[y0:y1, x0:x1]
+    curr_roi = curr_gray[y0:y1, x0:x1]
+    next_roi = next_gray[y0:y1, x0:x1]
+
+    pos_diff = cv2.min(
+        cv2.subtract(curr_roi, prev_roi),
+        cv2.subtract(curr_roi, next_roi),
+    )
+    binary = ((pos_diff >= 18) & (curr_roi >= 115)).astype(np.uint8) * 255
+    contours, _ = cv2.findContours(binary, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not contours:
+        return None
+
+    best_cand: Optional[Tuple[float, float, float]] = None
+    best_cost = float("inf")
+    for c in contours:
+        area = cv2.contourArea(c)
+        if not (3.0 <= area <= 450.0):
+            continue
+        bx, by, bw, bh = cv2.boundingRect(c)
+        cx = x0 + bx + bw / 2.0
+        cy = y0 + by + bh / 2.0
+        dist = math.hypot(cx - px, cy - py)
+        if dist > float(radius_px):
+            continue
+        if max_floor_y_px is not None and cy > float(max_floor_y_px):
+            continue
+        if not point_in_polygon(cx, cy, airspace_polygon):
+            continue
+        roi_diff = pos_diff[by : by + bh, bx : bx + bw]
+        peak_diff = float(np.amax(roi_diff)) if roi_diff.size > 0 else 0.0
+        cost = (dist / max(1.0, float(radius_px))) - 0.4 * (peak_diff / 255.0)
+        if cost < best_cost:
+            best_cost = cost
+            conf = round(min(0.45, 0.22 + peak_diff / 255.0), 3)
+            best_cand = (cx, cy, conf)
+
+    return best_cand
+
+
+def rescue_blurred_shuttle_candidates(
+    video_path: Path,
+    frame_candidates: List[List[Tuple[float, float, float]]],
+    flight_arcs: List[FlightArc],
+    fps: float,
+    frame_w: int,
+    frame_h: int,
+    airspace_polygon: Optional[np.ndarray] = None,
+    max_floor_y_px: Optional[int] = None,
+) -> Tuple[List[List[Tuple[float, float, float]]], int]:
+    """
+    Rescue motion-blurred shuttle frames along 1-3 frame extensions and internal gaps of
+    fitted FlightArcs using 3-frame positive brightening inside the ballistic corridor.
+    """
+    n_frames = len(frame_candidates)
+    if n_frames < 3 or not flight_arcs:
+        return frame_candidates, 0
+
+    match_tol = 0.025 * frame_w
+    queries: Dict[int, List[Tuple[float, float]]] = {}
+
+    def _add_query(f_idx: int, arc: FlightArc) -> None:
+        if f_idx < 1 or f_idx >= n_frames - 1:
+            return
+        tau = float(f_idx - arc.poly_f0)
+        pred_x = float(np.polyval(arc.cx_poly, tau))
+        pred_y = float(np.polyval(arc.cy_poly, tau))
+        if not (0.0 <= pred_x < frame_w and 0.0 <= pred_y < frame_h):
+            return
+        if max_floor_y_px is not None and pred_y > float(max_floor_y_px):
+            return
+        if not point_in_polygon(pred_x, pred_y, airspace_polygon):
+            return
+        for cx, cy, _ in frame_candidates[f_idx]:
+            if math.hypot(cx - pred_x, cy - pred_y) <= match_tol:
+                return
+        queries.setdefault(f_idx, []).append((pred_x, pred_y))
+
+    for arc in flight_arcs:
+        for df in range(1, 4):
+            _add_query(arc.start_f - df, arc)
+            _add_query(arc.end_f + df, arc)
+        for f_idx in range(arc.start_f, arc.end_f + 1):
+            _add_query(f_idx, arc)
+
+    if not queries:
+        return frame_candidates, 0
+
+    needed_frames = set()
+    for f_idx in queries:
+        needed_frames.update((f_idx - 1, f_idx, f_idx + 1))
+
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        return frame_candidates, 0
+
+    updated_candidates = [list(cands) for cands in frame_candidates]
+    radius_px = max(24, int(round(0.032 * frame_w)))
+    gray_cache: Dict[int, np.ndarray] = {}
+    rescued_count = 0
+    max_target_f = max(needed_frames)
+
+    f_cur = 0
+    while f_cur <= max_target_f:
+        ret, frame = cap.read()
+        if not ret:
+            break
+        if f_cur in needed_frames:
+            gray_cache[f_cur] = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+
+        check_f = f_cur - 1
+        if check_f in queries and (check_f - 1) in gray_cache and check_f in gray_cache and (check_f + 1) in gray_cache:
+            prev_g = gray_cache[check_f - 1]
+            curr_g = gray_cache[check_f]
+            next_g = gray_cache[check_f + 1]
+            for pred_xy in queries[check_f]:
+                peak = _detect_corridor_motion_peak(
+                    prev_g,
+                    curr_g,
+                    next_g,
+                    pred_xy,
+                    radius_px=radius_px,
+                    airspace_polygon=airspace_polygon,
+                    max_floor_y_px=max_floor_y_px,
+                )
+                if peak is not None:
+                    updated_candidates[check_f].append(peak)
+                    rescued_count += 1
+            gray_cache.pop(check_f - 1, None)
+
+        f_cur += 1
+
+    cap.release()
+    return updated_candidates, rescued_count
+
+
 def clean_shuttle_trajectory(
     raw_pts: List[Optional[Tuple[float, float, float]]],
     fps: float,
@@ -880,6 +1071,31 @@ def _link_zone_detections(
     return finished
 
 
+def _is_occluded_by_near_player(
+    fbox: Tuple[float, float, float, float],
+    near_fg_boxes: List[Tuple[float, float, float, float]],
+    iou_thresh: float = 0.22,
+    contain_thresh: float = 0.42,
+) -> bool:
+    """Return True when a far-zone detection overlaps or sits inside a foreground player box."""
+    fx1, fy1, fx2, fy2 = fbox
+    f_area = max(1.0, (fx2 - fx1) * (fy2 - fy1))
+    for nbx1, nby1, nbx2, nby2 in near_fg_boxes:
+        ix1 = max(fx1, nbx1)
+        iy1 = max(fy1, nby1)
+        ix2 = min(fx2, nbx2)
+        iy2 = min(fy2, nby2)
+        if ix2 <= ix1 or iy2 <= iy1:
+            continue
+        inter = (ix2 - ix1) * (iy2 - iy1)
+        n_area = max(1.0, (nbx2 - nbx1) * (nby2 - nby1))
+        iou = inter / max(1.0, f_area + n_area - inter)
+        contain = inter / f_area
+        if iou >= iou_thresh or contain >= contain_thresh:
+            return True
+    return False
+
+
 def _assign_zone_slots(
     tracklets: List[List[Tuple[int, Dict]]],
     slot_names: List[str],
@@ -888,6 +1104,7 @@ def _assign_zone_slots(
     default_positions_m: Dict[str, Tuple[float, float]],
     H_inv: np.ndarray,
     max_interp_gap: int,
+    min_std_px: Optional[float] = None,
 ) -> Tuple[List[Dict[str, Dict]], Dict[str, float]]:
     """
     Filter out stationary spectators from tracklets, assign active players to the
@@ -897,7 +1114,8 @@ def _assign_zone_slots(
     if not tracklets or k_slots == 0:
         return [{} for _ in range(n_frames)], {}
 
-    scored_trks: List[Tuple[float, float, List[Tuple[int, Dict]]]] = []
+    eff_min_std = min_std_px if min_std_px is not None else 0.28 * min_travel_px
+    scored_trks: List[Tuple[bool, bool, float, float, List[Tuple[int, Dict]]]] = []
     for trk in tracklets:
         if len(trk) < 3:
             continue
@@ -907,17 +1125,40 @@ def _assign_zone_slots(
         span_x = float(np.percentile(xs, 95) - np.percentile(xs, 5))
         span_y = float(np.percentile(ys, 95) - np.percentile(ys, 5))
         travel = math.hypot(span_x, span_y)
+        std_xy = math.hypot(float(np.std(xs)), float(np.std(ys)))
         med_bh = float(np.median(bhs))
-        med_x = float(np.median(xs))
-        scored_trks.append((travel, len(trk) * med_bh * (1.0 + travel / 60.0), trk))
+
+        is_static_spectator = len(trk) >= 15 and std_xy < 0.65 * eff_min_std
+        is_moving = (travel >= min_travel_px) and (std_xy >= eff_min_std)
+        score = (
+            len(trk)
+            * med_bh
+            * (1.0 + std_xy / max(1.0, eff_min_std))
+            * (1.0 + travel / 60.0)
+        )
+        scored_trks.append((is_moving, is_static_spectator, std_xy, score, trk))
 
     # Reject stationary spectators if we have genuinely moving players
-    moving = [item for item in scored_trks if item[0] >= min_travel_px]
-    pool = moving if len(moving) >= k_slots else sorted(scored_trks, key=lambda x: x[1], reverse=True)
+    moving = sorted(
+        [item for item in scored_trks if item[0]],
+        key=lambda x: x[3],
+        reverse=True,
+    )
+    if len(moving) >= k_slots:
+        pool = moving
+    else:
+        non_static = sorted(
+            [item for item in scored_trks if not item[1]],
+            key=lambda x: (x[2], x[3]),
+            reverse=True,
+        )
+        pool = non_static if non_static else sorted(
+            scored_trks, key=lambda x: (x[2], x[3]), reverse=True
+        )
 
     # Pool valid per-frame detections from non-spectator tracklets
     valid_per_frame: List[List[Dict]] = [[] for _ in range(n_frames)]
-    allowed_set = {id(item[2]) for item in pool[: max(k_slots * 3, 6)]}
+    allowed_set = {id(item[4]) for item in pool[: max(k_slots * 3, 6)]}
     for trk in tracklets:
         if id(trk) not in allowed_set:
             continue
@@ -939,7 +1180,7 @@ def _assign_zone_slots(
 
     raw_slot_frames: List[Dict[str, Dict]] = [{} for _ in range(n_frames)]
     for f in range(n_frames):
-        cands = sorted(valid_per_frame[f], key=lambda d: d["conf"], reverse=True)[: k_slots + 1]
+        cands = sorted(valid_per_frame[f], key=lambda d: d["conf"], reverse=True)[: k_slots + 2]
         if not cands:
             continue
         if k_slots == 1:
@@ -952,19 +1193,31 @@ def _assign_zone_slots(
             raw_slot_frames[f][best_s] = d0
             slot_last_x[best_s] = 0.85 * slot_last_x[best_s] + 0.15 * d0["foot_xy"][0]
         else:
-            # Pick top-2 distinct detections and assign to (left_slot, right_slot) minimizing continuity cost
-            d_a, d_b = cands[0], cands[1]
-            s0, s1 = slot_names[0], slot_names[1]
-            cost_direct = abs(d_a["foot_xy"][0] - slot_last_x[s0]) + abs(d_b["foot_xy"][0] - slot_last_x[s1])
-            cost_swap = abs(d_b["foot_xy"][0] - slot_last_x[s0]) + abs(d_a["foot_xy"][0] - slot_last_x[s1])
-            if cost_direct <= cost_swap:
-                raw_slot_frames[f][s0] = d_a
-                raw_slot_frames[f][s1] = d_b
+            # Pick two spatially distinct detections so P3/P4 never collapse onto one player
+            d_a = cands[0]
+            d_b: Optional[Dict] = None
+            for cand in cands[1:]:
+                min_sep = 0.35 * min(d_a["box_h"], cand["box_h"])
+                if abs(d_a["foot_xy"][0] - cand["foot_xy"][0]) >= min_sep:
+                    d_b = cand
+                    break
+
+            if d_b is None:
+                best_s = min(slot_names, key=lambda s: abs(d_a["foot_xy"][0] - slot_last_x[s]))
+                raw_slot_frames[f][best_s] = d_a
+                slot_last_x[best_s] = 0.85 * slot_last_x[best_s] + 0.15 * d_a["foot_xy"][0]
             else:
-                raw_slot_frames[f][s0] = d_b
-                raw_slot_frames[f][s1] = d_a
-            for s in (s0, s1):
-                slot_last_x[s] = 0.80 * slot_last_x[s] + 0.20 * raw_slot_frames[f][s]["foot_xy"][0]
+                s0, s1 = slot_names[0], slot_names[1]
+                cost_direct = abs(d_a["foot_xy"][0] - slot_last_x[s0]) + abs(d_b["foot_xy"][0] - slot_last_x[s1])
+                cost_swap = abs(d_b["foot_xy"][0] - slot_last_x[s0]) + abs(d_a["foot_xy"][0] - slot_last_x[s1])
+                if cost_direct <= cost_swap:
+                    raw_slot_frames[f][s0] = d_a
+                    raw_slot_frames[f][s1] = d_b
+                else:
+                    raw_slot_frames[f][s0] = d_b
+                    raw_slot_frames[f][s1] = d_a
+                for s in (s0, s1):
+                    slot_last_x[s] = 0.80 * slot_last_x[s] + 0.20 * raw_slot_frames[f][s]["foot_xy"][0]
 
     # Interpolate short gaps (e.g. jump blur or foreground occlusion) & EMA-smooth
     out_frames: List[Dict[str, Dict]] = [{} for _ in range(n_frames)]
@@ -1197,16 +1450,18 @@ def track_court_players_two_zone(
 
                     if not (far_l[0] - 28.0 <= foot_x <= far_r[0] + 28.0):
                         continue
-                    if not (far_floor_y - 24.0 <= foot_y <= net_floor_y + 20.0):
+                    if not (far_floor_y - 0.022 * height <= foot_y <= net_floor_y + 0.025 * height):
                         continue
 
-                    # Ignore detections that are actually part of an occluding foreground near player
-                    occluded_by_near = False
-                    for nbx1, nby1, nbx2, nby2 in near_fg_boxes:
-                        if nbx1 - 8.0 <= foot_x <= nbx2 + 8.0 and nby2 > net_floor_y + 10.0:
-                            occluded_by_near = True
-                            break
-                    if occluded_by_near:
+                    # Secondary bottom-edge truncation guard for foreground torso slices
+                    if fy1 < height and float(fbox[3]) >= fy1 - 2.0 and foot_y > net_floor_y + 0.018 * height:
+                        continue
+
+                    # Ignore detections overlapping or contained inside an occluding foreground near player
+                    if _is_occluded_by_near_player(
+                        (float(fbox[0]), float(fbox[1]), float(fbox[2]), float(fbox[3])),
+                        near_fg_boxes,
+                    ):
                         continue
 
                     far_w = max(40.0, far_r[0] - far_l[0])
@@ -1262,6 +1517,7 @@ def track_court_players_two_zone(
         default_positions_m=defaults_m,
         H_inv=H_inv,
         max_interp_gap=max(10, int(round(fps * 0.8))),
+        min_std_px=0.0085 * width,
     )
     far_frames, far_dist = _assign_zone_slots(
         far_trks,
@@ -1271,6 +1527,7 @@ def track_court_players_two_zone(
         default_positions_m=defaults_m,
         H_inv=H_inv,
         max_interp_gap=max(15, int(round(fps * 1.6))),
+        min_std_px=0.0045 * width,
     )
 
     merged_frames: List[Dict[str, Dict]] = []
@@ -1344,6 +1601,27 @@ def _classify_hit_player_and_side(
     return best_far[0], "FAR"
 
 
+def _min_player_racket_dist_norm(
+    px: float,
+    py: float,
+    frame_players: List[Dict[str, Dict]],
+    frame_idx: int,
+    frame_h: int,
+) -> Tuple[float, bool]:
+    """Return (min_normalized_distance_to_any_racket, has_any_players) near frame_idx."""
+    best_d = float("inf")
+    has_players = False
+    for f in range(max(0, frame_idx - 3), min(len(frame_players), frame_idx + 4)):
+        for pdata in frame_players[f].values():
+            has_players = True
+            bh = max(40.0, float(pdata.get("box_h", 150.0)))
+            for rx, ry in pdata["racket_pts_px"]:
+                d = math.hypot(px - rx, py - ry) / bh
+                if d < best_d:
+                    best_d = d
+    return best_d, has_players
+
+
 def detect_rally_hits(
     flight_arcs: List[FlightArc],
     ballistic_pts: List[Optional[Tuple[float, float]]],
@@ -1376,8 +1654,19 @@ def detect_rally_hits(
         score = arc.mean_conf
 
         if idx == 0:
-            is_hit = True
-            score += 0.4
+            is_clip_start = arc.start_f <= max(2, int(round(fps * 0.10)))
+            if is_clip_start and len(flight_arcs) > 1:
+                min_d, has_players = _min_player_racket_dist_norm(
+                    hx, hy, frame_players, arc.start_f, frame_h
+                )
+                if has_players and min_d > 1.25:
+                    is_hit = False
+                else:
+                    is_hit = True
+                    score += 0.4
+            else:
+                is_hit = True
+                score += 0.4
         else:
             prev_arc = flight_arcs[idx - 1]
             gap = arc.start_f - prev_arc.end_f
@@ -1603,20 +1892,22 @@ def build_shot_events(
                         )
                         peak_px_s = max(peak_px_s, step_v)
                     prev_f_v, prev_p_v = f, cleaned_pts[f]
-        v_trans_mps = min(78.0, peak_px_s / ppm_hit) if peak_px_s > 0.0 else 0.0
+        v_trans_mps = min(68.0, peak_px_s / ppm_hit) if peak_px_s > 0.0 else 0.0
 
-        # 2) Longitudinal 3D court-to-court flight speed with aerodynamic drag recovery
+        # 2) Longitudinal 3D court-to-court flight speed with smooth aerodynamic drag blend
         v_long_mps = 0.0
         opposite_halves = (start_y >= NET_Y_M) != (end_y >= NET_Y_M)
         has_real_endpoint = receiver_grounded or (mapped_e is not None)
         if has_real_endpoint and (opposite_halves or d_court >= 2.2) and dt >= 0.14:
             d_3d = math.hypot(d_court, 1.30 * h_arc_m + 0.65)
             v_avg_3d = d_3d / dt
-            if dt <= 0.52 and arc_rise_norm < 0.075:
-                v_cohen = (4.6 / dt) * (math.exp(min(d_3d, 10.2) / 4.6) - 1.0)
-                v_long_mps = min(v_cohen, v_avg_3d * 2.35)
-            else:
-                v_long_mps = v_avg_3d * (1.0 + 0.44 * min(d_3d, 11.5) / 4.6)
+            w_dt = max(0.0, min(1.0, (0.68 - dt) / (0.68 - 0.32)))
+            w_flat = max(0.0, min(1.0, (0.095 - arc_rise_norm) / (0.095 - 0.045)))
+            w_fast = w_dt * w_flat
+            v_cohen_raw = (4.6 / max(dt, 0.22)) * (math.exp(min(d_3d, 9.2) / 4.6) - 1.0)
+            v_cohen = min(v_cohen_raw, v_avg_3d * 1.95)
+            v_arc_drag = v_avg_3d * (1.0 + 0.42 * min(d_3d, 11.0) / 4.6)
+            v_long_mps = w_fast * v_cohen + (1.0 - w_fast) * v_arc_drag
 
         if v_trans_mps > 0.0 and v_long_mps > 0.0:
             v_launch_mps = max(v_long_mps, math.hypot(v_trans_mps * 0.75, v_long_mps * 0.82))
@@ -1629,8 +1920,19 @@ def build_shot_events(
         speed_mph = round(speed_kmh * 0.621371, 1)
 
         # Shot classification (only label Serve if underhand/service pace, not a mid-rally clip cut)
+        is_clip_start = idx == 0 and t_i <= int(round(fps * 0.12))
         is_new_rally = idx == 0 or (t_i - hits[idx - 1][0]) > int(round(fps * 2.4))
-        if is_new_rally and speed_kmh <= 125.0 and 3.2 <= start_y <= 11.2:
+        launches_upward = (arc is None) or (arc.vy_start <= 0.2)
+        serve_ok = is_new_rally and launches_upward and speed_kmh <= 125.0 and 3.2 <= start_y <= 11.2
+        if serve_ok and is_clip_start:
+            serve_ok = (
+                arc is not None
+                and arc.vy_start < -0.5
+                and speed_kmh <= 105.0
+                and hitter_grounded
+                and 3.8 <= start_y <= 10.6
+            )
+        if serve_ok:
             shot_type = "Serve"
         elif speed_kmh >= 158.0 and arc_rise_norm < 0.075 and d_court >= 3.5:
             shot_type = "Smash"
@@ -2074,6 +2376,21 @@ def analyze_video(
     ballistic_pts, arc_ids, flight_arcs = build_ballistic_arcs(
         frame_candidates, fps, width, height, net_tape_y=net_tape_y
     )
+    frame_candidates, rescued_n = rescue_blurred_shuttle_candidates(
+        input_path,
+        frame_candidates,
+        flight_arcs,
+        fps,
+        width,
+        height,
+        airspace_polygon=airspace_poly,
+        max_floor_y_px=max_floor_y_px,
+    )
+    if rescued_n > 0:
+        print(f"[FeatherIQ] Rescued {rescued_n} blurred shuttle detections in ballistic corridors.")
+        ballistic_pts, arc_ids, flight_arcs = build_ballistic_arcs(
+            frame_candidates, fps, width, height, net_tape_y=net_tape_y
+        )
     detection_rate = round(
         sum(1 for p in ballistic_pts if p is not None) / max(1, total_frames), 3
     )

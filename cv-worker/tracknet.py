@@ -9,10 +9,11 @@ FeatherIQ Shuttlecock Trackers
 
 from __future__ import annotations
 
+from collections import deque
 import math
 import os
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Deque, Dict, List, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -262,6 +263,13 @@ class TrackNetV3ShuttleTracker:
         return (np.concatenate(planes, axis=0) / 255.0).astype(np.float32)
 
     @staticmethod
+    def _chunk_frame_weight(local_idx: int, seq_len: int) -> float:
+        """Down-weight sequence boundary frames that lack bidirectional temporal context."""
+        if seq_len > 2 and (local_idx == 0 or local_idx == seq_len - 1):
+            return 0.25
+        return 1.0
+
+    @staticmethod
     def _extract_candidates_from_u8_heatmap(
         hm_u8: np.ndarray,
         w_scaler: float,
@@ -355,42 +363,57 @@ class TrackNetV3ShuttleTracker:
             airspace_polygon, orig_w, orig_h, max_floor_y_px=max_floor_y_px
         )
         mask_bool: Optional[np.ndarray] = masks[0] if masks is not None else None
-        mask_u8_hm: Optional[np.ndarray] = (
-            (masks[1] * 255.0).astype(np.uint8) if masks is not None else None
-        )
+        mask_f32_hm: Optional[np.ndarray] = masks[1] if masks is not None else None
 
         cap = cv2.VideoCapture(str(video_path))
         if not cap.isOpened():
             raise RuntimeError(f"Could not open video for TrackNetV3: {video_path}")
 
+        stride = max(1, self.seq_len - 2)
         batch_chunks_max = 8 if self.device.type == "cuda" else 4
         heatmaps_u8: List[np.ndarray] = []
-        chunk: List[np.ndarray] = []
-        pending_chunks: List[Tuple[np.ndarray, int]] = []
+        tail_deque: Deque[np.ndarray] = deque(maxlen=self.seq_len)
+        pending_chunks: List[Tuple[np.ndarray, int, int]] = []
+        acc: Dict[int, List[object]] = {}
+        frames_read = 0
+        covered_until = 0
+        next_finalize_f = 0
 
-        def flush_pending() -> None:
-            if not pending_chunks:
-                return
-            batch_np = np.stack([arr for arr, _ in pending_chunks], axis=0)
-            tensor = torch.from_numpy(batch_np).to(self.device, dtype=torch.float32)
-            with torch.no_grad():
-                preds = self.model(tensor).detach().cpu().numpy()
-            for b_idx, (_, real_len) in enumerate(pending_chunks):
-                for f_i in range(real_len):
-                    hm_u8 = np.clip(preds[b_idx, f_i] * 255.0, 0.0, 255.0).astype(np.uint8)
-                    if mask_u8_hm is not None:
-                        hm_u8 = cv2.bitwise_and(hm_u8, mask_u8_hm)
-                    heatmaps_u8.append(hm_u8)
-            pending_chunks.clear()
+        def flush_pending(finalize_up_to: int) -> None:
+            nonlocal next_finalize_f
+            if pending_chunks:
+                batch_np = np.stack([arr for arr, _, _ in pending_chunks], axis=0)
+                tensor = torch.from_numpy(batch_np).to(self.device, dtype=torch.float32)
+                with torch.no_grad():
+                    preds = self.model(tensor).detach().cpu().numpy()
+                for b_idx, (_, start_f, real_len) in enumerate(pending_chunks):
+                    for f_i in range(real_len):
+                        hm_f32 = np.clip(preds[b_idx, f_i] * 255.0, 0.0, 255.0).astype(np.float32)
+                        if mask_f32_hm is not None:
+                            hm_f32 *= mask_f32_hm
+                        w = self._chunk_frame_weight(f_i, self.seq_len)
+                        gf = start_f + f_i
+                        entry = acc.get(gf)
+                        if entry is None:
+                            acc[gf] = [hm_f32 * w, w]
+                        else:
+                            entry[0] += hm_f32 * w
+                            entry[1] = float(entry[1]) + w
+                pending_chunks.clear()
 
-        def enqueue_chunk(frames_rgb: List[np.ndarray], real_len: int) -> None:
-            padded = list(frames_rgb)
-            while len(padded) < self.seq_len:
-                padded.append(padded[-1])
-            arr = self._build_chunk_array(padded, median_rgb, median_chw)
-            pending_chunks.append((arr, real_len))
+            while next_finalize_f < finalize_up_to and next_finalize_f in acc:
+                hm_sum, w_sum = acc.pop(next_finalize_f)
+                hm_u8 = np.clip(
+                    hm_sum / max(float(w_sum), 1e-6), 0.0, 255.0
+                ).astype(np.uint8)
+                heatmaps_u8.append(hm_u8)
+                next_finalize_f += 1
+
+        def enqueue_chunk(frames_rgb: List[np.ndarray], start_f: int, real_len: int) -> None:
+            arr = self._build_chunk_array(frames_rgb, median_rgb, median_chw)
+            pending_chunks.append((arr, start_f, real_len))
             if len(pending_chunks) >= batch_chunks_max:
-                flush_pending()
+                flush_pending(finalize_up_to=max(0, start_f))
 
         while True:
             ret, frame = cap.read()
@@ -402,14 +425,25 @@ class TrackNetV3ShuttleTracker:
             )
             if mask_bool is not None:
                 resized[~mask_bool] = median_u8[~mask_bool]
-            chunk.append(resized)
-            if len(chunk) == self.seq_len:
-                enqueue_chunk(chunk, self.seq_len)
-                chunk.clear()
+            tail_deque.append(resized)
+            frames_read += 1
+            if frames_read >= self.seq_len and (frames_read - self.seq_len) % stride == 0:
+                start_f = frames_read - self.seq_len
+                enqueue_chunk(list(tail_deque), start_f, self.seq_len)
+                covered_until = frames_read
 
-        if chunk:
-            enqueue_chunk(chunk, len(chunk))
-        flush_pending()
+        if frames_read > covered_until:
+            if frames_read >= self.seq_len:
+                enqueue_chunk(
+                    list(tail_deque), frames_read - self.seq_len, self.seq_len
+                )
+            elif frames_read > 0:
+                padded = list(tail_deque)
+                while len(padded) < self.seq_len:
+                    padded.append(padded[-1])
+                enqueue_chunk(padded, 0, frames_read)
+
+        flush_pending(finalize_up_to=frames_read)
         cap.release()
 
         if not heatmaps_u8:
