@@ -956,11 +956,11 @@ def build_ballistic_arcs(
             is_apex = (vy1 < 0.0 and vy2 > 0.0) and (vx1 * vx2 >= 0.0) and (s2 <= s1 * 1.35)
             is_hit_turn = (
                 (not is_apex)
-                and (s1_pps > 75.0 or s2_pps > 75.0)
+                and (s1_pps > 65.0 or s2_pps > 65.0)
                 and (
-                    cos_t < 0.15
-                    or (vy1_pps > 65.0 and vy2_pps < -95.0)
-                    or (vx1_pps * vx2_pps < -12000.0)
+                    cos_t < 0.32
+                    or (vy1_pps > 45.0 and vy2_pps < -65.0)
+                    or (vx1_pps * vx2_pps < -6000.0)
                 )
             )
             if is_hit_turn:
@@ -1584,6 +1584,39 @@ def _assign_zone_slots(
     return out_frames, distances_m
 
 
+def _is_valid_far_court_detection(
+    foot_x: float,
+    foot_y: float,
+    box_h: float,
+    H: np.ndarray,
+    f_px: float,
+    z_far_m: float,
+    far_floor_y: float,
+    net_floor_y: float,
+    frame_h: int,
+) -> Optional[Tuple[float, float]]:
+    """
+    Validate a far-court player detection via homography projection and pinhole height,
+    rejecting players on adjacent background courts behind the far baseline while keeping
+    diagonal far-court players near the net.
+    """
+    if foot_y < far_floor_y - 0.010 * frame_h or foot_y > net_floor_y + 0.025 * frame_h:
+        return None
+    mapped = project_to_court_safe(H, foot_x, foot_y)
+    if mapped is None:
+        return None
+    mx, my = mapped
+    if not (-0.45 <= mx <= COURT_WIDTH_M + 0.45 and -0.45 <= my <= NET_Y_M + 0.35):
+        return None
+    cy_m = max(0.0, min(NET_Y_M, my))
+    exp_bh = 1.65 * pinhole_ppm_at_y(f_px, z_far_m, cy_m)
+    min_bh = max(0.055 * frame_h, 0.55 * exp_bh)
+    max_bh = min(0.22 * frame_h, 1.40 * exp_bh)
+    if not (min_bh <= box_h <= max_bh):
+        return None
+    return (mx, my)
+
+
 def track_court_players_two_zone(
     video_path: Path,
     pose_model: YOLO,
@@ -1617,7 +1650,7 @@ def track_court_players_two_zone(
     # High-zoom crop around the far court behind the net
     fx0 = max(0, int(math.floor(min(far_l[0], net_l[0]) - 0.04 * mid_w)))
     fx1 = min(width, int(math.ceil(max(far_r[0], net_r[0]) + 0.04 * mid_w)))
-    fy0 = max(0, int(math.floor(far_floor_y - 0.23 * height)))
+    fy0 = max(0, int(math.floor(far_floor_y - 0.21 * height)))
     fy1 = min(height, int(math.ceil(net_floor_y + 0.03 * height)))
     use_far_zoom = (fx1 - fx0 >= 80) and (fy1 - fy0 >= 64)
 
@@ -1763,9 +1796,6 @@ def track_court_players_two_zone(
                     else None
                 )
 
-                min_far_bh = min(0.055 * height, 0.52 * h_at_net)
-                max_far_bh = min(0.215 * height, 1.08 * h_at_net)
-
                 for i, (fb_loc, fc_val) in enumerate(zip(fboxes, fconfs)):
                     fbox = fb_loc.copy()
                     fbox[0] += fx0
@@ -1773,8 +1803,6 @@ def track_court_players_two_zone(
                     fbox[2] += fx0
                     fbox[3] += fy0
                     fbh = float(fbox[3] - fbox[1])
-                    if not (min_far_bh <= fbh <= max_far_bh):
-                        continue
 
                     fk_xy = None
                     if fkxy is not None:
@@ -1787,9 +1815,18 @@ def track_court_players_two_zone(
                         fbox, fk_xy, fk_cf
                     )
 
-                    if not (far_l[0] - 0.06 * mid_w <= foot_x <= far_r[0] + 0.06 * mid_w):
-                        continue
-                    if not (far_floor_y - 0.035 * height <= foot_y <= net_floor_y + 0.025 * height):
+                    mapped_far = _is_valid_far_court_detection(
+                        foot_x,
+                        foot_y,
+                        fbh,
+                        H,
+                        f_px,
+                        z_far_m,
+                        far_floor_y,
+                        net_floor_y,
+                        height,
+                    )
+                    if mapped_far is None:
                         continue
 
                     # Secondary bottom-edge truncation guard for foreground torso slices
@@ -1807,16 +1844,21 @@ def track_court_players_two_zone(
                     ):
                         continue
 
-                    far_w = max(40.0, far_r[0] - far_l[0])
-                    cx_m = COURT_WIDTH_M * (foot_x - far_l[0]) / far_w
-                    cx_m = max(0.15, min(COURT_WIDTH_M - 0.15, cx_m))
-
-                    # Fuse floor-Y ratio + apparent height ratio for stable far-court depth [0.9..5.9m]
+                    # Fuse homography depth with floor-Y/height depth for stable far-court positioning
+                    mapped_cy = max(0.2, min(NET_Y_M - 0.2, mapped_far[1]))
                     y_span = max(8.0, net_floor_y - far_floor_y + 10.0)
                     y_ratio = max(0.0, min(1.0, (foot_y - (far_floor_y - 6.0)) / y_span))
                     h_ratio = max(0.0, min(1.0, (fbh - 0.075 * height) / (0.105 * height)))
-                    depth_u = 0.45 * y_ratio + 0.55 * h_ratio
-                    cy_m = 0.9 + depth_u * 5.0
+                    est_cy = 0.9 + (0.45 * y_ratio + 0.55 * h_ratio) * 5.0
+                    cy_m = max(0.2, min(NET_Y_M - 0.2, 0.55 * mapped_cy + 0.45 * est_cy))
+
+                    p_sl_l = project_to_image(H_inv, 0.0, cy_m)
+                    p_sl_r = project_to_image(H_inv, COURT_WIDTH_M, cy_m)
+                    if p_sl_l and p_sl_r and (p_sl_r[0] - p_sl_l[0]) > 35.0:
+                        cx_m = COURT_WIDTH_M * (foot_x - p_sl_l[0]) / (p_sl_r[0] - p_sl_l[0])
+                    else:
+                        cx_m = mapped_far[0]
+                    cx_m = max(0.15, min(COURT_WIDTH_M - 0.15, cx_m))
 
                     torso_hist = _extract_torso_descriptor(frame, fbox, fk_xy, fk_cf)
 
@@ -1995,7 +2037,7 @@ def detect_rally_hits(
     if not flight_arcs:
         return []
 
-    cooldown = max(8, int(round(fps * 0.32)))
+    cooldown = max(7, int(round(fps * 0.30)))
     max_rebound_gap = max(10, int(round(fps * 0.55)))
     raw_hits: List[Tuple[int, str, str, float, Optional[FlightArc]]] = []
 
@@ -2046,10 +2088,10 @@ def detect_rally_hits(
                     and s2 <= s1 * 1.35
                 )
                 if not is_apex and (
-                    cos_t < 0.45
-                    or (vy_prev_end_pps > 30.0 and vy_start_pps < -45.0)
-                    or (vx_prev_end_pps * vx_start_pps < -5500.0)
-                    or (s2 > s1 * 1.55)
+                    cos_t < 0.65
+                    or (vy_prev_end_pps > 25.0 and vy_start_pps < -38.0)
+                    or (vx_prev_end_pps * vx_start_pps < -4000.0)
+                    or (s2 > s1 * 1.45)
                 ):
                     is_hit = True
                     hit_f = (prev_arc.end_f + arc.start_f) // 2
@@ -2098,7 +2140,7 @@ def detect_rally_hits(
     # Enforce cooldown & badminton Near <-> Far rally alternation (without fabricating phantom hits)
     rally_hits: List[Tuple[int, str, str, float, Optional[FlightArc]]] = []
     max_rally_gap_f = int(round(fps * 2.4))
-    min_turnaround_f = int(round(fps * 1.15))
+    min_turnaround_f = int(round(fps * 0.85))
 
     for hf, lbl, side, sc, arc in raw_hits:
         if not rally_hits:
@@ -2379,7 +2421,21 @@ def build_shot_events(
 
         # Pose-gated shot classification (Serve, Clear, Lift, Drop, Drive, Smash, Net)
         is_clip_start = idx == 0 and t_i <= int(round(fps * 0.25))
-        is_new_rally = idx == 0 or (t_i - hits[idx - 1][0]) > int(round(fps * 2.2))
+        if idx == 0:
+            is_new_rally = True
+        else:
+            prev_hit_f = hits[idx - 1][0]
+            max_absent_f = 0
+            cur_absent = 0
+            for f_chk in range(max(0, prev_hit_f + 1), min(n, t_i)):
+                if cleaned_pts[f_chk] is None:
+                    cur_absent += 1
+                    if cur_absent > max_absent_f:
+                        max_absent_f = cur_absent
+                else:
+                    cur_absent = 0
+            max_absent_sec = max_absent_f / max(fps, 1.0)
+            is_new_rally = (t_i - prev_hit_f) > int(round(fps * 2.2)) and max_absent_sec >= 1.3
         not_steep_downward = (arc is None) or (vy_start_pps <= 35.0)
         serve_ok = (
             is_new_rally
@@ -2439,6 +2495,10 @@ def build_shot_events(
             speed_kmh = min(speed_kmh, 115.0)
         elif shot_type == "Net":
             speed_kmh = min(speed_kmh, 95.0)
+        elif shot_type == "Clear":
+            speed_kmh = min(speed_kmh, 165.0)
+        elif shot_type == "Lift":
+            speed_kmh = min(speed_kmh, 145.0)
         speed_mph = round(speed_kmh * 0.621371, 1)
 
         is_err = False

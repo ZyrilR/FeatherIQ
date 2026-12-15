@@ -28,15 +28,19 @@ from pipeline import (
     _extract_torso_descriptor,
     _fit_gravity_ballistic_arc,
     _is_occluded_by_near_player,
+    _is_valid_far_court_detection,
     _detect_corridor_motion_peak,
     _resolve_calibration_points,
     build_court_airspace_polygon,
     build_homography,
     build_player_crop_bbox,
     build_shot_events,
+    calibrate_camera_pinhole,
     compute_doubles_formation_stats,
     detect_rally_hits,
     invert_homography,
+    pinhole_ppm_at_y,
+    project_to_image,
     rescue_blurred_shuttle_candidates,
 )
 from tracknet import TrackNetV3ShuttleTracker
@@ -835,6 +839,95 @@ class ReIdZoneGatingAndTaxonomyTests(unittest.TestCase):
         self.assertEqual(stats["front_back_pct"], 25.0)
         self.assertEqual(stats["side_by_side_pct"], 50.0)
         self.assertEqual(stats["bunched_pct"], 25.0)
+
+    def test_far_court_gate_rejects_background_court_and_keeps_diagonal_sideline_player(self) -> None:
+        # Off-center diagonal low-angle cropped calibration matching real rear-left camera
+        corners = [[0.445, 0.478], [0.725, 0.478], [0.830, 0.680], [0.025, 0.680]]
+        w, h = 1920, 1080
+        H = build_homography(corners, w, h, calibration_preset="cropped_near_doubles")
+        H_inv = invert_homography(H, calibration_preset="cropped_near_doubles")
+        f_px, z_far_m = calibrate_camera_pinhole(H_inv, w)
+        far_l = project_to_image(H_inv, 0.0, 0.0)
+        far_r = project_to_image(H_inv, 6.1, 0.0)
+        net_l = project_to_image(H_inv, 0.0, 6.7)
+        net_r = project_to_image(H_inv, 6.1, 6.7)
+        assert far_l and far_r and net_l and net_r
+        far_floor_y = 0.5 * (far_l[1] + far_r[1])
+        net_floor_y = 0.5 * (net_l[1] + net_r[1])
+
+        # 1) Background-court person standing 2.5m behind our far baseline
+        bg_pt = project_to_image(H_inv, 3.0, -2.5)
+        assert bg_pt is not None
+        bg_bh = 1.65 * pinhole_ppm_at_y(f_px, z_far_m, 0.0) * 0.85
+        self.assertIsNone(
+            _is_valid_far_court_detection(
+                bg_pt[0], bg_pt[1], bg_bh, H, f_px, z_far_m, far_floor_y, net_floor_y, h
+            )
+        )
+
+        # 2) Real far-left player standing near the net (mx=0.8, my=5.5 -> foot_x < far_l[0] on diagonal camera)
+        diag_pt = project_to_image(H_inv, 0.8, 5.5)
+        assert diag_pt is not None
+        self.assertLess(diag_pt[0], far_l[0])
+        diag_bh = 1.65 * pinhole_ppm_at_y(f_px, z_far_m, 5.5)
+        res = _is_valid_far_court_detection(
+            diag_pt[0], diag_pt[1], diag_bh, H, f_px, z_far_m, far_floor_y, net_floor_y, h
+        )
+        self.assertIsNotNone(res)
+        assert res is not None
+        self.assertAlmostEqual(res[0], 0.8, delta=0.2)
+        self.assertAlmostEqual(res[1], 5.5, delta=0.2)
+
+    def test_mid_rally_missed_hit_does_not_trigger_false_serve(self) -> None:
+        H = build_homography(
+            [[0.25, 0.25], [0.75, 0.25], [0.90, 0.90], [0.10, 0.90]],
+            1280,
+            720,
+            calibration_preset="full_doubles",
+        )
+        H_inv = invert_homography(H, calibration_preset="full_doubles")
+        fps = 30.0
+        n_frames = 120
+        players = [
+            {
+                "P1": {"foot_px": (450, 560), "foot_xy": (450.0, 560.0), "court_m": (2.2, 9.2), "box_h": 200.0},
+                "P3": {"foot_px": (640, 350), "foot_xy": (640.0, 350.0), "court_m": (3.1, 3.8), "box_h": 110.0},
+            }
+            for _ in range(n_frames)
+        ]
+        arc_late = FlightArc(2, 90, 110, (450.0, 480.0), (640.0, 340.0), 4.0, -3.5, 4.0, 1.5, 220.0, 28.0, 0.9)
+
+        # Case A: continuous shuttle detections between hit 0 (f=0) and hit 1 (f=90) -> live rally, NOT Serve
+        pts_live = [(500.0, 400.0) if f <= 110 else None for f in range(n_frames)]
+        shots_live = build_shot_events(
+            [(0, "P3"), (90, "P1")],
+            pts_live,
+            players,
+            H,
+            H_inv,
+            fps=fps,
+            frame_h=720,
+            frame_w=1280,
+            arc_by_hit={90: arc_late},
+        )
+        self.assertNotEqual(shots_live[1].shot_type, "Serve")
+
+        # Case B: >= 1.5s continuous None gap before hit 1 -> new rally Serve IS allowed
+        pts_dead: List[Tuple[float, float] | None] = [
+            (500.0, 400.0) if (f <= 20 or f >= 90) else None for f in range(n_frames)
+        ]
+        shots_dead = build_shot_events(
+            [(0, "P3"), (90, "P1")],
+            pts_dead,
+            players,
+            H,
+            H_inv,
+            fps=fps,
+            frame_h=720,
+            frame_w=1280,
+            arc_by_hit={90: arc_late},
+        )
+        self.assertEqual(shots_dead[1].shot_type, "Serve")
 
 
 if __name__ == "__main__":
