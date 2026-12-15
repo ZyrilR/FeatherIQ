@@ -69,6 +69,23 @@ def generate_coaching_feedback(
             "drills": [],
         }
 
+    if not shots:
+        return {
+            "summary": (
+                "No shuttlecock shots were detected in this clip. "
+                "Try re-calibrating using a low-angle preset if the near baseline is cropped, "
+                "or verify lighting and camera stability."
+            ),
+            "strengths": [],
+            "lacking": [
+                "Shuttle trajectory could not be reliably segmented into discrete hits."
+            ],
+            "drills": [
+                "Record from a stationary rear-court angle at 60 fps+ with clear contrast against the background.",
+                "Ensure all 4 calibration points align with the projected cyan court wireframe before uploading.",
+            ],
+        }
+
     player_shots = [s for s in shots if s["player_label"] == target_player]
     prompt = f"""
 You are an elite badminton coach analyzing a match clip for player {target_player}.
@@ -110,7 +127,8 @@ def process_next_job() -> bool:
             cur.execute(
                 """
                 SELECT j.id, j.match_id, m.raw_video_key, m.court_corners,
-                       m.match_format, m.target_player_label
+                       m.match_format, m.target_player_label,
+                       COALESCE(m.calibration_preset, 'full_doubles')
                 FROM analysis_jobs j
                 JOIN matches m ON m.id = j.match_id
                 WHERE j.status = 'pending'
@@ -124,7 +142,15 @@ def process_next_job() -> bool:
                 conn.rollback()
                 return False
 
-            job_id, match_id, raw_key, corners, match_format, target_player = row
+            (
+                job_id,
+                match_id,
+                raw_key,
+                corners,
+                match_format,
+                target_player,
+                calibration_preset,
+            ) = row
             cur.execute(
                 "UPDATE analysis_jobs SET status = 'claimed', updated_at = NOW() WHERE id = %s",
                 (job_id,),
@@ -152,7 +178,11 @@ def process_next_job() -> bool:
 
             print(f"[FeatherIQ] Running Vision AI on match {match_id}...")
             result = analyze_video(
-                raw_path, out_path, corners, match_format=match_format
+                raw_path,
+                out_path,
+                corners,
+                match_format=match_format,
+                calibration_preset=calibration_preset,
             )
 
             print("[FeatherIQ] Generating Gemini coaching insights...")
