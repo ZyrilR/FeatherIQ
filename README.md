@@ -1,7 +1,7 @@
 # FeatherIQ — Badminton Skill & Rally Analytics
 
-**FeatherIQ** is an AI-powered badminton match and rally analyzer. Upload a single-camera rear-court video (30/60/120+ fps, singles or doubles), calibrate the 4 court corners, pick which player is you, and receive:
-- **Annotated HUD Video Replay** (shuttle speed, shot type callouts, shot counter, player floor rings, distance covered, and a 2D court minimap)
+**FeatherIQ** is an AI-powered badminton match and rally analyzer. Upload a single-camera rear-court video (30/60/120+ fps, singles or doubles), calibrate 4 court reference points (full court or low-angle cropped presets with a live projected court wireframe), pick which player is you, and receive:
+- **Annotated HUD Video Replay** (court wireframe, shuttlecock trail, drag-adjusted shuttle speed, shot type callouts, shot counter, player floor rings, distance covered, and a 2D court minimap)
 - **Shot-by-Shot Quality Assessment** (speed, landing depth, net clearance, unforced errors)
 - **Gemini AI Coaching Feedback** (*"What You're Lacking"* breakdown + personalized drill recommendations)
 
@@ -11,10 +11,10 @@
 
 | Component | Service | Purpose |
 | :--- | :--- | :--- |
-| **Frontend (PWA)** | **Vercel** (Next.js + Tailwind CSS) | Mobile-friendly Progressive Web App for uploading clips, calibrating court corners, and viewing skill dashboards. |
-| **Database & Job Queue** | **Neon** (Free PostgreSQL) | Stores player profiles, match metadata, shot-by-shot metrics, and pending video analysis jobs. |
-| **Video Storage** | **Cloudflare R2** (10 GB Free) | Temporarily holds raw uploaded `.mp4` files and stores finished annotated clips (raw uploads are auto-deleted after analysis). |
-| **Vision AI Worker** | **Google Colab** (Python + PyTorch + OpenCV + FFmpeg) | Polls Neon for pending jobs, runs court homography, player/pose tracking (`YOLO-Pose` + `ByteTrack`), shuttle tracking (`TrackNet` / motion fallback), and renders HUD overlays. |
+| **Frontend (PWA)** | **Vercel** (Next.js + Tailwind CSS) | Mobile-friendly Progressive Web App for uploading clips, calibrating court corners (full & low-angle presets), managing stored matches, and viewing skill dashboards. |
+| **Database & Job Queue** | **Neon** (Free PostgreSQL) | Stores player profiles, match metadata (`calibration_preset`), shot-by-shot metrics, and pending video analysis jobs. |
+| **Video Storage** | **Cloudflare R2** (10 GB Free) | Temporarily holds raw uploaded `.mp4` files and stores finished annotated clips (raw uploads are auto-deleted after analysis; dashboard Delete Match removes R2 objects). |
+| **Vision AI Worker** | **Google Colab / Local Python** (PyTorch + OpenCV + FFmpeg) | Runs court homography, spectator-filtered `YOLO11n-pose` + `ByteTrack`, **TrackNetV3** shuttle tracking (with court-masked motion fallback), 2-pass drag-physics shot analysis, and HUD rendering. |
 | **Coaching AI** | **Google Gemini API** (Free Tier) | Analyzes structured match stats and generates personalized skill-gap insights and drills. |
 
 ---
@@ -24,7 +24,7 @@
 ```text
 FeatherIQ/
 ├── web/          # Next.js Progressive Web App (frontend + API routes)
-├── cv-worker/    # Google Colab Python Computer Vision pipeline & job poller
+├── cv-worker/    # Computer Vision pipeline (TrackNetV3 + YOLO11n-pose), job worker & R2 helper
 ├── db/           # Neon PostgreSQL database schema (schema.sql)
 └── README.md     # Project documentation & setup guide
 ```
@@ -42,6 +42,12 @@ FeatherIQ/
 1. Create a free Cloudflare account and enable **R2 Object Storage** (10 GB free).
 2. Create a bucket named `featheriq-videos` and generate an **API Token** (Access Key ID + Secret Access Key).
 3. Configure a CORS policy on the bucket allowing `PUT` and `GET` from your Vercel domain (and `http://localhost:3000`).
+4. *(Optional)* Configure the 1-day expiration rule on `raw/` uploads:
+   ```powershell
+   cd cv-worker
+   .\.venv\Scripts\python.exe setup_r2_lifecycle.py          # Dry-run preview
+   .\.venv\Scripts\python.exe setup_r2_lifecycle.py --apply  # Apply rule to R2
+   ```
 
 ### 3. Coaching AI (Google Gemini)
 1. Get a free API key from [Google AI Studio](https://aistudio.google.com/).
@@ -51,11 +57,29 @@ FeatherIQ/
 cd web
 copy .env.example .env.local
 # Fill in DATABASE_URL, R2_*, and GEMINI_API_KEY in .env.local
-npm install
-npm run dev
+npm.cmd install
+npm.cmd run dev
 ```
 
-### 5. Vision AI Worker (`cv-worker/` in Google Colab)
-1. Push this repo to GitHub (or upload `cv-worker/` to Google Drive).
+### 5. Local Vision AI Testing (`cv-worker/`)
+
+#### Option A: Standalone Local Video Test (no R2/Neon upload needed)
+On first run, `TrackNet_best.pt` (~136 MB) is automatically downloaded to `cv-worker/weights/`:
+```powershell
+cd cv-worker
+.\.venv\Scripts\python.exe pipeline.py --video "C:\path\to\rally.mp4" --preset cropped_near_doubles --format doubles
+```
+Use `--no-tracknet` to test with the lightweight motion fallback instead of TrackNetV3.
+
+#### Option B: Full Local End-to-End Test (Web UI + Neon + R2 + Worker)
+1. Start the web app (`npm.cmd run dev` in `web/`), upload a clip at `http://localhost:3000`, calibrate corners, and verify the cyan court wireframe aligns with the court lines.
+2. Run one queued job locally:
+   ```powershell
+   cd cv-worker
+   .\.venv\Scripts\python.exe worker.py --once
+   ```
+
+### 6. Cloud Worker (`cv-worker/` in Google Colab)
+1. Push this repo to GitHub.
 2. Open `cv-worker/FeatherIQ_Colab_Worker.ipynb` in Google Colab with a **GPU runtime** (`Runtime -> Change runtime type -> T4/L4 GPU`).
 3. Add your `DATABASE_URL`, `R2_*`, and `GEMINI_API_KEY` to Colab Secrets, then run all cells.
