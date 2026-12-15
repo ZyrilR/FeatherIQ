@@ -8,6 +8,7 @@ Players upload a 15–90s video recorded from a **single stationary rear-court c
 
 ## 2. Architecture ($0/month Free-Tier Stack)
 - `web/` — **Next.js (App Router, TypeScript, Tailwind CSS)** Progressive Web App (hosted on Vercel).
+  - Client-side multi-GB rally splitter/trimmer (`web/src/components/VideoRallyEditor.tsx`, `web/src/lib/videoTrimmer.ts`) via `mediabunny` + WebCodecs (`BlobSource`, `audio: { discard: true }`) with an optional skip-editing mode for clips `<= 250 MiB`.
   - Calibration presets & 4-point homography wireframe preview (`web/src/lib/courtPresets.ts`, `web/src/components/CourtCalibrator.tsx`).
   - Match APIs (`GET/POST /api/matches`, `GET/DELETE /api/matches/[id]`, `POST /api/upload-url`). `DELETE /api/matches/[id]` removes R2 objects (`annotated/` + `raw/`) before deleting the Neon row.
 - `db/` — **Neon PostgreSQL** (`db/schema.sql`). Stores `players`, `matches` (including `calibration_preset`), `shots`, and `analysis_jobs`.

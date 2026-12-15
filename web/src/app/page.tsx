@@ -4,7 +4,13 @@ import React, { useEffect, useState } from "react";
 import { Upload, Video, Sparkles, ChevronRight } from "lucide-react";
 import CourtCalibrator from "@/components/CourtCalibrator";
 import MatchDashboard from "@/components/MatchDashboard";
+import VideoRallyEditor, { EditorMode } from "@/components/VideoRallyEditor";
 import { CalibrationPresetId } from "@/lib/courtPresets";
+import {
+  MAX_CLIP_UPLOAD_BYTES,
+  RallyClip,
+  trimVideoSegment,
+} from "@/lib/videoTrimmer";
 
 interface MatchSummaryItem {
   id: string;
@@ -22,9 +28,18 @@ export default function HomePage() {
   const [matchFormat, setMatchFormat] = useState<"singles" | "doubles">("doubles");
   const [calibrationPreset, setCalibrationPreset] = useState<CalibrationPresetId>("full_doubles");
   const [videoFile, setVideoFile] = useState<File | null>(null);
+  const [editorMode, setEditorMode] = useState<EditorMode>("full");
+  const [rallyClips, setRallyClips] = useState<RallyClip[]>([]);
   const [corners, setCorners] = useState<[number, number][]>([]);
   const [targetPlayer, setTargetPlayer] = useState("P1");
   const [submitting, setSubmitting] = useState(false);
+  const [progressStatus, setProgressStatus] = useState<{
+    stage: "trimming" | "uploading" | "queuing";
+    clipIndex: number;
+    clipCount: number;
+    clipLabel: string;
+    pct: number;
+  } | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const loadMatches = async () => {
@@ -46,17 +61,46 @@ export default function HomePage() {
   const handleAnalyze = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!videoFile || corners.length !== 4) return;
+
+    if (editorMode === "full" && videoFile.size > MAX_CLIP_UPLOAD_BYTES) {
+      setError("Video exceeds 250 MB. Split it into individual rally clips before uploading.");
+      return;
+    }
+    if (editorMode === "split" && rallyClips.length === 0) {
+      setError("Add at least 1 rally clip or switch to Use Full Video (Skip Editing).");
+      return;
+    }
+
     setSubmitting(true);
     setError(null);
 
-    try {
+    const baseTitle = title.trim() || videoFile.name.replace(/\.[^.]+$/, "");
+    const createdMatchIds: string[] = [];
+    const totalCount = editorMode === "full" ? 1 : rallyClips.length;
+    let activeClipLabel = "Full Video";
+
+    const uploadAndQueue = async (
+      clipFile: File,
+      clipTitle: string,
+      clipIndex: number,
+      clipCount: number,
+      clipLabel: string
+    ): Promise<string> => {
+      setProgressStatus({
+        stage: "uploading",
+        clipIndex,
+        clipCount,
+        clipLabel,
+        pct: 35,
+      });
+
       const urlRes = await fetch("/api/upload-url", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          filename: videoFile.name,
-          contentType: videoFile.type || "video/mp4",
-          fileSize: videoFile.size,
+          filename: clipFile.name,
+          contentType: clipFile.type || "video/mp4",
+          fileSize: clipFile.size,
         }),
       });
       if (!urlRes.ok) {
@@ -67,16 +111,24 @@ export default function HomePage() {
 
       const putRes = await fetch(uploadUrl, {
         method: "PUT",
-        headers: { "Content-Type": videoFile.type || "video/mp4" },
-        body: videoFile,
+        headers: { "Content-Type": clipFile.type || "video/mp4" },
+        body: clipFile,
       });
       if (!putRes.ok) throw new Error("Failed to upload video to Cloudflare R2");
+
+      setProgressStatus({
+        stage: "queuing",
+        clipIndex,
+        clipCount,
+        clipLabel,
+        pct: 90,
+      });
 
       const matchRes = await fetch("/api/matches", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          title: title || videoFile.name.replace(/\.[^.]+$/, ""),
+          title: clipTitle,
           matchFormat,
           targetPlayerLabel: targetPlayer,
           rawVideoKey: key,
@@ -84,21 +136,93 @@ export default function HomePage() {
           calibrationPreset,
         }),
       });
-      if (!matchRes.ok) throw new Error("Failed to queue analysis job");
+      if (!matchRes.ok) {
+        const errData = await matchRes.json().catch(() => ({}));
+        throw new Error(errData.error || "Failed to queue analysis job");
+      }
       const { matchId } = await matchRes.json();
+      return matchId as string;
+    };
 
-      setSelectedMatchId(matchId);
+    try {
+      if (editorMode === "full") {
+        const matchId = await uploadAndQueue(videoFile, baseTitle, 1, 1, "Full Video");
+        createdMatchIds.push(matchId);
+      } else {
+        const safeBaseName = baseTitle.replace(/[^a-zA-Z0-9._-]/g, "_") || "rally";
+        for (let i = 0; i < rallyClips.length; i++) {
+          const clip = rallyClips[i];
+          const clipLabel = clip.label.trim() || `Rally ${i + 1}`;
+          activeClipLabel = clipLabel;
+          const clipTitle =
+            rallyClips.length === 1 ? baseTitle : `${baseTitle} — ${clipLabel}`;
+          const outputFilename = `${safeBaseName}_rally_${i + 1}.mp4`;
+
+          setProgressStatus({
+            stage: "trimming",
+            clipIndex: i + 1,
+            clipCount: rallyClips.length,
+            clipLabel,
+            pct: 0,
+          });
+
+          const trimmedFile = await trimVideoSegment({
+            file: videoFile,
+            startSec: clip.startSec,
+            endSec: clip.endSec,
+            outputFilename,
+            onProgress: (p) =>
+              setProgressStatus({
+                stage: "trimming",
+                clipIndex: i + 1,
+                clipCount: rallyClips.length,
+                clipLabel,
+                pct: Math.round(p * 100),
+              }),
+          });
+
+          const matchId = await uploadAndQueue(
+            trimmedFile,
+            clipTitle,
+            i + 1,
+            rallyClips.length,
+            clipLabel
+          );
+          createdMatchIds.push(matchId);
+        }
+      }
+
+      setSelectedMatchId(createdMatchIds[0] ?? null);
       setVideoFile(null);
+      setEditorMode("full");
+      setRallyClips([]);
       setCorners([]);
       setCalibrationPreset("full_doubles");
       setTitle("");
       await loadMatches();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Upload failed");
+      const reason = err instanceof Error ? err.message : "Upload failed";
+      if (createdMatchIds.length > 0) {
+        await loadMatches();
+        setError(
+          `Queued ${createdMatchIds.length} of ${totalCount} clips before error on ${activeClipLabel}: ${reason}`
+        );
+      } else {
+        setError(reason);
+      }
     } finally {
       setSubmitting(false);
+      setProgressStatus(null);
     }
   };
+
+  const canSubmit =
+    Boolean(videoFile) &&
+    corners.length === 4 &&
+    !submitting &&
+    (editorMode === "full"
+      ? (videoFile?.size ?? 0) <= MAX_CLIP_UPLOAD_BYTES
+      : rallyClips.length > 0);
 
   return (
     <main className="mx-auto max-w-6xl px-4 py-8 sm:px-6">
@@ -138,7 +262,7 @@ export default function HomePage() {
             >
               <div className="flex items-center gap-2 text-lg font-semibold text-white">
                 <Sparkles className="h-5 w-5 text-sky-400" />
-                Upload a Rear-Court Rally Clip (15–90s)
+                Upload a Rear-Court Video (Single Rally or Full Match)
               </div>
 
               <div className="grid gap-4 sm:grid-cols-2">
@@ -173,7 +297,9 @@ export default function HomePage() {
                 <label className="flex cursor-pointer flex-col items-center justify-center rounded-xl border border-dashed border-slate-700 bg-slate-950/60 p-6 text-center hover:border-sky-500/60">
                   <Video className="mb-2 h-8 w-8 text-sky-400" />
                   <span className="text-sm font-medium text-slate-200">
-                    {videoFile ? videoFile.name : "Select .mp4 / .mov video (30/60/120+ fps)"}
+                    {videoFile
+                      ? videoFile.name
+                      : "Select .mp4 / .mov video (30/60/120+ fps · multi-GB files stay local until trimmed)"}
                   </span>
                   <input
                     type="file"
@@ -182,23 +308,61 @@ export default function HomePage() {
                     onChange={(e) => {
                       const f = e.target.files?.[0] || null;
                       setVideoFile(f);
+                      setRallyClips([]);
                       setCorners([]);
+                      setError(null);
+                      setEditorMode(f && f.size > MAX_CLIP_UPLOAD_BYTES ? "split" : "full");
                     }}
                   />
                 </label>
               </div>
 
               {videoFile && (
-                <CourtCalibrator
-                  videoFile={videoFile}
-                  matchFormat={matchFormat}
-                  calibrationPreset={calibrationPreset}
-                  onCalibrationPresetChange={setCalibrationPreset}
-                  corners={corners}
-                  onCornersChange={setCorners}
-                  targetPlayer={targetPlayer}
-                  onTargetPlayerChange={setTargetPlayer}
-                />
+                <>
+                  <VideoRallyEditor
+                    videoFile={videoFile}
+                    mode={editorMode}
+                    onModeChange={setEditorMode}
+                    clips={rallyClips}
+                    onClipsChange={setRallyClips}
+                    disabled={submitting}
+                  />
+
+                  <CourtCalibrator
+                    videoFile={videoFile}
+                    matchFormat={matchFormat}
+                    calibrationPreset={calibrationPreset}
+                    onCalibrationPresetChange={setCalibrationPreset}
+                    corners={corners}
+                    onCornersChange={setCorners}
+                    targetPlayer={targetPlayer}
+                    onTargetPlayerChange={setTargetPlayer}
+                    initialSeekSec={rallyClips[0]?.startSec}
+                  />
+                </>
+              )}
+
+              {progressStatus && (
+                <div className="space-y-2 rounded-xl border border-sky-500/30 bg-sky-950/30 p-3.5">
+                  <div className="flex items-center justify-between text-xs font-medium text-sky-200">
+                    <span>
+                      {progressStatus.stage === "trimming"
+                        ? "Trimming locally in browser"
+                        : progressStatus.stage === "uploading"
+                          ? "Uploading clip to R2"
+                          : "Queuing analysis job"}{" "}
+                      · Clip {progressStatus.clipIndex} of {progressStatus.clipCount} (
+                      {progressStatus.clipLabel})
+                    </span>
+                    <span className="font-mono">{progressStatus.pct}%</span>
+                  </div>
+                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
+                    <div
+                      style={{ width: `${progressStatus.pct}%` }}
+                      className="h-full bg-sky-400 transition-all duration-150"
+                    />
+                  </div>
+                </div>
               )}
 
               {error && (
@@ -209,10 +373,22 @@ export default function HomePage() {
 
               <button
                 type="submit"
-                disabled={!videoFile || corners.length !== 4 || submitting}
+                disabled={!canSubmit}
                 className="w-full rounded-xl bg-sky-500 py-3 text-sm font-semibold text-slate-950 transition hover:bg-sky-400 disabled:cursor-not-allowed disabled:opacity-40"
               >
-                {submitting ? "Uploading & Queuing..." : "Analyze Rally with FeatherIQ"}
+                {submitting
+                  ? progressStatus?.stage === "trimming"
+                    ? `Trimming Clip ${progressStatus.clipIndex} of ${progressStatus.clipCount} (${progressStatus.pct}%)...`
+                    : progressStatus
+                      ? `Uploading Clip ${progressStatus.clipIndex} of ${progressStatus.clipCount}...`
+                      : "Uploading & Queuing..."
+                  : editorMode === "split"
+                    ? rallyClips.length > 0
+                      ? `Trim & Analyze ${rallyClips.length} Rally ${
+                          rallyClips.length === 1 ? "Clip" : "Clips"
+                        } with FeatherIQ`
+                      : "Add at least 1 Rally Clip above to Analyze"
+                    : "Analyze Rally with FeatherIQ"}
               </button>
             </form>
           )}

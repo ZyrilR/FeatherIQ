@@ -23,6 +23,7 @@ interface CourtCalibratorProps {
   onCornersChange: (corners: [number, number][]) => void;
   targetPlayer: string;
   onTargetPlayerChange: (label: string) => void;
+  initialSeekSec?: number;
 }
 
 const SINGLES_PLAYER_OPTIONS = [
@@ -115,10 +116,13 @@ export default function CourtCalibrator({
   onCornersChange,
   targetPlayer,
   onTargetPlayerChange,
+  initialSeekSec,
 }: CourtCalibratorProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const draggingIndexRef = useRef<number | null>(null);
+  const initialSeekRef = useRef<number>(initialSeekSec ?? 0.2);
+  initialSeekRef.current = initialSeekSec ?? 0.2;
 
   const [frameImage, setFrameImage] = useState<HTMLImageElement | null>(null);
   const [durationSec, setDurationSec] = useState<number>(0);
@@ -131,6 +135,7 @@ export default function CourtCalibrator({
     const video = document.createElement("video");
     videoRef.current = video;
     video.src = url;
+    video.preload = "metadata";
     video.muted = true;
     video.playsInline = true;
 
@@ -150,7 +155,7 @@ export default function CourtCalibrator({
     const handleLoadedMetadata = () => {
       const dur = Number.isFinite(video.duration) ? video.duration : 0;
       setDurationSec(dur);
-      const initial = Math.min(0.2, dur);
+      const initial = Math.min(Math.max(0, initialSeekRef.current), dur);
       setSeekSec(initial);
       video.currentTime = initial;
     };
@@ -412,6 +417,17 @@ export default function CourtCalibrator({
           <span className="w-12 text-right font-mono text-xs text-slate-300">
             {seekSec.toFixed(1)}s
           </span>
+          {typeof initialSeekSec === "number" &&
+            initialSeekSec > 0.5 &&
+            Math.abs(seekSec - initialSeekSec) > 0.5 && (
+              <button
+                type="button"
+                onClick={() => handleSeekChange(Math.min(initialSeekSec, durationSec))}
+                className="shrink-0 rounded-md border border-sky-500/40 bg-sky-500/15 px-2.5 py-1 text-[11px] font-medium text-sky-300 hover:bg-sky-500/25"
+              >
+                Jump to Rally 1
+              </button>
+            )}
         </div>
       )}
 

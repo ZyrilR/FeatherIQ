@@ -13,6 +13,7 @@
     "@aws-sdk/s3-request-presigner": "^3.700.0",
     "@neondatabase/serverless": "^0.10.4",
     "lucide-react": "^0.468.0",
+    "mediabunny": "^1.66.7",
     "next": "^15.1.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"
