@@ -1,12 +1,13 @@
 """
 FeatherIQ Shuttlecock Trackers
 1. TrackNetV3ShuttleTracker: PyTorch implementation of qaz812345/TrackNetV3 (MIT)
-   with automatic weight download and streaming chunked inference.
+   with perspective court-airspace masking and temporal-continuity contour decoding.
 2. MotionShuttleTracker: Lightweight MOG2 + brightness fallback masked to court airspace.
 """
 
 from __future__ import annotations
 
+import math
 import os
 from pathlib import Path
 from typing import List, Optional, Tuple
@@ -165,7 +166,7 @@ def _in_airspace(
 
 
 class TrackNetV3ShuttleTracker:
-    """Streaming TrackNetV3 shuttlecock tracker."""
+    """Streaming TrackNetV3 shuttlecock tracker with court-airspace masking."""
 
     def __init__(self, weights_path: Path) -> None:
         self.device = _select_device()
@@ -198,7 +199,9 @@ class TrackNetV3ShuttleTracker:
             f"seq_len={self.seq_len}, bg_mode='{self.bg_mode}')"
         )
 
-    def _estimate_median_rgb(self, video_path: Path, max_samples: int = 120) -> Tuple[np.ndarray, int, int, int]:
+    def _estimate_median_rgb(
+        self, video_path: Path, max_samples: int = 120
+    ) -> Tuple[np.ndarray, int, int, int]:
         cap = cv2.VideoCapture(str(video_path))
         if not cap.isOpened():
             raise RuntimeError(f"Could not open video for median estimation: {video_path}")
@@ -219,16 +222,14 @@ class TrackNetV3ShuttleTracker:
                 resized = cv2.resize(rgb, (TRACKNET_WIDTH, TRACKNET_HEIGHT), interpolation=cv2.INTER_AREA)
                 samples.append(resized)
         else:
-            step = 1
             frame_i = 0
             while len(samples) < max_samples:
                 ret, frame = cap.read()
                 if not ret:
                     break
-                if frame_i % step == 0:
-                    rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-                    resized = cv2.resize(rgb, (TRACKNET_WIDTH, TRACKNET_HEIGHT), interpolation=cv2.INTER_AREA)
-                    samples.append(resized)
+                rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                resized = cv2.resize(rgb, (TRACKNET_WIDTH, TRACKNET_HEIGHT), interpolation=cv2.INTER_AREA)
+                samples.append(resized)
                 frame_i += 1
         cap.release()
 
@@ -262,8 +263,13 @@ class TrackNetV3ShuttleTracker:
         return torch.from_numpy(stacked).unsqueeze(0).to(self.device, dtype=torch.float32)
 
     @staticmethod
-    def _decode_heatmap(
-        hm: np.ndarray, w_scaler: float, h_scaler: float
+    def _decode_heatmap_continuous(
+        hm: np.ndarray,
+        w_scaler: float,
+        h_scaler: float,
+        orig_diag: float,
+        last_pt: Optional[Tuple[float, float]],
+        gap_frames: int,
     ) -> Optional[Tuple[float, float, float]]:
         binary = (hm > 0.5).astype(np.uint8) * 255
         if np.amax(binary) == 0:
@@ -272,33 +278,76 @@ class TrackNetV3ShuttleTracker:
         if not contours:
             return None
 
-        best_rect = None
-        best_area = -1
+        candidates: List[Tuple[float, float, float, int]] = []
         for c in contours:
             bx, by, bw, bh = cv2.boundingRect(c)
             area = bw * bh
-            if area > best_area:
-                best_area = area
-                best_rect = (bx, by, bw, bh)
+            roi = hm[by : by + bh, bx : bx + bw]
+            peak_conf = float(np.amax(roi)) if roi.size > 0 else float(np.amax(hm))
+            cx = (bx + bw / 2.0) * w_scaler
+            cy = (by + bh / 2.0) * h_scaler
+            candidates.append((cx, cy, peak_conf, area))
 
-        if best_rect is None:
+        if last_pt is not None and gap_frames <= 6:
+            max_r = max(120.0, 0.14 * orig_diag * (gap_frames + 1))
+            near_cands: List[Tuple[float, Tuple[float, float, float]]] = []
+            for cx, cy, conf, _ in candidates:
+                dist = math.hypot(cx - last_pt[0], cy - last_pt[1])
+                if dist <= max_r:
+                    score = conf - 0.35 * (dist / max_r)
+                    near_cands.append((score, (cx, cy, conf)))
+            if near_cands:
+                near_cands.sort(key=lambda item: item[0], reverse=True)
+                return near_cands[0][1]
+
+            if gap_frames <= 2:
+                high_conf = [
+                    (cx, cy, conf, area)
+                    for (cx, cy, conf, area) in candidates
+                    if conf > 0.85
+                ]
+                if not high_conf:
+                    return None
+                candidates = high_conf
+
+        best = max(candidates, key=lambda item: item[2] * math.sqrt(max(1, item[3])))
+        return (best[0], best[1], best[2])
+
+    @staticmethod
+    def _rasterize_airspace_masks(
+        airspace_polygon: Optional[np.ndarray],
+        orig_w: int,
+        orig_h: int,
+    ) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+        if airspace_polygon is None or len(airspace_polygon) < 3:
             return None
-        bx, by, bw, bh = best_rect
-        cx = (bx + bw / 2.0) * w_scaler
-        cy = (by + bh / 2.0) * h_scaler
-        conf = float(np.amax(hm))
-        return (cx, cy, conf)
+        scaled_poly = np.round(
+            airspace_polygon.astype(np.float32)
+            * np.array([TRACKNET_WIDTH / float(orig_w), TRACKNET_HEIGHT / float(orig_h)], dtype=np.float32)
+        ).astype(np.int32)
+        mask_u8 = np.zeros((TRACKNET_HEIGHT, TRACKNET_WIDTH), dtype=np.uint8)
+        cv2.fillPoly(mask_u8, [scaled_poly], 255)
+        mask_bool = mask_u8 > 0
+        mask_f32 = mask_bool.astype(np.float32)
+        return mask_bool, mask_f32
 
     def track_video(
         self,
         video_path: Path,
         airspace_bbox: Optional[Tuple[int, int, int, int]] = None,
+        airspace_polygon: Optional[np.ndarray] = None,
     ) -> List[Optional[Tuple[float, float, float]]]:
-        """Run streaming non-overlapping chunk inference over the video."""
+        """Run streaming chunked inference with out-of-court pixel suppression."""
         median_rgb, orig_w, orig_h, _ = self._estimate_median_rgb(video_path)
         median_chw = np.moveaxis(median_rgb, -1, 0)
+        median_u8 = np.clip(median_rgb, 0.0, 255.0).astype(np.uint8)
         w_scaler = orig_w / float(TRACKNET_WIDTH)
         h_scaler = orig_h / float(TRACKNET_HEIGHT)
+        orig_diag = math.hypot(orig_w, orig_h)
+
+        masks = self._rasterize_airspace_masks(airspace_polygon, orig_w, orig_h)
+        mask_bool: Optional[np.ndarray] = masks[0] if masks is not None else None
+        mask_f32: Optional[np.ndarray] = masks[1] if masks is not None else None
 
         cap = cv2.VideoCapture(str(video_path))
         if not cap.isOpened():
@@ -306,8 +355,11 @@ class TrackNetV3ShuttleTracker:
 
         detections: List[Optional[Tuple[float, float, float]]] = []
         chunk: List[np.ndarray] = []
+        last_pt: Optional[Tuple[float, float]] = None
+        gap_frames = 0
 
         def run_chunk(frames_rgb: List[np.ndarray], real_len: int) -> None:
+            nonlocal last_pt, gap_frames
             padded = list(frames_rgb)
             while len(padded) < self.seq_len:
                 padded.append(padded[-1])
@@ -315,9 +367,23 @@ class TrackNetV3ShuttleTracker:
             with torch.no_grad():
                 heatmaps = self.model(tensor)[0].detach().cpu().numpy()
             for idx in range(real_len):
-                det = self._decode_heatmap(heatmaps[idx], w_scaler, h_scaler)
-                if det is not None and not _in_airspace(det[0], det[1], airspace_bbox):
+                hm = heatmaps[idx]
+                if mask_f32 is not None:
+                    hm = hm * mask_f32
+                det = self._decode_heatmap_continuous(
+                    hm, w_scaler, h_scaler, orig_diag, last_pt, gap_frames
+                )
+                if (
+                    det is not None
+                    and mask_bool is None
+                    and not _in_airspace(det[0], det[1], airspace_bbox)
+                ):
                     det = None
+                if det is not None:
+                    last_pt = (det[0], det[1])
+                    gap_frames = 0
+                else:
+                    gap_frames += 1
                 detections.append(det)
 
         while True:
@@ -326,6 +392,8 @@ class TrackNetV3ShuttleTracker:
                 break
             rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
             resized = cv2.resize(rgb, (TRACKNET_WIDTH, TRACKNET_HEIGHT), interpolation=cv2.INTER_AREA)
+            if mask_bool is not None:
+                resized[~mask_bool] = median_u8[~mask_bool]
             chunk.append(resized)
             if len(chunk) == self.seq_len:
                 run_chunk(chunk, self.seq_len)
@@ -353,6 +421,7 @@ class MotionShuttleTracker:
         self,
         frame: np.ndarray,
         airspace_bbox: Optional[Tuple[int, int, int, int]] = None,
+        airspace_polygon: Optional[np.ndarray] = None,
     ) -> Optional[Tuple[float, float, float]]:
         mask = self.bg_sub.apply(frame)
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
@@ -362,7 +431,11 @@ class MotionShuttleTracker:
             combined, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8)
         )
 
-        if airspace_bbox is not None:
+        if airspace_polygon is not None and len(airspace_polygon) >= 3:
+            poly_mask = np.zeros_like(combined)
+            cv2.fillPoly(poly_mask, [airspace_polygon.astype(np.int32)], 255)
+            combined = cv2.bitwise_and(combined, poly_mask)
+        elif airspace_bbox is not None:
             x0, y0, x1, y1 = airspace_bbox
             roi_mask = np.zeros_like(combined)
             roi_mask[max(0, y0) : max(0, y1), max(0, x0) : max(0, x1)] = 255
@@ -387,6 +460,7 @@ class MotionShuttleTracker:
         self,
         video_path: Path,
         airspace_bbox: Optional[Tuple[int, int, int, int]] = None,
+        airspace_polygon: Optional[np.ndarray] = None,
     ) -> List[Optional[Tuple[float, float, float]]]:
         cap = cv2.VideoCapture(str(video_path))
         if not cap.isOpened():
@@ -396,6 +470,12 @@ class MotionShuttleTracker:
             ret, frame = cap.read()
             if not ret:
                 break
-            detections.append(self.detect(frame, airspace_bbox=airspace_bbox))
+            detections.append(
+                self.detect(
+                    frame,
+                    airspace_bbox=airspace_bbox,
+                    airspace_polygon=airspace_polygon,
+                )
+            )
         cap.release()
         return detections

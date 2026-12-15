@@ -89,10 +89,11 @@ def generate_coaching_feedback(
     player_shots = [s for s in shots if s["player_label"] == target_player]
     prompt = f"""
 You are an elite badminton coach analyzing a match clip for player {target_player}.
+The match summary (including shot_type_counts and players_tracked) reflects ALL players on the court; tailor your strengths, weaknesses, and drills specifically to {target_player}.
 Return ONLY valid JSON with keys: "summary" (string), "strengths" (list of 2-3 strings),
 "lacking" (list of 2-3 specific weaknesses), and "drills" (list of 2-3 actionable drills).
 
-Match summary: {json.dumps(summary)}
+All-court match summary: {json.dumps(summary)}
 Player {target_player} shots: {json.dumps(player_shots[:60])}
 """
     try:
