@@ -31,6 +31,8 @@ interface MatchRecord {
     max_speed_kmh?: number;
     avg_quality_score?: number;
     distance_covered_ft?: Record<string, number>;
+    shot_type_counts?: Record<string, number>;
+    players_tracked?: string[];
     shuttle_tracker?: string;
     shuttle_detection_rate?: number;
   };
@@ -205,6 +207,28 @@ export default function MatchDashboard({ matchId, onDeleted }: MatchDashboardPro
       ? `${Math.round(stats.shuttle_detection_rate * 100)}%`
       : null;
 
+  const shotTypesOrder = ["Serve", "Clear", "Drop", "Drive", "Smash", "Net"];
+  const shotTypeCounts: Record<string, number> = {
+    Serve: 0,
+    Clear: 0,
+    Drop: 0,
+    Drive: 0,
+    Smash: 0,
+    Net: 0,
+  };
+  if (stats.shot_type_counts) {
+    for (const [k, v] of Object.entries(stats.shot_type_counts)) {
+      shotTypeCounts[k] = (shotTypeCounts[k] || 0) + (Number(v) || 0);
+    }
+  } else {
+    for (const s of shots) {
+      shotTypeCounts[s.shot_type] = (shotTypeCounts[s.shot_type] || 0) + 1;
+    }
+  }
+  const topShotEntry = Object.entries(shotTypeCounts)
+    .filter(([, count]) => count > 0)
+    .sort((a, b) => b[1] - a[1])[0];
+
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-start justify-between gap-3">
@@ -252,19 +276,56 @@ export default function MatchDashboard({ matchId, onDeleted }: MatchDashboardPro
         </div>
         <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
           <div className="flex items-center gap-2 text-xs text-slate-400">
-            <Flame className="h-4 w-4 text-fuchsia-400" /> Your Distance
+            <Flame className="h-4 w-4 text-fuchsia-400" /> Top Shot Type (All Players)
           </div>
           <div className="mt-2 text-2xl font-bold text-white">
-            {stats.distance_covered_ft?.[match.target_player_label] ?? "--"} ft
+            {topShotEntry ? `${topShotEntry[0]} (${topShotEntry[1]})` : "--"}
           </div>
+        </div>
+      </div>
+
+      {/* All-Court Shot Types Breakdown */}
+      <div className="rounded-xl border border-slate-800 bg-slate-900/60 px-4 py-3">
+        <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+          <span className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+            Shot Types Used (All Players on Court)
+          </span>
+          {stats.players_tracked && stats.players_tracked.length > 0 && (
+            <span className="text-xs text-slate-400">
+              Tracked: {stats.players_tracked.join(", ")}
+            </span>
+          )}
+        </div>
+        <div className="flex flex-wrap gap-2">
+          {shotTypesOrder.map((stype) => {
+            const count = shotTypeCounts[stype] || 0;
+            return (
+              <span
+                key={stype}
+                className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium ${
+                  count > 0
+                    ? "border-sky-500/40 bg-sky-500/10 text-sky-200"
+                    : "border-slate-800 bg-slate-950/50 text-slate-500"
+                }`}
+              >
+                <span>{stype}</span>
+                <span className="font-bold">{count}</span>
+              </span>
+            );
+          })}
         </div>
       </div>
 
       {/* Gemini Coaching AI Panel */}
       <div className="rounded-2xl border border-sky-500/30 bg-slate-900/80 p-6 space-y-4">
-        <div className="flex items-center gap-2 text-sky-400 font-semibold">
-          <Target className="h-5 w-5" />
-          Gemini AI Skill Assessment ({match.target_player_label})
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 text-sky-400 font-semibold">
+            <Target className="h-5 w-5" />
+            Gemini AI Skill Assessment — Personalized for {match.target_player_label}
+          </div>
+          <span className="text-xs text-slate-400">
+            All metrics &amp; video overlays above cover every player on court
+          </span>
         </div>
         {feedback.summary && <p className="text-sm text-slate-200">{feedback.summary}</p>}
         <div className="grid gap-4 md:grid-cols-3">
@@ -328,7 +389,7 @@ export default function MatchDashboard({ matchId, onDeleted }: MatchDashboardPro
                   ) : null}
                 </td>
                 <td className="px-4 py-2.5">
-                  {Math.round(s.speed_kmh)} km/h ({Math.round(s.speed_mph)} mph)
+                  {Math.round(s.speed_kmh)} km/h
                 </td>
                 <td className="px-4 py-2.5">{s.quality_score} / 10</td>
                 <td className="px-4 py-2.5 text-slate-400">{s.timestamp_sec}s</td>

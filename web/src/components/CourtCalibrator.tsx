@@ -9,6 +9,7 @@ import {
   COURT_LENGTH_M,
   COURT_WIDTH_M,
   COURT_WIREFRAME_SEGMENTS,
+  buildCourtAirspacePreviewPolygon,
   computeHomography,
   projectPoint,
 } from "@/lib/courtPresets";
@@ -182,10 +183,40 @@ export default function CourtCalibrator({
     canvas.height = frameImage.height;
     ctx.drawImage(frameImage, 0, 0);
 
-    // Draw projected full BWF court wireframe when all 4 corners are placed
+    // Draw projected full BWF court wireframe & shaded court-focus airspace when all 4 corners are placed
     if (corners.length === 4) {
       const H = computeHomography(preset.dstMeters, corners);
       if (H) {
+        const airspacePoly = buildCourtAirspacePreviewPolygon(H);
+        if (airspacePoly && airspacePoly.length >= 3) {
+          ctx.save();
+          ctx.beginPath();
+          ctx.rect(0, 0, canvas.width, canvas.height);
+          airspacePoly.forEach(([nx, ny], idx) => {
+            const px = nx * canvas.width;
+            const py = ny * canvas.height;
+            if (idx === 0) ctx.moveTo(px, py);
+            else ctx.lineTo(px, py);
+          });
+          ctx.closePath();
+          ctx.fillStyle = "rgba(2, 6, 23, 0.50)";
+          ctx.fill("evenodd");
+
+          ctx.beginPath();
+          airspacePoly.forEach(([nx, ny], idx) => {
+            const px = nx * canvas.width;
+            const py = ny * canvas.height;
+            if (idx === 0) ctx.moveTo(px, py);
+            else ctx.lineTo(px, py);
+          });
+          ctx.closePath();
+          ctx.strokeStyle = "rgba(56, 189, 248, 0.65)";
+          ctx.lineWidth = Math.max(1.5, canvas.width / 640);
+          ctx.setLineDash([6, 6]);
+          ctx.stroke();
+          ctx.restore();
+        }
+
         ctx.save();
         for (const seg of COURT_WIREFRAME_SEGMENTS) {
           const p1 = projectPoint(H, seg.x1, seg.y1);
@@ -386,7 +417,10 @@ export default function CourtCalibrator({
 
       <div className="space-y-2">
         <label className="block text-sm font-medium text-slate-200">
-          Which player are you?
+          Which player are you?{" "}
+          <span className="text-xs font-normal text-slate-400">
+            (used only to personalize Gemini AI coaching)
+          </span>
         </label>
         <div className="flex flex-wrap gap-2">
           {playerOptions.map((p) => (

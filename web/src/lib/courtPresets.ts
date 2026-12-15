@@ -234,3 +234,68 @@ export function projectPoint(
   if (!Number.isFinite(px) || !Number.isFinite(py)) return null;
   return [px, py];
 }
+
+function projectPointInFront(
+  H: readonly number[],
+  x: number,
+  y: number,
+  sign: number
+): [number, number] | null {
+  if (H.length !== 9) return null;
+  const denom = (H[6] * x + H[7] * y + H[8]) * sign;
+  if (denom <= 1e-5) return null;
+  const px = ((H[0] * x + H[1] * y + H[2]) * sign) / denom;
+  const py = ((H[3] * x + H[4] * y + H[5]) * sign) / denom;
+  if (!Number.isFinite(px) || !Number.isFinite(py)) return null;
+  return [px, py];
+}
+
+function clamp01(v: number): number {
+  return Math.max(0, Math.min(1, v));
+}
+
+/**
+ * Mirror cv-worker/pipeline.py's perspective court-airspace polygon in normalized 0..1
+ * coordinates so users can verify adjacent courts are masked out before uploading.
+ */
+export function buildCourtAirspacePreviewPolygon(
+  H: readonly number[]
+): [number, number][] | null {
+  if (H.length !== 9) return null;
+  // (3.05, 4.34) lies inside the calibrated region for all 4 BWF presets
+  const centerDenom = H[6] * 3.05 + H[7] * 4.34 + H[8];
+  if (Math.abs(centerDenom) < 1e-8) return null;
+  const sign = centerDenom < 0 ? -1 : 1;
+
+  const farL = projectPointInFront(H, -0.45, -0.5, sign);
+  const farR = projectPointInFront(H, COURT_WIDTH_M + 0.45, -0.5, sign);
+  const netL = projectPointInFront(H, -0.45, NET_Y_M, sign);
+  const netR = projectPointInFront(H, COURT_WIDTH_M + 0.45, NET_Y_M, sign);
+  const nearL = projectPointInFront(H, -0.45, COURT_LENGTH_M + 0.4, sign);
+  const nearR = projectPointInFront(H, COURT_WIDTH_M + 0.45, COURT_LENGTH_M + 0.4, sign);
+
+  if (!farL || !farR || !netL || !netR) return null;
+
+  const midW = Math.max(0.05, netR[0] - netL[0]);
+  const ceilLX = clamp01(Math.min(netL[0], farL[0]) - 0.12 * midW);
+  const ceilRX = clamp01(Math.max(netR[0], farR[0]) + 0.12 * midW);
+
+  const netLX = clamp01(netL[0]);
+  const netLY = clamp01(netL[1]);
+  const netRX = clamp01(netR[0]);
+  const netRY = clamp01(netR[1]);
+
+  const nearLX = nearL ? clamp01(nearL[0]) : 0;
+  const nearLY = nearL ? clamp01(nearL[1] + 0.05) : 1;
+  const nearRX = nearR ? clamp01(nearR[0]) : 1;
+  const nearRY = nearR ? clamp01(nearR[1] + 0.05) : 1;
+
+  return [
+    [ceilLX, 0],
+    [ceilRX, 0],
+    [netRX, netRY],
+    [nearRX, nearRY],
+    [nearLX, nearLY],
+    [netLX, netLY],
+  ];
+}
