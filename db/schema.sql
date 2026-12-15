@@ -24,6 +24,7 @@ CREATE TABLE IF NOT EXISTS matches (
     fps NUMERIC(6, 2),
     speed_confidence TEXT, -- 'high' (120fps+), 'medium' (60fps), 'estimated' (30fps)
     court_corners JSONB NOT NULL, -- [[x1,y1], [x2,y2], [x3,y3], [x4,y4]] normalized 0..1
+    calibration_preset TEXT NOT NULL DEFAULT 'full_doubles',
     summary_stats JSONB, -- total shots, avg/max smash speed, distance covered, etc.
     coaching_feedback JSONB, -- Gemini AI assessment: strengths, weaknesses, drills
     status TEXT NOT NULL DEFAULT 'queued' CHECK (status IN ('queued', 'processing', 'completed', 'failed')),

@@ -1,7 +1,8 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
-import { Activity, Award, Flame, Gauge, Loader2, Target } from "lucide-react";
+import { Activity, Award, Flame, Gauge, Loader2, Target, Trash2 } from "lucide-react";
+import { CALIBRATION_PRESETS, isValidCalibrationPreset } from "@/lib/courtPresets";
 
 interface ShotRow {
   id: string;
@@ -20,6 +21,7 @@ interface MatchRecord {
   title: string;
   match_format: string;
   target_player_label: string;
+  calibration_preset?: string;
   status: "queued" | "processing" | "completed" | "failed";
   fps?: number;
   speed_confidence?: string;
@@ -29,6 +31,8 @@ interface MatchRecord {
     max_speed_kmh?: number;
     avg_quality_score?: number;
     distance_covered_ft?: Record<string, number>;
+    shuttle_tracker?: string;
+    shuttle_detection_rate?: number;
   };
   coaching_feedback?: {
     summary?: string;
@@ -38,14 +42,26 @@ interface MatchRecord {
   };
 }
 
-export default function MatchDashboard({ matchId }: { matchId: string }) {
+interface MatchDashboardProps {
+  matchId: string;
+  onDeleted?: (matchId: string) => void;
+}
+
+export default function MatchDashboard({ matchId, onDeleted }: MatchDashboardProps) {
   const [match, setMatch] = useState<MatchRecord | null>(null);
   const [shots, setShots] = useState<ShotRow[]>([]);
   const [videoUrl, setVideoUrl] = useState<string | null>(null);
 
+  const [confirmingDelete, setConfirmingDelete] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+
   useEffect(() => {
     let timer: ReturnType<typeof setTimeout> | null = null;
     let active = true;
+
+    setConfirmingDelete(false);
+    setDeleteError(null);
 
     const load = async () => {
       const res = await fetch(`/api/matches/${matchId}`);
@@ -69,27 +85,101 @@ export default function MatchDashboard({ matchId }: { matchId: string }) {
     };
   }, [matchId]);
 
+  const handleDelete = async () => {
+    setDeleting(true);
+    setDeleteError(null);
+    try {
+      const res = await fetch(`/api/matches/${matchId}`, { method: "DELETE" });
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        throw new Error(errData.error || "Failed to delete match");
+      }
+      onDeleted?.(matchId);
+    } catch (err) {
+      setDeleteError(err instanceof Error ? err.message : "Failed to delete match");
+      setDeleting(false);
+    }
+  };
+
+  const renderDeleteControl = () => (
+    <div className="flex flex-col items-end gap-1">
+      {confirmingDelete ? (
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            disabled={deleting}
+            onClick={handleDelete}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-rose-500 disabled:opacity-50"
+          >
+            {deleting ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Trash2 className="h-3.5 w-3.5" />
+            )}
+            {deleting ? "Deleting..." : "Confirm Delete"}
+          </button>
+          <button
+            type="button"
+            disabled={deleting}
+            onClick={() => setConfirmingDelete(false)}
+            className="rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-300 hover:bg-slate-700 disabled:opacity-50"
+          >
+            Cancel
+          </button>
+        </div>
+      ) : (
+        <button
+          type="button"
+          onClick={() => setConfirmingDelete(true)}
+          className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/30 bg-rose-950/30 px-3 py-1.5 text-xs font-medium text-rose-300 hover:bg-rose-950/60"
+        >
+          <Trash2 className="h-3.5 w-3.5" />
+          Delete Match
+        </button>
+      )}
+      {deleteError && <p className="text-xs text-rose-400">{deleteError}</p>}
+    </div>
+  );
+
   if (!match) {
     return (
-      <div className="flex items-center gap-2 rounded-2xl border border-slate-800 bg-slate-900/60 p-8 text-slate-400">
-        <Loader2 className="h-5 w-5 animate-spin text-sky-400" />
-        Loading match analytics...
+      <div className="flex items-center justify-between gap-2 rounded-2xl border border-slate-800 bg-slate-900/60 p-8 text-slate-400">
+        <div className="flex items-center gap-2">
+          <Loader2 className="h-5 w-5 animate-spin text-sky-400" />
+          Loading match analytics...
+        </div>
+        {renderDeleteControl()}
       </div>
     );
   }
 
+  const presetLabel = isValidCalibrationPreset(match.calibration_preset)
+    ? CALIBRATION_PRESETS[match.calibration_preset].shortLabel
+    : "Full Doubles";
+
   if (match.status === "queued" || match.status === "processing") {
     return (
-      <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-8 text-center">
-        <Loader2 className="mx-auto h-8 w-8 animate-spin text-sky-400" />
-        <h3 className="mt-4 text-lg font-semibold text-white">
-          {match.status === "queued"
-            ? "Waiting for Google Colab Vision AI Worker..."
-            : "Analyzing Shuttle Speed, Footwork & Shot Quality..."}
-        </h3>
-        <p className="mt-1 text-sm text-slate-400">
-          Make sure your Google Colab notebook cell is running. This page updates automatically.
-        </p>
+      <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-8">
+        <div className="mb-4 flex items-center justify-between gap-3">
+          <div className="text-left">
+            <h2 className="text-base font-semibold text-white">{match.title}</h2>
+            <p className="text-xs text-slate-400">
+              {match.match_format.toUpperCase()} · {presetLabel} · Claimed: {match.target_player_label}
+            </p>
+          </div>
+          {renderDeleteControl()}
+        </div>
+        <div className="py-4 text-center">
+          <Loader2 className="mx-auto h-8 w-8 animate-spin text-sky-400" />
+          <h3 className="mt-4 text-lg font-semibold text-white">
+            {match.status === "queued"
+              ? "Waiting for Vision AI Worker..."
+              : "Analyzing Shuttle Speed, Footwork & Shot Quality..."}
+          </h3>
+          <p className="mt-1 text-sm text-slate-400">
+            Make sure your local `worker.py` or Colab notebook is running. This page updates automatically.
+          </p>
+        </div>
       </div>
     );
   }
@@ -97,25 +187,38 @@ export default function MatchDashboard({ matchId }: { matchId: string }) {
   if (match.status === "failed") {
     return (
       <div className="rounded-2xl border border-rose-500/40 bg-rose-950/20 p-6 text-rose-200">
-        <h3 className="font-semibold">Analysis Failed</h3>
-        <p className="mt-1 text-sm text-rose-300">{match.error_message || "Unknown error."}</p>
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <h3 className="font-semibold">Analysis Failed — {match.title}</h3>
+            <p className="mt-1 text-sm text-rose-300">{match.error_message || "Unknown error."}</p>
+          </div>
+          {renderDeleteControl()}
+        </div>
       </div>
     );
   }
 
   const stats = match.summary_stats || {};
   const feedback = match.coaching_feedback || {};
+  const detectionPct =
+    typeof stats.shuttle_detection_rate === "number"
+      ? `${Math.round(stats.shuttle_detection_rate * 100)}%`
+      : null;
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-wrap items-center justify-between gap-3">
+      <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
           <h2 className="text-xl font-bold text-white">{match.title}</h2>
           <p className="text-xs text-slate-400">
-            {match.match_format.toUpperCase()} · Claimed Player: {match.target_player_label} ·{" "}
-            {match.fps || 30} FPS ({match.speed_confidence || "estimated"} speed confidence)
+            {match.match_format.toUpperCase()} · {presetLabel} · Claimed Player:{" "}
+            {match.target_player_label} · {match.fps || 30} FPS (
+            {match.speed_confidence || "estimated"} speed confidence)
+            {stats.shuttle_tracker ? ` · Engine: ${stats.shuttle_tracker}` : ""}
+            {detectionPct ? ` (${detectionPct} shuttle tracked)` : ""}
           </p>
         </div>
+        {renderDeleteControl()}
       </div>
 
       {videoUrl && (
@@ -216,7 +319,14 @@ export default function MatchDashboard({ matchId }: { matchId: string }) {
               <tr key={s.id}>
                 <td className="px-4 py-2.5">{s.shot_number}</td>
                 <td className="px-4 py-2.5 font-medium">{s.player_label}</td>
-                <td className="px-4 py-2.5">{s.shot_type}</td>
+                <td className="px-4 py-2.5">
+                  {s.shot_type}
+                  {s.is_unforced_error ? (
+                    <span className="ml-2 rounded bg-rose-500/20 px-1.5 py-0.5 text-[10px] font-medium text-rose-300">
+                      OUT/NET
+                    </span>
+                  ) : null}
+                </td>
                 <td className="px-4 py-2.5">
                   {Math.round(s.speed_kmh)} km/h ({Math.round(s.speed_mph)} mph)
                 </td>

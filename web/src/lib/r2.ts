@@ -2,6 +2,7 @@ import {
   S3Client,
   PutObjectCommand,
   GetObjectCommand,
+  DeleteObjectCommand,
   ListObjectsV2Command,
 } from "@aws-sdk/client-s3";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
@@ -72,4 +73,16 @@ export async function createDownloadPresignedUrl(key: string) {
     Key: key,
   });
   return getSignedUrl(client, cmd, { expiresIn: 3600 });
+}
+
+export async function deleteObjectIfExists(key: string): Promise<void> {
+  if (!key) return;
+  const bucket = process.env.R2_BUCKET_NAME || "featheriq-videos";
+  const client = getR2Client();
+  await client.send(
+    new DeleteObjectCommand({
+      Bucket: bucket,
+      Key: key,
+    })
+  );
 }

@@ -4,6 +4,7 @@ import React, { useEffect, useState } from "react";
 import { Upload, Video, Sparkles, ChevronRight } from "lucide-react";
 import CourtCalibrator from "@/components/CourtCalibrator";
 import MatchDashboard from "@/components/MatchDashboard";
+import { CalibrationPresetId } from "@/lib/courtPresets";
 
 interface MatchSummaryItem {
   id: string;
@@ -19,6 +20,7 @@ export default function HomePage() {
 
   const [title, setTitle] = useState("");
   const [matchFormat, setMatchFormat] = useState<"singles" | "doubles">("doubles");
+  const [calibrationPreset, setCalibrationPreset] = useState<CalibrationPresetId>("full_doubles");
   const [videoFile, setVideoFile] = useState<File | null>(null);
   const [corners, setCorners] = useState<[number, number][]>([]);
   const [targetPlayer, setTargetPlayer] = useState("P1");
@@ -79,6 +81,7 @@ export default function HomePage() {
           targetPlayerLabel: targetPlayer,
           rawVideoKey: key,
           courtCorners: corners,
+          calibrationPreset,
         }),
       });
       if (!matchRes.ok) throw new Error("Failed to queue analysis job");
@@ -87,6 +90,7 @@ export default function HomePage() {
       setSelectedMatchId(matchId);
       setVideoFile(null);
       setCorners([]);
+      setCalibrationPreset("full_doubles");
       setTitle("");
       await loadMatches();
     } catch (err) {
@@ -120,7 +124,13 @@ export default function HomePage() {
       <div className="grid gap-8 lg:grid-cols-[1fr_300px]">
         <section>
           {selectedMatchId ? (
-            <MatchDashboard matchId={selectedMatchId} />
+            <MatchDashboard
+              matchId={selectedMatchId}
+              onDeleted={() => {
+                setSelectedMatchId(null);
+                void loadMatches();
+              }}
+            />
           ) : (
             <form
               onSubmit={handleAnalyze}
@@ -182,6 +192,8 @@ export default function HomePage() {
                 <CourtCalibrator
                   videoFile={videoFile}
                   matchFormat={matchFormat}
+                  calibrationPreset={calibrationPreset}
+                  onCalibrationPresetChange={setCalibrationPreset}
                   corners={corners}
                   onCornersChange={setCorners}
                   targetPlayer={targetPlayer}
