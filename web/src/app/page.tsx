@@ -5,7 +5,13 @@ import { Upload, Video, Sparkles, ChevronRight } from "lucide-react";
 import CourtCalibrator from "@/components/CourtCalibrator";
 import MatchDashboard from "@/components/MatchDashboard";
 import VideoRallyEditor, { EditorMode } from "@/components/VideoRallyEditor";
-import { CalibrationPresetId } from "@/lib/courtPresets";
+import {
+  CALIBRATION_PRESETS,
+  COURT_INTERSECTION_MAP,
+  CalibrationPresetId,
+  areCourtPointsNonCollinear,
+  computeHomography,
+} from "@/lib/courtPresets";
 import {
   MAX_CLIP_UPLOAD_BYTES,
   RallyClip,
@@ -31,6 +37,7 @@ export default function HomePage() {
   const [editorMode, setEditorMode] = useState<EditorMode>("full");
   const [rallyClips, setRallyClips] = useState<RallyClip[]>([]);
   const [corners, setCorners] = useState<[number, number][]>([]);
+  const [customIntersectionIds, setCustomIntersectionIds] = useState<string[]>([]);
   const [targetPlayer, setTargetPlayer] = useState("P1");
   const [submitting, setSubmitting] = useState(false);
   const [progressStatus, setProgressStatus] = useState<{
@@ -58,9 +65,33 @@ export default function HomePage() {
     loadMatches();
   }, []);
 
+  const activeDstMeters: [number, number][] =
+    calibrationPreset === "custom"
+      ? customIntersectionIds
+          .map((id) => COURT_INTERSECTION_MAP[id])
+          .filter((pt): pt is NonNullable<typeof pt> => Boolean(pt))
+          .map((pt) => [pt.x_m, pt.y_m])
+      : CALIBRATION_PRESETS[calibrationPreset].dstMeters;
+
+  const hasValidCalibration =
+    corners.length === 4 &&
+    activeDstMeters.length === 4 &&
+    areCourtPointsNonCollinear(activeDstMeters) &&
+    computeHomography(activeDstMeters, corners) !== null;
+
+  const serializedCourtCorners =
+    calibrationPreset === "custom" && hasValidCalibration
+      ? corners.map(([nx, ny], idx) => [
+          nx,
+          ny,
+          activeDstMeters[idx][0],
+          activeDstMeters[idx][1],
+        ])
+      : corners;
+
   const handleAnalyze = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!videoFile || corners.length !== 4) return;
+    if (!videoFile || !hasValidCalibration) return;
 
     if (editorMode === "full" && videoFile.size > MAX_CLIP_UPLOAD_BYTES) {
       setError("Video exceeds 250 MB. Split it into individual rally clips before uploading.");
@@ -132,7 +163,7 @@ export default function HomePage() {
           matchFormat,
           targetPlayerLabel: targetPlayer,
           rawVideoKey: key,
-          courtCorners: corners,
+          courtCorners: serializedCourtCorners,
           calibrationPreset,
         }),
       });
@@ -197,6 +228,7 @@ export default function HomePage() {
       setEditorMode("full");
       setRallyClips([]);
       setCorners([]);
+      setCustomIntersectionIds([]);
       setCalibrationPreset("full_doubles");
       setTitle("");
       await loadMatches();
@@ -218,7 +250,7 @@ export default function HomePage() {
 
   const canSubmit =
     Boolean(videoFile) &&
-    corners.length === 4 &&
+    hasValidCalibration &&
     !submitting &&
     (editorMode === "full"
       ? (videoFile?.size ?? 0) <= MAX_CLIP_UPLOAD_BYTES
@@ -310,6 +342,7 @@ export default function HomePage() {
                       setVideoFile(f);
                       setRallyClips([]);
                       setCorners([]);
+                      setCustomIntersectionIds([]);
                       setError(null);
                       setEditorMode(f && f.size > MAX_CLIP_UPLOAD_BYTES ? "split" : "full");
                     }}
@@ -335,6 +368,8 @@ export default function HomePage() {
                     onCalibrationPresetChange={setCalibrationPreset}
                     corners={corners}
                     onCornersChange={setCorners}
+                    customIntersectionIds={customIntersectionIds}
+                    onCustomIntersectionIdsChange={setCustomIntersectionIds}
                     targetPlayer={targetPlayer}
                     onTargetPlayerChange={setTargetPlayer}
                     initialSeekSec={rallyClips[0]?.startSec}

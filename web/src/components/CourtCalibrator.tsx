@@ -5,12 +5,16 @@ import { RotateCcw, Undo2 } from "lucide-react";
 import {
   CALIBRATION_PRESET_LIST,
   CALIBRATION_PRESETS,
+  COURT_INTERSECTIONS,
+  COURT_INTERSECTION_MAP,
   CalibrationPresetId,
   COURT_LENGTH_M,
   COURT_WIDTH_M,
   COURT_WIREFRAME_SEGMENTS,
+  areCourtPointsNonCollinear,
   buildCourtAirspacePreviewPolygon,
   computeHomography,
+  getCourtPointsSpread,
   projectPoint,
 } from "@/lib/courtPresets";
 
@@ -21,6 +25,8 @@ interface CourtCalibratorProps {
   onCalibrationPresetChange: (preset: CalibrationPresetId) => void;
   corners: [number, number][];
   onCornersChange: (corners: [number, number][]) => void;
+  customIntersectionIds?: string[];
+  onCustomIntersectionIdsChange?: (ids: string[]) => void;
   targetPlayer: string;
   onTargetPlayerChange: (label: string) => void;
   initialSeekSec?: number;
@@ -41,69 +47,157 @@ const DOUBLES_PLAYER_OPTIONS = [
 function MiniCourtDiagram({
   presetId,
   nextCornerIndex,
+  customIntersectionIds,
+  onToggleCustomIntersection,
 }: {
   presetId: CalibrationPresetId;
   nextCornerIndex: number;
+  customIntersectionIds: string[];
+  onToggleCustomIntersection?: (id: string) => void;
 }) {
   const preset = CALIBRATION_PRESETS[presetId];
   const pad = 1.2;
   const vbW = COURT_WIDTH_M + pad * 2;
   const vbH = COURT_LENGTH_M + pad * 2;
+  const isCustom = presetId === "custom";
 
   return (
-    <svg
-      viewBox={`${-pad} ${-pad} ${vbW} ${vbH}`}
-      className="h-36 w-20 shrink-0 rounded-lg border border-slate-800 bg-slate-950/90"
-      aria-label="Court corner calibration target diagram"
-    >
-      <rect
-        x={0}
-        y={0}
-        width={COURT_WIDTH_M}
-        height={COURT_LENGTH_M}
-        fill="rgba(15, 65, 110, 0.35)"
-        stroke="#475569"
-        strokeWidth={0.18}
-      />
-      {COURT_WIREFRAME_SEGMENTS.map((seg, i) => (
-        <line
-          key={i}
-          x1={seg.x1}
-          y1={seg.y1}
-          x2={seg.x2}
-          y2={seg.y2}
-          stroke={seg.isNet ? "#f59e0b" : "#64748b"}
-          strokeWidth={seg.isNet ? 0.25 : 0.14}
-          strokeDasharray={seg.isNet ? "0.4 0.3" : undefined}
+    <div className="flex shrink-0 items-center gap-3">
+      <svg
+        viewBox={`${-pad} ${-pad} ${vbW} ${vbH}`}
+        className={
+          isCustom
+            ? "h-64 w-36 shrink-0 rounded-lg border border-sky-500/40 bg-slate-950/90"
+            : "h-36 w-20 shrink-0 rounded-lg border border-slate-800 bg-slate-950/90"
+        }
+        aria-label="Court corner calibration target diagram"
+      >
+        <rect
+          x={0}
+          y={0}
+          width={COURT_WIDTH_M}
+          height={COURT_LENGTH_M}
+          fill="rgba(15, 65, 110, 0.35)"
+          stroke="#475569"
+          strokeWidth={0.18}
         />
-      ))}
-      {preset.dstMeters.map(([mx, my], idx) => {
-        const isPlaced = idx < nextCornerIndex;
-        const isNext = idx === nextCornerIndex;
-        return (
-          <g key={idx}>
-            <circle
-              cx={mx}
-              cy={my}
-              r={isNext ? 0.68 : 0.52}
-              fill={isPlaced ? "#22c55e" : isNext ? "#38bdf8" : "#1e293b"}
-              stroke="#ffffff"
-              strokeWidth={0.15}
-            />
-            <text
-              x={mx}
-              y={my + 0.24}
-              textAnchor="middle"
-              fontSize={0.7}
-              fontWeight="bold"
-              fill="#ffffff"
-            >
-              {idx + 1}
-            </text>
-          </g>
-        );
-      })}
-    </svg>
+        {COURT_WIREFRAME_SEGMENTS.map((seg, i) => (
+          <line
+            key={i}
+            x1={seg.x1}
+            y1={seg.y1}
+            x2={seg.x2}
+            y2={seg.y2}
+            stroke={seg.isNet ? "#f59e0b" : "#64748b"}
+            strokeWidth={seg.isNet ? 0.25 : 0.14}
+            strokeDasharray={seg.isNet ? "0.4 0.3" : undefined}
+          />
+        ))}
+        {isCustom
+          ? COURT_INTERSECTIONS.map((pt) => {
+              const selIdx = customIntersectionIds.indexOf(pt.id);
+              const isSelected = selIdx !== -1;
+              const isPlaced = isSelected && selIdx < nextCornerIndex;
+              const isNext = isSelected && selIdx === nextCornerIndex;
+              return (
+                <g
+                  key={pt.id}
+                  onClick={() => onToggleCustomIntersection?.(pt.id)}
+                  className="cursor-pointer"
+                >
+                  <title>{pt.label}</title>
+                  <circle cx={pt.x_m} cy={pt.y_m} r={0.75} fill="transparent" />
+                  <circle
+                    cx={pt.x_m}
+                    cy={pt.y_m}
+                    r={isNext ? 0.62 : isSelected ? 0.54 : 0.3}
+                    fill={
+                      isPlaced
+                        ? "#22c55e"
+                        : isNext
+                          ? "#38bdf8"
+                          : isSelected
+                            ? "#0284c7"
+                            : "#334155"
+                    }
+                    stroke={isSelected ? "#ffffff" : "#94a3b8"}
+                    strokeWidth={isSelected ? 0.16 : 0.1}
+                  />
+                  {isSelected && (
+                    <text
+                      x={pt.x_m}
+                      y={pt.y_m + 0.22}
+                      textAnchor="middle"
+                      fontSize={0.65}
+                      fontWeight="bold"
+                      fill="#ffffff"
+                      pointerEvents="none"
+                    >
+                      {selIdx + 1}
+                    </text>
+                  )}
+                </g>
+              );
+            })
+          : preset.dstMeters.map(([mx, my], idx) => {
+              const isPlaced = idx < nextCornerIndex;
+              const isNext = idx === nextCornerIndex;
+              return (
+                <g key={idx}>
+                  <circle
+                    cx={mx}
+                    cy={my}
+                    r={isNext ? 0.68 : 0.52}
+                    fill={isPlaced ? "#22c55e" : isNext ? "#38bdf8" : "#1e293b"}
+                    stroke="#ffffff"
+                    strokeWidth={0.15}
+                  />
+                  <text
+                    x={mx}
+                    y={my + 0.24}
+                    textAnchor="middle"
+                    fontSize={0.7}
+                    fontWeight="bold"
+                    fill="#ffffff"
+                  >
+                    {idx + 1}
+                  </text>
+                </g>
+              );
+            })}
+      </svg>
+
+      {isCustom && (
+        <div className="w-44 space-y-1.5 text-[11px]">
+          <div className="font-semibold uppercase tracking-wider text-slate-400">
+            Picked Intersections ({customIntersectionIds.length}/4)
+          </div>
+          {[0, 1, 2, 3].map((slotIdx) => {
+            const id = customIntersectionIds[slotIdx];
+            const info = id ? COURT_INTERSECTION_MAP[id] : null;
+            const isPlaced = slotIdx < nextCornerIndex;
+            const isNext = Boolean(info) && slotIdx === nextCornerIndex;
+            return (
+              <div
+                key={slotIdx}
+                className={`flex items-center gap-1.5 rounded-md border px-2 py-1 ${
+                  isPlaced
+                    ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-200"
+                    : isNext
+                      ? "border-sky-500/50 bg-sky-500/15 text-sky-200"
+                      : "border-slate-800 bg-slate-900/60 text-slate-400"
+                }`}
+              >
+                <span className="font-bold">{slotIdx + 1}.</span>
+                <span className="truncate">
+                  {info ? info.shortLabel : "Click dot on court"}
+                </span>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
   );
 }
 
@@ -114,6 +208,8 @@ export default function CourtCalibrator({
   onCalibrationPresetChange,
   corners,
   onCornersChange,
+  customIntersectionIds = [],
+  onCustomIntersectionIdsChange,
   targetPlayer,
   onTargetPlayerChange,
   initialSeekSec,
@@ -129,6 +225,25 @@ export default function CourtCalibrator({
   const [seekSec, setSeekSec] = useState<number>(0.2);
 
   const preset = CALIBRATION_PRESETS[calibrationPreset];
+  const isCustomMode = calibrationPreset === "custom";
+  const activeDstMeters: [number, number][] = isCustomMode
+    ? customIntersectionIds
+        .map((id) => COURT_INTERSECTION_MAP[id])
+        .filter((pt): pt is NonNullable<typeof pt> => Boolean(pt))
+        .map((pt) => [pt.x_m, pt.y_m])
+    : preset.dstMeters;
+
+  const isCustomCollinear =
+    isCustomMode &&
+    activeDstMeters.length === 4 &&
+    !areCourtPointsNonCollinear(activeDstMeters);
+  const customSpread =
+    isCustomMode && activeDstMeters.length === 4
+      ? getCourtPointsSpread(activeDstMeters)
+      : null;
+  const isCustomTightSpread =
+    Boolean(customSpread) &&
+    ((customSpread?.widthM ?? 0) < 1.5 || (customSpread?.depthM ?? 0) < 1.5);
 
   useEffect(() => {
     const url = URL.createObjectURL(videoFile);
@@ -189,10 +304,10 @@ export default function CourtCalibrator({
     ctx.drawImage(frameImage, 0, 0);
 
     // Draw projected full BWF court wireframe & shaded court-focus airspace when all 4 corners are placed
-    if (corners.length === 4) {
-      const H = computeHomography(preset.dstMeters, corners);
+    if (corners.length === 4 && activeDstMeters.length === 4 && !isCustomCollinear) {
+      const H = computeHomography(activeDstMeters, corners);
       if (H) {
-        const airspacePoly = buildCourtAirspacePreviewPolygon(H);
+        const airspacePoly = buildCourtAirspacePreviewPolygon(H, activeDstMeters);
         if (airspacePoly && airspacePoly.length >= 3) {
           ctx.save();
           ctx.beginPath();
@@ -280,7 +395,7 @@ export default function CourtCalibrator({
         ctx.fillText(`${idx + 1}`, x + radius + 4, y - radius + 4);
       });
     }
-  }, [frameImage, corners, preset]);
+  }, [frameImage, corners, activeDstMeters, isCustomCollinear]);
 
   const getNormalizedCoords = (e: React.PointerEvent<HTMLCanvasElement>): [number, number] | null => {
     const canvas = canvasRef.current;
@@ -290,6 +405,47 @@ export default function CourtCalibrator({
     const nx = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
     const ny = Math.min(1, Math.max(0, (e.clientY - rect.top) / rect.height));
     return [Number(nx.toFixed(4)), Number(ny.toFixed(4))];
+  };
+
+  const handleToggleCustomIntersection = (id: string) => {
+    if (!onCustomIntersectionIdsChange) return;
+    const idx = customIntersectionIds.indexOf(id);
+    if (idx === -1) {
+      if (customIntersectionIds.length < 4) {
+        onCustomIntersectionIdsChange([...customIntersectionIds, id]);
+      }
+      return;
+    }
+    if (idx === customIntersectionIds.length - 1) {
+      const nextIds = customIntersectionIds.slice(0, -1);
+      onCustomIntersectionIdsChange(nextIds);
+      if (corners.length > nextIds.length) {
+        onCornersChange(corners.slice(0, nextIds.length));
+      }
+    }
+  };
+
+  const handleUndoPoint = () => {
+    if (isCustomMode) {
+      if (corners.length > 0 && corners.length >= customIntersectionIds.length) {
+        onCornersChange(corners.slice(0, -1));
+      } else if (customIntersectionIds.length > 0 && onCustomIntersectionIdsChange) {
+        const nextIds = customIntersectionIds.slice(0, -1);
+        onCustomIntersectionIdsChange(nextIds);
+        if (corners.length > nextIds.length) {
+          onCornersChange(corners.slice(0, nextIds.length));
+        }
+      }
+      return;
+    }
+    onCornersChange(corners.slice(0, -1));
+  };
+
+  const handleResetCalibration = () => {
+    onCornersChange([]);
+    if (isCustomMode) {
+      onCustomIntersectionIdsChange?.([]);
+    }
   };
 
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
@@ -307,7 +463,8 @@ export default function CourtCalibrator({
       return;
     }
 
-    if (corners.length < 4) {
+    const maxPlaceable = isCustomMode ? activeDstMeters.length : 4;
+    if (corners.length < maxPlaceable && corners.length < 4) {
       onCornersChange([...corners, coords]);
     }
   };
@@ -344,6 +501,7 @@ export default function CourtCalibrator({
               onChange={(e) => {
                 onCalibrationPresetChange(e.target.value as CalibrationPresetId);
                 onCornersChange([]);
+                onCustomIntersectionIdsChange?.([]);
               }}
               className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-sm text-white focus:border-sky-500 focus:outline-none"
             >
@@ -354,22 +512,51 @@ export default function CourtCalibrator({
               ))}
             </select>
             <p className="text-xs text-slate-400">{preset.description}</p>
+            {!isCustomMode && (
+              <button
+                type="button"
+                onClick={() => {
+                  onCalibrationPresetChange("custom");
+                  onCornersChange([]);
+                  onCustomIntersectionIdsChange?.([]);
+                }}
+                className="text-xs font-medium text-sky-400 hover:text-sky-300"
+              >
+                Corners cut off? Switch to Custom 4 Points →
+              </button>
+            )}
           </div>
-          <MiniCourtDiagram presetId={calibrationPreset} nextCornerIndex={corners.length} />
+          <MiniCourtDiagram
+            presetId={calibrationPreset}
+            nextCornerIndex={corners.length}
+            customIntersectionIds={customIntersectionIds}
+            onToggleCustomIntersection={handleToggleCustomIntersection}
+          />
         </div>
       </div>
 
       <div className="flex flex-wrap items-center justify-between gap-2">
         <p className="text-sm text-slate-300">
-          {corners.length < 4
-            ? `Click point ${corners.length + 1}/4: ${preset.cornerLabels[corners.length]}`
-            : "All 4 points placed — drag any handle to fine-tune the cyan court wireframe."}
+          {isCustomMode
+            ? corners.length === activeDstMeters.length && activeDstMeters.length < 4
+              ? `Step 1: Click intersection ${activeDstMeters.length + 1}/4 on the court diagram above.`
+              : corners.length < activeDstMeters.length
+                ? `Step 2: Click point ${corners.length + 1}/4 on the video: ${
+                    COURT_INTERSECTION_MAP[customIntersectionIds[corners.length]]?.label ??
+                    `Point ${corners.length + 1}`
+                  }`
+                : isCustomCollinear
+                  ? "Selected intersections are too collinear (3+ on one line). Undo and pick points forming a quadrilateral."
+                  : "All 4 points placed — drag any handle to align the cyan court lines with the floor."
+            : corners.length < 4
+              ? `Click point ${corners.length + 1}/4: ${preset.cornerLabels[corners.length]}`
+              : "All 4 points placed — drag any handle to fine-tune the cyan court wireframe."}
         </p>
         <div className="flex items-center gap-2">
           <button
             type="button"
-            disabled={corners.length === 0}
-            onClick={() => onCornersChange(corners.slice(0, -1))}
+            disabled={corners.length === 0 && (!isCustomMode || customIntersectionIds.length === 0)}
+            onClick={handleUndoPoint}
             className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700 disabled:opacity-40"
           >
             <Undo2 className="h-3.5 w-3.5" />
@@ -377,7 +564,7 @@ export default function CourtCalibrator({
           </button>
           <button
             type="button"
-            onClick={() => onCornersChange([])}
+            onClick={handleResetCalibration}
             className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700"
           >
             <RotateCcw className="h-3.5 w-3.5" />
@@ -385,6 +572,18 @@ export default function CourtCalibrator({
           </button>
         </div>
       </div>
+
+      {isCustomCollinear && (
+        <p className="rounded-lg border border-amber-500/40 bg-amber-950/30 px-3 py-2 text-xs text-amber-200">
+          The 4 selected intersections are too collinear (3 or more share the same court line). Click Undo Point and choose 4 points that form a wide rectangle or trapezoid.
+        </p>
+      )}
+
+      {!isCustomCollinear && isCustomTightSpread && (
+        <p className="rounded-lg border border-amber-500/30 bg-amber-950/20 px-3 py-1.5 text-xs text-amber-200/90">
+          Tip: Spreading your 4 intersections wider across the court improves speed &amp; wireframe extrapolation accuracy.
+        </p>
+      )}
 
       <div className="overflow-hidden rounded-xl border border-slate-800 bg-slate-950">
         {frameImage ? (

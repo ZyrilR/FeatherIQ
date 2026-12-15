@@ -1,20 +1,54 @@
 import { NextResponse } from "next/server";
 import { getDb } from "@/lib/db";
-import { isValidCalibrationPreset } from "@/lib/courtPresets";
+import {
+  COURT_LENGTH_M,
+  COURT_WIDTH_M,
+  areCourtPointsNonCollinear,
+  computeHomography,
+  isValidCalibrationPreset,
+} from "@/lib/courtPresets";
 
-function isValidCourtCorners(corners: unknown): corners is [number, number][] {
-  return (
-    Array.isArray(corners) &&
-    corners.length === 4 &&
-    corners.every(
+function isValidCourtCorners(
+  corners: unknown,
+  calibrationPreset: string
+): corners is number[][] {
+  if (!Array.isArray(corners) || corners.length !== 4) {
+    return false;
+  }
+
+  if (calibrationPreset === "custom") {
+    const validTuples = corners.every(
       (pt) =>
         Array.isArray(pt) &&
-        pt.length === 2 &&
-        typeof pt[0] === "number" &&
-        typeof pt[1] === "number" &&
-        Number.isFinite(pt[0]) &&
-        Number.isFinite(pt[1])
-    )
+        pt.length === 4 &&
+        pt.every((v) => typeof v === "number" && Number.isFinite(v)) &&
+        pt[0] >= 0 &&
+        pt[0] <= 1 &&
+        pt[1] >= 0 &&
+        pt[1] <= 1 &&
+        pt[2] >= -0.5 &&
+        pt[2] <= COURT_WIDTH_M + 0.5 &&
+        pt[3] >= -0.5 &&
+        pt[3] <= COURT_LENGTH_M + 0.5
+    );
+    if (!validTuples) return false;
+    const srcPts: [number, number][] = corners.map((pt) => [pt[0], pt[1]]);
+    const dstPts: [number, number][] = corners.map((pt) => [pt[2], pt[3]]);
+    return (
+      areCourtPointsNonCollinear(dstPts) &&
+      computeHomography(dstPts, srcPts) !== null
+    );
+  }
+
+  return corners.every(
+    (pt) =>
+      Array.isArray(pt) &&
+      (pt.length === 2 || pt.length === 4) &&
+      pt.every((v) => typeof v === "number" && Number.isFinite(v)) &&
+      pt[0] >= 0 &&
+      pt[0] <= 1 &&
+      pt[1] >= 0 &&
+      pt[1] <= 1
   );
 }
 
@@ -47,16 +81,16 @@ export async function POST(req: Request) {
       calibrationPreset = "full_doubles",
     } = body;
 
-    if (!rawVideoKey || !isValidCourtCorners(courtCorners)) {
+    if (!isValidCalibrationPreset(calibrationPreset)) {
       return NextResponse.json(
-        { error: "rawVideoKey and 4 valid [x, y] courtCorners are required." },
+        { error: "Invalid calibrationPreset." },
         { status: 400 }
       );
     }
 
-    if (!isValidCalibrationPreset(calibrationPreset)) {
+    if (!rawVideoKey || !isValidCourtCorners(courtCorners, calibrationPreset)) {
       return NextResponse.json(
-        { error: "Invalid calibrationPreset." },
+        { error: "rawVideoKey and 4 valid courtCorners are required." },
         { status: 400 }
       );
     }

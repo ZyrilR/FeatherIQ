@@ -9,7 +9,7 @@ Players upload a 15–90s video recorded from a **single stationary rear-court c
 ## 2. Architecture ($0/month Free-Tier Stack)
 - `web/` — **Next.js (App Router, TypeScript, Tailwind CSS)** Progressive Web App (hosted on Vercel).
   - Client-side multi-GB rally splitter/trimmer (`web/src/components/VideoRallyEditor.tsx`, `web/src/lib/videoTrimmer.ts`) via `mediabunny` + WebCodecs (`BlobSource`, `audio: { discard: true }`) with an optional skip-editing mode for clips `<= 250 MiB`.
-  - Calibration presets & 4-point homography wireframe preview (`web/src/lib/courtPresets.ts`, `web/src/components/CourtCalibrator.tsx`).
+  - Calibration presets & flexible 4-point homography wireframe preview (`web/src/lib/courtPresets.ts`, `web/src/components/CourtCalibrator.tsx`), including `"custom"` mode (pick any 4 visible BWF line intersections out of 22, stored as `[nx, ny, mx, my]` in `matches.court_corners`) and ray-clipped airspace preview.
   - Match APIs (`GET/POST /api/matches`, `GET/DELETE /api/matches/[id]`, `POST /api/upload-url`). `DELETE /api/matches/[id]` removes R2 objects (`annotated/` + `raw/`) before deleting the Neon row.
 - `db/` — **Neon PostgreSQL** (`db/schema.sql`). Stores `players`, `matches` (including `calibration_preset`), `shots`, and `analysis_jobs`.
 - **Cloudflare R2** — Object storage (10 GB free) for `.mp4` videos only. **Raw uploads must be deleted after processing** to stay within the 10 GB limit, `POST /api/upload-url` requires `fileSize` to enforce a **9.5 GiB** total bucket cap (`507`) and **250 MiB** per-upload cap (`413`) with `ContentLength`-signed presigned URLs, and `cv-worker/setup_r2_lifecycle.py` configures an opt-in 1-day expiration rule on `raw/`.
@@ -19,7 +19,7 @@ Players upload a 15–90s video recorded from a **single stationary rear-court c
   - `worker.py` — Polls Neon `analysis_jobs`, downloads from R2, runs `pipeline.py`, calls **Google Gemini (`gemini-3.5-flash-lite`)** for coaching feedback, uploads annotated `.mp4` to R2, and deletes the raw upload.
 
 ## 3. Domain & Engineering Rules
-- **BWF Court Dimensions:** Standard court is `6.1m` wide × `13.4m` long (singles inset `0.46m`, net at `6.7m`, short service lines at `4.72m` and `8.68m`). Homography maps the 4 normalized user-selected points `[TL, TR, BR, BL]` to the selected `calibration_preset` meter coordinates (`full_doubles`, `full_singles`, `cropped_near_doubles`, `inner_service_box`).
+- **BWF Court Dimensions:** Standard court is `6.1m` wide × `13.4m` long (singles inset `0.46m`, net at `6.7m`, short service lines at `4.72m` and `8.68m`). Homography maps the 4 normalized user-selected points `[TL, TR, BR, BL]` to the selected `calibration_preset` meter coordinates (`full_doubles`, `full_singles`, `cropped_near_doubles`, `inner_service_box`), or maps `[nx, ny, mx, my]` tuples in `custom` mode from any 4 non-collinear visible BWF intersections. Cropped near sidelines are ray-clipped to frame boundaries so foreground players and low shots are never masked out.
 - **Adaptive FPS Confidence:** (thresholds include buffer for NTSC/VFR frame-rate drops)
   - `120+ fps` (`>= 100 fps`) → `"high"`
   - `60 fps` (`>= 50 fps`) → `"medium"`

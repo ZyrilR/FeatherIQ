@@ -165,13 +165,21 @@ def classify_fps_confidence(fps: float) -> str:
     return "estimated"
 
 
-def build_homography(
+def _resolve_calibration_points(
     norm_corners: List[List[float]],
     frame_w: int,
     frame_h: int,
     calibration_preset: str = "full_doubles",
-) -> np.ndarray:
-    """Map normalized [TL, TR, BR, BL] image points to BWF court meters."""
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Resolve image pixel points and court meter targets for preset or custom 4-point calibration."""
+    if len(norm_corners) == 4 and all(len(pt) >= 4 for pt in norm_corners):
+        src = np.array(
+            [[pt[0] * frame_w, pt[1] * frame_h] for pt in norm_corners],
+            dtype=np.float32,
+        )
+        dst = np.array([[pt[2], pt[3]] for pt in norm_corners], dtype=np.float32)
+        return src, dst
+
     dst_coords = CALIBRATION_PRESETS.get(
         calibration_preset, CALIBRATION_PRESETS["full_doubles"]
     )
@@ -180,6 +188,19 @@ def build_homography(
         dtype=np.float32,
     )
     dst = np.array(dst_coords, dtype=np.float32)
+    return src, dst
+
+
+def build_homography(
+    norm_corners: List[List[float]],
+    frame_w: int,
+    frame_h: int,
+    calibration_preset: str = "full_doubles",
+) -> np.ndarray:
+    """Map normalized [TL, TR, BR, BL] or custom [nx, ny, mx, my] points to BWF court meters."""
+    src, dst = _resolve_calibration_points(
+        norm_corners, frame_w, frame_h, calibration_preset=calibration_preset
+    )
     matrix, _ = cv2.findHomography(src, dst)
     if matrix is None:
         raise RuntimeError("Could not compute valid homography from court corners.")
@@ -190,14 +211,19 @@ def build_homography(
 
 
 def invert_homography(
-    H: np.ndarray, calibration_preset: str = "full_doubles"
+    H: np.ndarray,
+    calibration_preset: str = "full_doubles",
+    dst_coords: Optional[np.ndarray] = None,
 ) -> np.ndarray:
     """Invert H and orient sign so points inside the calibrated court have positive depth."""
     H_inv = np.linalg.inv(H)
-    dst_coords = np.array(
-        CALIBRATION_PRESETS.get(calibration_preset, CALIBRATION_PRESETS["full_doubles"]),
-        dtype=np.float64,
-    )
+    if dst_coords is None:
+        dst_coords = np.array(
+            CALIBRATION_PRESETS.get(calibration_preset, CALIBRATION_PRESETS["full_doubles"]),
+            dtype=np.float64,
+        )
+    else:
+        dst_coords = np.asarray(dst_coords, dtype=np.float64)
     cx_m, cy_m = float(dst_coords[:, 0].mean()), float(dst_coords[:, 1].mean())
     if (H_inv[2, 0] * cx_m + H_inv[2, 1] * cy_m + H_inv[2, 2]) < 0:
         H_inv = -H_inv
@@ -280,19 +306,98 @@ def pixels_per_meter_at_court(H_inv: np.ndarray, mx: float, my: float) -> float:
     return max(12.0, min(260.0, math.hypot(p2[0] - p1[0], p2[1] - p1[1])))
 
 
+def _clip_near_sideline_ray(
+    H_inv: np.ndarray,
+    frame_w: int,
+    frame_h: int,
+    x_m: float,
+    net_pt: Tuple[float, float],
+    far_pt: Tuple[float, float],
+    near_pt: Optional[Tuple[float, float]],
+    side: str,
+) -> List[List[float]]:
+    """Clip a near sideline ray against the frame boundary so cropped courts keep full bottom coverage."""
+    fw, fh = float(frame_w), float(frame_h)
+    if near_pt is not None and 0.0 <= near_pt[0] <= fw and 0.0 <= near_pt[1] <= fh:
+        return [[near_pt[0], max(0.0, min(fh, near_pt[1] + 0.04 * fh))]]
+
+    dx, dy = 0.0, 0.0
+    if near_pt is not None and near_pt[1] > net_pt[1] + 2.0:
+        dx = near_pt[0] - net_pt[0]
+        dy = near_pt[1] - net_pt[1]
+    else:
+        found = False
+        for probe_y in (12.0, 10.5, NEAR_SHORT_SERVICE_Y_M):
+            probe = project_to_image(H_inv, x_m, probe_y)
+            if probe is not None and probe[1] > net_pt[1] + 2.0:
+                dx = probe[0] - net_pt[0]
+                dy = probe[1] - net_pt[1]
+                found = True
+                break
+        if not found:
+            dx = net_pt[0] - far_pt[0]
+            dy = net_pt[1] - far_pt[1]
+
+    if dy <= 1e-4:
+        return [[0.0 if side == "left" else fw, fh]]
+
+    best_t = float("inf")
+    exit_x = max(0.0, min(fw, net_pt[0]))
+    exit_y = fh
+
+    t_bottom = (fh - net_pt[1]) / dy
+    if t_bottom > 0.0:
+        xb = net_pt[0] + t_bottom * dx
+        if -1.0 <= xb <= fw + 1.0 and t_bottom < best_t:
+            best_t = t_bottom
+            exit_x = max(0.0, min(fw, xb))
+            exit_y = fh
+
+    if dx < -1e-4:
+        t_left = (0.0 - net_pt[0]) / dx
+        if t_left > 0.0:
+            yl = net_pt[1] + t_left * dy
+            if -1.0 <= yl <= fh + 1.0 and t_left < best_t:
+                best_t = t_left
+                exit_x = 0.0
+                exit_y = max(0.0, min(fh, yl))
+    elif dx > 1e-4:
+        t_right = (fw - net_pt[0]) / dx
+        if t_right > 0.0:
+            yr = net_pt[1] + t_right * dy
+            if -1.0 <= yr <= fh + 1.0 and t_right < best_t:
+                best_t = t_right
+                exit_x = fw
+                exit_y = max(0.0, min(fh, yr))
+
+    if not math.isfinite(best_t):
+        return [[0.0 if side == "left" else fw, fh]]
+
+    if side == "left" and exit_x <= 1.0 and exit_y < fh - 1.0:
+        return [[0.0, exit_y], [0.0, fh]]
+    if side == "right" and exit_x >= fw - 1.0 and exit_y < fh - 1.0:
+        return [[fw, exit_y], [fw, fh]]
+    return [[exit_x, exit_y]]
+
+
 def build_court_airspace_polygon(
     H_inv: np.ndarray, frame_w: int, frame_h: int
 ) -> np.ndarray:
     """
     Build a perspective polygon covering ONLY the calibrated court floor and its
-    vertical flight airspace, excluding adjacent courts and sideline bleachers.
+    vertical flight airspace, excluding adjacent courts and sideline bleachers,
+    while ray-clipping cropped near sidelines cleanly to the frame edges.
     """
-    far_l = project_to_image(H_inv, -0.45, -0.5)
-    far_r = project_to_image(H_inv, COURT_WIDTH_M + 0.45, -0.5)
-    net_l = project_to_image(H_inv, -0.45, NET_Y_M)
-    net_r = project_to_image(H_inv, COURT_WIDTH_M + 0.45, NET_Y_M)
-    near_l = project_to_image(H_inv, -0.45, COURT_LENGTH_M + 0.4)
-    near_r = project_to_image(H_inv, COURT_WIDTH_M + 0.45, COURT_LENGTH_M + 0.4)
+    left_m = -0.55
+    right_m = COURT_WIDTH_M + 0.55
+    far_l = project_to_image(H_inv, left_m, -0.5)
+    far_r = project_to_image(H_inv, right_m, -0.5)
+    net_l = project_to_image(H_inv, left_m, NET_Y_M)
+    net_r = project_to_image(H_inv, right_m, NET_Y_M)
+    near_l = project_to_image(H_inv, left_m, COURT_LENGTH_M + 0.4)
+    near_r = project_to_image(H_inv, right_m, COURT_LENGTH_M + 0.4)
+    mid_near_l = project_to_image(H_inv, left_m, 10.2)
+    mid_near_r = project_to_image(H_inv, right_m, 10.2)
 
     if not all([far_l, far_r, net_l, net_r]):
         return np.array(
@@ -300,39 +405,34 @@ def build_court_airspace_polygon(
         )
 
     assert far_l and far_r and net_l and net_r
+    left_floor_pts = _clip_near_sideline_ray(
+        H_inv, frame_w, frame_h, left_m, net_l, far_l, near_l, "left"
+    )
+    right_floor_pts = _clip_near_sideline_ray(
+        H_inv, frame_w, frame_h, right_m, net_r, far_r, near_r, "right"
+    )
+
     mid_w = max(80.0, net_r[0] - net_l[0])
+    ref_near_l_x = max(0.0, min(float(frame_w), mid_near_l[0])) if mid_near_l else left_floor_pts[0][0]
+    ref_near_r_x = max(0.0, min(float(frame_w), mid_near_r[0])) if mid_near_r else right_floor_pts[0][0]
 
-    ceil_l_x = max(0.0, min(net_l[0], far_l[0]) - 0.12 * mid_w)
-    ceil_r_x = min(float(frame_w), max(net_r[0], far_r[0]) + 0.12 * mid_w)
+    ceil_l_x = max(0.0, min(net_l[0], ref_near_l_x) - 0.08 * mid_w)
+    ceil_r_x = min(float(frame_w), max(net_r[0], ref_near_r_x) + 0.08 * mid_w)
 
-    net_l_x = max(0.0, min(float(frame_w), net_l[0]))
+    net_l_x = max(0.0, min(float(frame_w), net_l[0] - 0.06 * mid_w))
     net_l_y = max(0.0, min(float(frame_h), net_l[1]))
-    net_r_x = max(0.0, min(float(frame_w), net_r[0]))
+    net_r_x = max(0.0, min(float(frame_w), net_r[0] + 0.06 * mid_w))
     net_r_y = max(0.0, min(float(frame_h), net_r[1]))
 
-    if near_l is not None:
-        near_l_x = max(0.0, min(float(frame_w), near_l[0]))
-        near_l_y = max(0.0, min(float(frame_h), near_l[1] + 0.05 * frame_h))
-    else:
-        near_l_x, near_l_y = 0.0, float(frame_h)
-
-    if near_r is not None:
-        near_r_x = max(0.0, min(float(frame_w), near_r[0]))
-        near_r_y = max(0.0, min(float(frame_h), near_r[1] + 0.05 * frame_h))
-    else:
-        near_r_x, near_r_y = float(frame_w), float(frame_h)
-
-    poly = np.array(
-        [
-            [ceil_l_x, 0.0],
-            [ceil_r_x, 0.0],
-            [net_r_x, net_r_y],
-            [near_r_x, near_r_y],
-            [near_l_x, near_l_y],
-            [net_l_x, net_l_y],
-        ],
-        dtype=np.float32,
-    )
+    poly_pts: List[List[float]] = [
+        [ceil_l_x, 0.0],
+        [ceil_r_x, 0.0],
+        [net_r_x, net_r_y],
+        *right_floor_pts,
+        *reversed(left_floor_pts),
+        [net_l_x, net_l_y],
+    ]
+    poly = np.array(poly_pts, dtype=np.float32)
     return np.round(poly).astype(np.int32)
 
 
@@ -340,12 +440,12 @@ def build_player_crop_bbox(
     H_inv: np.ndarray, frame_w: int, frame_h: int
 ) -> Tuple[int, int, int, int]:
     """Tight pixel crop around the user's court for foreground player detection."""
-    far_l = project_to_image(H_inv, -0.45, -0.5)
-    far_r = project_to_image(H_inv, COURT_WIDTH_M + 0.45, -0.5)
-    net_l = project_to_image(H_inv, -0.45, NET_Y_M)
-    net_r = project_to_image(H_inv, COURT_WIDTH_M + 0.45, NET_Y_M)
-    near_l = project_to_image(H_inv, -0.45, COURT_LENGTH_M + 0.4)
-    near_r = project_to_image(H_inv, COURT_WIDTH_M + 0.45, COURT_LENGTH_M + 0.4)
+    far_l = project_to_image(H_inv, -0.55, -0.5)
+    far_r = project_to_image(H_inv, COURT_WIDTH_M + 0.55, -0.5)
+    net_l = project_to_image(H_inv, -0.55, NET_Y_M)
+    net_r = project_to_image(H_inv, COURT_WIDTH_M + 0.55, NET_Y_M)
+    near_l = project_to_image(H_inv, -0.55, COURT_LENGTH_M + 0.4)
+    near_r = project_to_image(H_inv, COURT_WIDTH_M + 0.55, COURT_LENGTH_M + 0.4)
 
     if not all([far_l, far_r, net_l, net_r]):
         return (0, 0, frame_w, frame_h)
@@ -356,13 +456,20 @@ def build_player_crop_bbox(
     x0 = max(0, int(math.floor(min(net_l[0], far_l[0]) - 0.36 * mid_w)))
     x1 = min(frame_w, int(math.ceil(max(net_r[0], far_r[0]) + 0.36 * mid_w)))
 
-    if near_l is not None and near_r is not None:
-        if (near_r[0] - near_l[0]) <= 2.0 * mid_w:
-            x0 = max(0, min(x0, int(math.floor(near_l[0] - 0.08 * mid_w))))
-            x1 = min(frame_w, max(x1, int(math.ceil(near_r[0] + 0.08 * mid_w))))
-        max_near_y = max(near_l[1], near_r[1])
+    if near_l is None or near_l[0] <= 0.05 * frame_w:
+        x0 = 0
     else:
+        x0 = max(0, min(x0, int(math.floor(near_l[0] - 0.12 * mid_w))))
+
+    if near_r is None or near_r[0] >= 0.95 * frame_w:
+        x1 = frame_w
+    else:
+        x1 = min(frame_w, max(x1, int(math.ceil(near_r[0] + 0.12 * mid_w))))
+
+    if near_l is None or near_r is None or max(near_l[1], near_r[1]) >= 0.88 * frame_h:
         max_near_y = float(frame_h)
+    else:
+        max_near_y = max(near_l[1], near_r[1])
 
     y0 = max(0, int(math.floor(min(far_l[1], far_r[1]) - 0.58 * frame_h)))
     y1 = min(frame_h, int(math.ceil(max_near_y + 0.12 * frame_h)))
@@ -1007,8 +1114,6 @@ def track_court_players_two_zone(
                 foot_x, foot_y, racket_pts, racket_box = _extract_player_geometry(
                     box, k_xy, k_cf
                 )
-                if not (net_l[0] - 0.26 * mid_w <= foot_x <= net_r[0] + 0.28 * mid_w):
-                    continue
 
                 # Project to near-court meters (holding grounded floor Y if player jumps)
                 eff_foot_y = foot_y
@@ -1027,7 +1132,7 @@ def track_court_players_two_zone(
                 else:
                     cx_m = mapped[0]
 
-                if not (-0.25 <= cx_m <= COURT_WIDTH_M + 0.25):
+                if not (-0.45 <= cx_m <= COURT_WIDTH_M + 0.45):
                     continue
 
                 if foot_y >= net_floor_y - 4.0:
@@ -1912,8 +2017,11 @@ def analyze_video(
     cap.release()
 
     speed_confidence = classify_fps_confidence(fps)
+    _, cal_dst = _resolve_calibration_points(
+        court_corners, width, height, calibration_preset=calibration_preset
+    )
     H = build_homography(court_corners, width, height, calibration_preset=calibration_preset)
-    H_inv = invert_homography(H, calibration_preset=calibration_preset)
+    H_inv = invert_homography(H, calibration_preset=calibration_preset, dst_coords=cal_dst)
     airspace_poly = build_court_airspace_polygon(H_inv, width, height)
 
     far_l = project_to_image(H_inv, 0.0, 0.0) or (width * 0.35, height * 0.75)
@@ -1923,10 +2031,10 @@ def analyze_video(
 
     far_floor_y = 0.5 * (far_l[1] + far_r[1])
     net_tape_y = far_floor_y - 0.16 * height
-    if near_l and near_r:
-        max_floor_y_px = min(height, int(round(max(near_l[1], near_r[1]) + 0.02 * height)))
+    if near_l is None or near_r is None or max(near_l[1], near_r[1]) >= height * 0.92:
+        max_floor_y_px = height
     else:
-        max_floor_y_px = int(round(height * 0.86))
+        max_floor_y_px = min(height, int(round(max(near_l[1], near_r[1]) + 0.02 * height)))
 
     pose_weights = model_weights or str(Path(__file__).resolve().parent / "yolo11n-pose.pt")
     pose_model = YOLO(pose_weights)
@@ -2158,7 +2266,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--preset",
         default="full_doubles",
-        choices=list(CALIBRATION_PRESETS.keys()),
+        choices=list(CALIBRATION_PRESETS.keys()) + ["custom"],
         help="Court calibration preset.",
     )
     parser.add_argument(
