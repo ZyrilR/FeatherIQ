@@ -13,12 +13,19 @@ import numpy as np
 
 from pipeline import (
     COCO_LEFT_ANKLE,
+    COCO_LEFT_HIP,
+    COCO_LEFT_SHOULDER,
     COCO_LEFT_WRIST,
     COCO_RIGHT_ANKLE,
+    COCO_RIGHT_HIP,
+    COCO_RIGHT_SHOULDER,
     COCO_RIGHT_WRIST,
     FlightArc,
+    _appearance_distance,
     _assign_zone_slots,
     _extract_player_geometry,
+    _extract_pose_landmarks,
+    _extract_torso_descriptor,
     _fit_gravity_ballistic_arc,
     _is_occluded_by_near_player,
     _detect_corridor_motion_peak,
@@ -27,6 +34,7 @@ from pipeline import (
     build_homography,
     build_player_crop_bbox,
     build_shot_events,
+    compute_doubles_formation_stats,
     detect_rally_hits,
     invert_homography,
     rescue_blurred_shuttle_candidates,
@@ -418,6 +426,415 @@ class CalibrationGeometryTests(unittest.TestCase):
         H2_inv = invert_homography(H2, calibration_preset="custom", dst_coords=dst2)
         poly2 = build_court_airspace_polygon(H2_inv, 1280, 720)
         self.assertGreaterEqual(len(poly2), 6)
+
+
+class ReIdZoneGatingAndTaxonomyTests(unittest.TestCase):
+    @staticmethod
+    def _make_jersey_desc(bgr_color: Tuple[int, int, int]) -> np.ndarray:
+        img = np.zeros((200, 200, 3), dtype=np.uint8)
+        img[:, :] = bgr_color
+        box = np.array([40.0, 20.0, 140.0, 180.0], dtype=np.float32)
+        desc = _extract_torso_descriptor(img, box, None, None)
+        assert desc is not None
+        return desc
+
+    @staticmethod
+    def _make_det(
+        fx: float,
+        fy: float,
+        bh: float = 200.0,
+        conf: float = 0.9,
+        torso_hist: np.ndarray | None = None,
+        court_m: Tuple[float, float] = (3.0, 10.0),
+    ) -> Dict:
+        return {
+            "foot_px": (int(round(fx)), int(round(fy))),
+            "foot_xy": (fx, fy),
+            "court_m": court_m,
+            "box_h": bh,
+            "box_xyxy": (fx - 0.25 * bh, fy - bh, fx + 0.25 * bh, fy),
+            "conf": conf,
+            "racket_pts_px": [(fx, fy - 0.65 * bh)],
+            "racket_box_px": (fx - 0.3 * bh, fy - bh, fx + 0.3 * bh, fy - 0.2 * bh),
+            "torso_hist": torso_hist,
+        }
+
+    def test_jersey_appearance_prevents_swap_during_doubles_crossing_and_edge_dropout(self) -> None:
+        H = build_homography(
+            [[0.25, 0.25], [0.75, 0.25], [0.90, 0.90], [0.10, 0.90]],
+            1280,
+            720,
+            calibration_preset="full_doubles",
+        )
+        H_inv = invert_homography(H, calibration_preset="full_doubles")
+
+        yellow_desc = self._make_jersey_desc((20, 220, 240))  # Bright yellow BGR
+        blue_white_desc = self._make_jersey_desc((235, 160, 90))  # Blue-white BGR
+        self.assertGreater(_appearance_distance(yellow_desc, blue_white_desc), 0.30)
+        self.assertLess(_appearance_distance(yellow_desc, yellow_desc), 1e-4)
+
+        p1_trk: List[Tuple[int, Dict]] = []
+        p2_trk: List[Tuple[int, Dict]] = []
+        # Frames 0..29: P1 (yellow) crosses from left (420) to right (780),
+        # P2 (blue-white) crosses from right (840) to left (460)
+        for f in range(30):
+            u = f / 29.0
+            x1 = 420.0 + u * 360.0
+            x2 = 840.0 - u * 380.0
+            p1_trk.append((f, self._make_det(x1, 610.0, torso_hist=yellow_desc, court_m=(1.5 + 3.0 * u, 10.5))))
+            p2_trk.append((f, self._make_det(x2, 625.0, torso_hist=blue_white_desc, court_m=(4.5 - 3.0 * u, 10.5))))
+
+        # Frames 30..49: P1 drops out off-screen; only P2 (blue-white) remains visible at X=460
+        for f in range(30, 50):
+            p2_trk.append((f, self._make_det(460.0 + (f - 30) * 1.5, 625.0, torso_hist=blue_white_desc, court_m=(1.8, 10.5))))
+
+        frames_out, _ = _assign_zone_slots(
+            [p1_trk, p2_trk],
+            ["P1", "P2"],
+            n_frames=50,
+            min_travel_px=20.0,
+            default_positions_m={"P1": (1.6, 10.4), "P2": (4.5, 10.4)},
+            H_inv=H_inv,
+            max_interp_gap=6,
+            min_std_px=5.0,
+        )
+        # After crossing (frame 28): P1 stayed on yellow (~768), P2 stayed on blue-white (~473)
+        self.assertIn("P1", frames_out[28])
+        self.assertIn("P2", frames_out[28])
+        self.assertGreater(frames_out[28]["P1"]["foot_px"][0], 700)
+        self.assertLess(frames_out[28]["P2"]["foot_px"][0], 540)
+
+        # During P1 edge dropout (frame 46): lone blue-white player stays P2, never stolen by P1
+        self.assertIn("P2", frames_out[46])
+        self.assertNotIn("P1", frames_out[46])
+
+    def test_front_back_doubles_partners_not_collapsed_on_same_x(self) -> None:
+        H = build_homography(
+            [[0.25, 0.25], [0.75, 0.25], [0.90, 0.90], [0.10, 0.90]],
+            1280,
+            720,
+            calibration_preset="full_doubles",
+        )
+        H_inv = invert_homography(H, calibration_preset="full_doubles")
+
+        front_trk = [(f, self._make_det(640.0 + f * 0.6, 520.0, bh=180.0, court_m=(3.0, 8.2))) for f in range(25)]
+        back_trk = [(f, self._make_det(646.0 - f * 0.5, 665.0, bh=220.0, court_m=(3.1, 11.8))) for f in range(25)]
+
+        frames_out, _ = _assign_zone_slots(
+            [front_trk, back_trk],
+            ["P1", "P2"],
+            n_frames=25,
+            min_travel_px=5.0,
+            default_positions_m={"P1": (1.6, 10.4), "P2": (4.5, 10.4)},
+            H_inv=H_inv,
+            max_interp_gap=5,
+            min_std_px=1.0,
+        )
+        self.assertIn("P1", frames_out[12])
+        self.assertIn("P2", frames_out[12])
+
+    def test_near_far_zone_boundaries_and_jumping_leg_occlusion(self) -> None:
+        near_boxes = [(400.0, 260.0, 560.0, 620.0)]
+        # Jumping near player's leg/short fragment detected as a far candidate with no upper keypoints
+        leg_slice = (430.0, 390.0, 520.0, 480.0)
+        self.assertTrue(
+            _is_occluded_by_near_player(
+                leg_slice,
+                near_boxes,
+                foot_x=475.0,
+                has_upper_kpts=False,
+            )
+        )
+
+        # Verify _extract_pose_landmarks captures overhead wrist & underhand landmarks accurately
+        box = np.array([400.0, 250.0, 520.0, 550.0], dtype=np.float32)
+        kxy = np.zeros((17, 2), dtype=np.float32)
+        kcf = np.zeros(17, dtype=np.float32)
+        kxy[COCO_LEFT_SHOULDER] = [430.0, 310.0]
+        kxy[COCO_RIGHT_SHOULDER] = [490.0, 312.0]
+        kxy[COCO_LEFT_HIP] = [435.0, 405.0]
+        kxy[COCO_RIGHT_HIP] = [485.0, 405.0]
+        kxy[COCO_RIGHT_WRIST] = [495.0, 240.0]
+        kcf[[COCO_LEFT_SHOULDER, COCO_RIGHT_SHOULDER, COCO_LEFT_HIP, COCO_RIGHT_HIP, COCO_RIGHT_WRIST]] = 0.9
+        lm = _extract_pose_landmarks(box, kxy, kcf)
+        self.assertEqual(lm["has_upper_kpts"], 1.0)
+        self.assertLess(lm["min_wrist_y"], lm["shoulder_y"])
+
+    def test_low_backhand_serve_detected_at_60fps(self) -> None:
+        H = build_homography(
+            [[0.25, 0.25], [0.75, 0.25], [0.90, 0.90], [0.10, 0.90]],
+            1280,
+            720,
+            calibration_preset="full_doubles",
+        )
+        H_inv = invert_homography(H, calibration_preset="full_doubles")
+        fps = 60.0
+        n_frames = 60
+
+        pts: List[Tuple[float, float] | None] = [None] * n_frames
+        for f in range(2, 46):
+            u = (f - 2) / 43.0
+            pts[f] = (740.0 - u * 210.0, 480.0 - 55.0 * math.sin(math.pi * u) - u * 140.0)
+
+        players: List[Dict[str, Dict]] = []
+        for _ in range(n_frames):
+            players.append(
+                {
+                    "P2": {
+                        "foot_px": (740, 570),
+                        "foot_xy": (740.0, 570.0),
+                        "court_m": (4.0, 8.9),
+                        "box_h": 210.0,
+                        "racket_pts_px": [(740.0, 480.0)],
+                        "pose_landmarks": {
+                            "shoulder_y": 405.0,
+                            "hip_y": 470.0,
+                            "knee_y": 515.0,
+                            "min_wrist_y": 460.0,
+                            "max_wrist_y": 485.0,
+                            "box_h": 210.0,
+                            "has_upper_kpts": 1.0,
+                        },
+                    },
+                    "P3": {
+                        "foot_px": (530, 355),
+                        "foot_xy": (530.0, 355.0),
+                        "court_m": (2.3, 4.7),
+                        "box_h": 110.0,
+                        "racket_pts_px": [(530.0, 315.0)],
+                    },
+                }
+            )
+
+        serve_arc = FlightArc(
+            arc_id=1,
+            start_f=2,
+            end_f=45,
+            start_xy=(740.0, 480.0),
+            end_xy=(530.0, 340.0),
+            vx_start=-4.8,
+            vy_start=-2.5,
+            vx_end=-4.8,
+            vy_end=1.8,
+            peak_px_per_sec=320.0,
+            arc_rise_px=45.0,
+            mean_conf=0.9,
+        )
+        shots = build_shot_events(
+            [(2, "P2"), (45, "P3")],
+            pts,
+            players,
+            H,
+            H_inv,
+            fps=fps,
+            frame_h=720,
+            frame_w=1280,
+            arc_by_hit={2: serve_arc},
+        )
+        self.assertEqual(shots[0].shot_type, "Serve")
+        self.assertLessEqual(shots[0].speed_kmh, 115.0)
+
+    def test_no_phantom_shot_double_count_or_dead_time_ghost_shots(self) -> None:
+        fps = 60.0
+        n_frames = 220
+        pts: List[Tuple[float, float] | None] = [None] * n_frames
+        for f in range(2, 37):
+            pts[f] = (750.0 - (f - 2) * 6.0, 470.0 - (f - 2) * 4.0)
+        for f in range(42, 76):
+            pts[f] = (540.0 + (f - 42) * 6.0, 330.0 + (f - 42) * 4.5)
+        for f in range(82, 121):
+            pts[f] = (740.0 - (f - 82) * 2.5, 480.0 - 40.0 * math.sin(math.pi * (f - 82) / 38.0) + (f - 82) * 1.0)
+        # Post-rally dead-ball tiny walking fragment far from racket swing
+        for f in range(200, 204):
+            pts[f] = (640.0 + (f - 200) * 8.0, 460.0 - (f - 200) * 3.0)
+
+        players: List[Dict[str, Dict]] = []
+        for f in range(n_frames):
+            p_map: Dict[str, Dict] = {
+                "P2": {
+                    "foot_px": (750, 570),
+                    "court_m": (4.0, 9.0),
+                    "box_h": 200.0,
+                    "racket_pts_px": [(750.0, 475.0)],
+                    "swing_px": 15.0 if f in (2, 82) else 1.0,
+                },
+                "P3": {
+                    "foot_px": (540, 360),
+                    "court_m": (2.2, 3.5),
+                    "box_h": 110.0,
+                    "racket_pts_px": [(540.0, 325.0)],
+                    "swing_px": 12.0 if f == 42 else 1.0,
+                },
+            }
+            if f >= 180:
+                # Walking away after rally ends
+                p_map["P2"]["foot_px"] = (980, 620)
+                p_map["P2"]["racket_pts_px"] = [(980.0, 540.0)]
+                p_map["P3"]["foot_px"] = (420, 355)
+                p_map["P3"]["racket_pts_px"] = [(420.0, 315.0)]
+            players.append(p_map)
+
+        arcs = [
+            FlightArc(1, 2, 36, (750.0, 470.0), (540.0, 330.0), -6.0, -4.0, -6.0, -2.0, 430.0, 28.0, 0.9),
+            FlightArc(2, 42, 75, (540.0, 330.0), (740.0, 480.0), 6.0, 4.5, 6.0, 5.5, 450.0, 14.0, 0.9),
+            FlightArc(3, 82, 120, (740.0, 480.0), (640.0, 520.0), -2.5, -3.0, -2.5, 2.5, 320.0, 40.0, 0.85),
+            FlightArc(4, 200, 203, (640.0, 460.0), (664.0, 451.0), 8.0, -3.0, 8.0, -2.5, 290.0, 2.0, 0.65),
+        ]
+        hits = detect_rally_hits(
+            arcs, pts, players, fps=fps, frame_w=1280, frame_h=720, match_format="doubles", far_corridor_x=(400.0, 880.0)
+        )
+        # Only the 3 real rally strokes should be counted; post-rally ghost blob must be rejected
+        self.assertEqual(len(hits), 3)
+        self.assertTrue(all(hf < 150 for (hf, _, _, _) in hits))
+
+    def test_pose_gates_out_underhand_smash_and_caps_speed(self) -> None:
+        H = build_homography(
+            [[0.25, 0.25], [0.75, 0.25], [0.90, 0.90], [0.10, 0.90]],
+            1280,
+            720,
+            calibration_preset="full_doubles",
+        )
+        H_inv = invert_homography(H, calibration_preset="full_doubles")
+        fps = 60.0
+        n_frames = 35
+        pts = [(640.0, 340.0) if f <= 20 else None for f in range(n_frames)]
+        players = [
+            {
+                "P3": {
+                    "foot_px": (640, 365),
+                    "foot_xy": (640.0, 365.0),
+                    "court_m": (3.0, 4.2),
+                    "box_h": 110.0,
+                    "pose_landmarks": {
+                        "shoulder_y": 290.0,
+                        "hip_y": 325.0,
+                        "knee_y": 345.0,
+                        "min_wrist_y": 332.0,
+                        "max_wrist_y": 342.0,
+                        "box_h": 110.0,
+                        "has_upper_kpts": 1.0,
+                    },
+                },
+                "P1": {
+                    "foot_px": (640, 610),
+                    "foot_xy": (640.0, 610.0),
+                    "court_m": (3.0, 9.6),
+                    "box_h": 210.0,
+                },
+            }
+            for _ in range(n_frames)
+        ]
+        # Fast short arc that without pose gating would try to trigger Smash
+        fast_low_arc = FlightArc(
+            arc_id=1,
+            start_f=0,
+            end_f=16,
+            start_xy=(640.0, 340.0),
+            end_xy=(640.0, 480.0),
+            vx_start=0.0,
+            vy_start=2.0,
+            vx_end=0.0,
+            vy_end=3.0,
+            peak_px_per_sec=900.0,
+            arc_rise_px=10.0,
+            mean_conf=0.9,
+        )
+        shots = build_shot_events(
+            [(0, "P3"), (16, "P1")],
+            pts,
+            players,
+            H,
+            H_inv,
+            fps=fps,
+            frame_h=720,
+            frame_w=1280,
+            arc_by_hit={0: fast_low_arc},
+        )
+        self.assertEqual(shots[0].contact_posture, "underhand")
+        self.assertNotEqual(shots[0].shot_type, "Smash")
+        self.assertLessEqual(shots[0].speed_kmh, 138.0)
+
+    def test_seven_shot_taxonomy_lift_clear_net_drop_drive_smash(self) -> None:
+        H = build_homography(
+            [[0.25, 0.25], [0.75, 0.25], [0.90, 0.90], [0.10, 0.90]],
+            1280,
+            720,
+            calibration_preset="full_doubles",
+        )
+        H_inv = invert_homography(H, calibration_preset="full_doubles")
+        fps = 30.0
+
+        def _classify_single(
+            start_m: Tuple[float, float],
+            end_m: Tuple[float, float],
+            dt_frames: int,
+            arc: FlightArc,
+            posture: str,
+        ) -> str:
+            n_f = dt_frames + 15
+            pts = [arc.start_xy if f == 5 else (arc.end_xy if f == 5 + dt_frames else None) for f in range(n_f)]
+            lm = (
+                {"shoulder_y": 380.0, "hip_y": 460.0, "knee_y": 510.0, "min_wrist_y": 350.0, "max_wrist_y": 390.0, "box_h": 200.0, "has_upper_kpts": 1.0}
+                if posture == "overhead"
+                else {"shoulder_y": 380.0, "hip_y": 460.0, "knee_y": 510.0, "min_wrist_y": 440.0, "max_wrist_y": 480.0, "box_h": 200.0, "has_upper_kpts": 1.0}
+            )
+            players = [
+                {
+                    "P1": {"foot_px": (640, 560), "foot_xy": (640.0, 560.0), "court_m": start_m, "box_h": 200.0, "pose_landmarks": lm},
+                    "P3": {"foot_px": (640, 350), "foot_xy": (640.0, 350.0), "court_m": end_m, "box_h": 110.0},
+                }
+                for _ in range(n_f)
+            ]
+            # Place a dummy shot 100 frames earlier (actually idx=1 via two hits separated by 10 frames so Serve isn't triggered)
+            ev = build_shot_events(
+                [(0, "P3"), (5, "P1"), (5 + dt_frames, "P3")],
+                pts,
+                players,
+                H,
+                H_inv,
+                fps=fps,
+                frame_h=720,
+                frame_w=1280,
+                arc_by_hit={5: arc},
+            )
+            return ev[1].shot_type
+
+        # 1) Lift: underhand high defensive shot from front court to deep backcourt
+        lift_arc = FlightArc(1, 5, 38, (640.0, 480.0), (640.0, 220.0), 0.0, -7.0, 0.0, 4.0, 260.0, 55.0, 0.9)
+        self.assertEqual(_classify_single((3.0, 8.2), (3.0, 1.5), 33, lift_arc, "underhand"), "Lift")
+
+        # 2) Clear: overhead high deep shot
+        clear_arc = FlightArc(2, 5, 42, (640.0, 520.0), (640.0, 220.0), 0.0, -8.0, 0.0, 4.5, 300.0, 62.0, 0.9)
+        self.assertEqual(_classify_single((3.0, 11.2), (3.0, 1.2), 37, clear_arc, "overhead"), "Clear")
+
+        # 3) Net: front-to-front soft tight shot
+        net_arc = FlightArc(3, 5, 21, (640.0, 440.0), (640.0, 390.0), 0.0, -2.0, 0.0, 1.5, 110.0, 18.0, 0.9)
+        self.assertEqual(_classify_single((3.0, 7.8), (3.0, 5.4), 16, net_arc, "underhand"), "Net")
+
+        # 4) Drop: overhead soft downward shot from rear to front
+        drop_arc = FlightArc(4, 5, 30, (640.0, 520.0), (640.0, 400.0), 0.0, -1.5, 0.0, 3.0, 180.0, 16.0, 0.9)
+        self.assertEqual(_classify_single((3.0, 11.5), (3.0, 5.1), 25, drop_arc, "overhead"), "Drop")
+
+        # 5) Drive: fast flat mid-court exchange (~0.27s across 5.5m)
+        drive_arc = FlightArc(5, 5, 13, (640.0, 460.0), (640.0, 360.0), 2.0, -0.5, 2.0, 0.8, 480.0, 10.0, 0.9)
+        self.assertEqual(_classify_single((2.5, 9.2), (3.5, 3.8), 8, drive_arc, "overhead"), "Drive")
+
+        # 6) Smash: fast steep overhead attack
+        smash_arc = FlightArc(6, 5, 13, (640.0, 450.0), (640.0, 360.0), 0.0, 3.5, 0.0, 4.5, 680.0, 6.0, 0.9)
+        self.assertEqual(_classify_single((3.0, 10.4), (3.0, 3.2), 8, smash_arc, "overhead"), "Smash")
+
+    def test_doubles_formation_stats(self) -> None:
+        frames: List[Dict[str, Dict]] = [
+            {"P1": {"court_m": (3.0, 7.8)}, "P2": {"court_m": (3.2, 11.2)}},   # front-back (dy=3.4, dx=0.2)
+            {"P1": {"court_m": (1.5, 10.0)}, "P2": {"court_m": (4.6, 10.2)}},  # side-by-side (dx=3.1, dy=0.2)
+            {"P1": {"court_m": (3.0, 9.5)}, "P2": {"court_m": (3.4, 9.8)}},    # bunched (dist=0.5)
+            {"P1": {"court_m": (1.6, 10.1)}, "P2": {"court_m": (4.5, 10.3)}},  # side-by-side
+        ]
+        stats = compute_doubles_formation_stats(frames)
+        self.assertEqual(stats["samples"], 4)
+        self.assertEqual(stats["front_back_pct"], 25.0)
+        self.assertEqual(stats["side_by_side_pct"], 50.0)
+        self.assertEqual(stats["bunched_pct"], 25.0)
 
 
 if __name__ == "__main__":

@@ -453,10 +453,10 @@ class TrackNetV3ShuttleTracker:
         n_frames = len(heatmaps_u8)
         sample_step = max(1, n_frames // 80)
         sample_stack = np.stack(heatmaps_u8[::sample_step], axis=0)
-        static_bg = np.percentile(sample_stack, 82, axis=0).astype(np.int16)
+        static_bg = np.percentile(sample_stack, 88, axis=0).astype(np.int16)
         static_bg = cv2.dilate(
             np.clip(static_bg, 0, 255).astype(np.uint8),
-            np.ones((3, 3), np.uint8),
+            np.ones((5, 5), np.uint8),
         ).astype(np.int16)
 
         thresh_u8 = max(25, int(round(min_conf * 255.0)))
