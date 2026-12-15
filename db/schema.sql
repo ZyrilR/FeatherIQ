@@ -39,7 +39,7 @@ CREATE TABLE IF NOT EXISTS shots (
     match_id UUID NOT NULL REFERENCES matches(id) ON DELETE CASCADE,
     shot_number INTEGER NOT NULL,
     player_label TEXT NOT NULL, -- P1..P4
-    shot_type TEXT NOT NULL, -- Serve, Clear, Drop, Smash, Drive, Net
+    shot_type TEXT NOT NULL, -- Serve, Clear, Lift, Drop, Smash, Drive, Net
     speed_kmh NUMERIC(6, 2),
     speed_mph NUMERIC(6, 2),
     quality_score NUMERIC(4, 1), -- 0.0 to 10.0

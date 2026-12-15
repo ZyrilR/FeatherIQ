@@ -207,10 +207,11 @@ export default function MatchDashboard({ matchId, onDeleted }: MatchDashboardPro
       ? `${Math.round(stats.shuttle_detection_rate * 100)}%`
       : null;
 
-  const shotTypesOrder = ["Serve", "Clear", "Drop", "Drive", "Smash", "Net"];
+  const shotTypesOrder = ["Serve", "Clear", "Lift", "Drop", "Drive", "Smash", "Net"];
   const shotTypeCounts: Record<string, number> = {
     Serve: 0,
     Clear: 0,
+    Lift: 0,
     Drop: 0,
     Drive: 0,
     Smash: 0,
@@ -254,11 +255,14 @@ export default function MatchDashboard({ matchId, onDeleted }: MatchDashboardPro
       <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
         <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
           <div className="flex items-center gap-2 text-xs text-slate-400">
-            <Gauge className="h-4 w-4 text-sky-400" /> Peak Shuttle Speed
+            <Gauge className="h-4 w-4 text-sky-400" /> Est. Launch Speed
           </div>
           <div className="mt-2 text-2xl font-bold text-white">
             {stats.max_speed_kmh ? `${Math.round(stats.max_speed_kmh)} km/h` : "--"}
           </div>
+          <p className="mt-0.5 text-[11px] text-slate-400">
+            {match.speed_confidence === "high" ? "High-FPS peak" : "Off-racket estimate"}
+          </p>
         </div>
         <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
           <div className="flex items-center gap-2 text-xs text-slate-400">
