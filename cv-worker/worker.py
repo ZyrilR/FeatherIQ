@@ -89,7 +89,12 @@ def generate_coaching_feedback(
     player_shots = [s for s in shots if s["player_label"] == target_player]
     prompt = f"""
 You are an elite badminton coach analyzing a match clip for player {target_player}.
-The match summary (including shot_type_counts and players_tracked) reflects ALL players on the court; tailor your strengths, weaknesses, and drills specifically to {target_player}.
+The match summary (including shot_type_counts, players_tracked, rally_active_sec, dead_time_sec, and doubles_formation_pct) reflects ALL players on the court; tailor your strengths, weaknesses, and drills specifically to {target_player}.
+When evaluating {target_player}'s shots, reference concrete shot telemetry where relevant:
+- Shot placement: start_x_m/start_y_m -> landing_x_m/landing_y_m (court width 0..6.1m, far baseline 0m, net 6.7m, near baseline 13.4m)
+- Contact posture & zone: contact_posture (overhead / mid / underhand) and court_zone (front / mid / rear) to identify late underhand retrievals or poor shot selection
+- Doubles spacing (if present in summary): doubles_formation_pct (front_back_pct vs side_by_side_pct vs bunched_pct) to advise on doubles rotation
+
 Return ONLY valid JSON with keys: "summary" (string), "strengths" (list of 2-3 strings),
 "lacking" (list of 2-3 specific weaknesses), and "drills" (list of 2-3 actionable drills).
 
