@@ -33,7 +33,10 @@ from ultralytics import YOLO
 from tracknet import (
     MotionShuttleTracker,
     TrackNetV3ShuttleTracker,
+    YoloBallDetector,
+    ensure_ball_weights,
     ensure_tracknet_weights,
+    fuse_shuttle_candidates,
 )
 
 COURT_WIDTH_M = 6.1
@@ -138,8 +141,8 @@ class ShotEvent:
     shot_number: int
     player_label: str
     shot_type: str
-    speed_kmh: float
-    speed_mph: float
+    speed_kmh: Optional[float]
+    speed_mph: Optional[float]
     quality_score: float
     landing_x_m: float
     landing_y_m: float
@@ -152,6 +155,7 @@ class ShotEvent:
     start_y_m: float = 10.0
     contact_posture: str = "unknown"
     court_zone: str = "mid"
+    speed_provenance: str = "unavailable"
 
 
 @dataclass
@@ -188,8 +192,8 @@ def _resolve_calibration_points(
     frame_h: int,
     calibration_preset: str = "full_doubles",
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Resolve image pixel points and court meter targets for preset or custom 4-point calibration."""
-    if len(norm_corners) == 4 and all(len(pt) >= 4 for pt in norm_corners):
+    """Resolve image pixel points and court meter targets for 4-point preset or N>=4 custom calibration."""
+    if len(norm_corners) >= 4 and all(len(pt) >= 4 for pt in norm_corners):
         src = np.array(
             [[pt[0] * frame_w, pt[1] * frame_h] for pt in norm_corners],
             dtype=np.float32,
@@ -208,23 +212,208 @@ def _resolve_calibration_points(
     return src, dst
 
 
+def _normalize_points_2d(pts: np.ndarray) -> np.ndarray:
+    """Compute Hartley 2D similarity normalization matrix T (3x3 float64)."""
+    pts_f = np.asarray(pts, dtype=np.float64)
+    mean = np.mean(pts_f, axis=0)
+    shifted = pts_f - mean
+    mean_dist = float(np.mean(np.hypot(shifted[:, 0], shifted[:, 1])))
+    scale = math.sqrt(2.0) / max(mean_dist, 1e-9)
+    return np.array(
+        [
+            [scale, 0.0, -scale * mean[0]],
+            [0.0, scale, -scale * mean[1]],
+            [0.0, 0.0, 1.0],
+        ],
+        dtype=np.float64,
+    )
+
+
+def _apply_norm_2d(T: np.ndarray, pts: np.ndarray) -> np.ndarray:
+    """Apply 3x3 similarity normalization matrix T to Nx2 points."""
+    pts_f = np.asarray(pts, dtype=np.float64)
+    return (pts_f @ T[:2, :2].T) + T[:2, 2]
+
+
+def _triangle_area_2d(a: np.ndarray, b: np.ndarray, c: np.ndarray) -> float:
+    return 0.5 * abs(
+        float(a[0]) * (float(b[1]) - float(c[1]))
+        + float(b[0]) * (float(c[1]) - float(a[1]))
+        + float(c[0]) * (float(a[1]) - float(b[1]))
+    )
+
+
+def _has_non_collinear_quad_subset(
+    img_norm_pts: np.ndarray,
+    court_norm_pts: np.ndarray,
+    min_area: float = 1e-4,
+) -> bool:
+    """Return True if at least one 4-point subset forms non-collinear quads in both spaces."""
+    n = len(img_norm_pts)
+    if n < 4 or len(court_norm_pts) != n:
+        return False
+    for i in range(n - 3):
+        for j in range(i + 1, n - 2):
+            for k in range(j + 1, n - 1):
+                if (
+                    _triangle_area_2d(img_norm_pts[i], img_norm_pts[j], img_norm_pts[k]) <= min_area
+                    or _triangle_area_2d(court_norm_pts[i], court_norm_pts[j], court_norm_pts[k]) <= min_area
+                ):
+                    continue
+                for l in range(k + 1, n):
+                    ok_img = (
+                        _triangle_area_2d(img_norm_pts[i], img_norm_pts[j], img_norm_pts[l]) > min_area
+                        and _triangle_area_2d(img_norm_pts[i], img_norm_pts[k], img_norm_pts[l]) > min_area
+                        and _triangle_area_2d(img_norm_pts[j], img_norm_pts[k], img_norm_pts[l]) > min_area
+                    )
+                    if not ok_img:
+                        continue
+                    ok_court = (
+                        _triangle_area_2d(court_norm_pts[i], court_norm_pts[j], court_norm_pts[l]) > min_area
+                        and _triangle_area_2d(court_norm_pts[i], court_norm_pts[k], court_norm_pts[l]) > min_area
+                        and _triangle_area_2d(court_norm_pts[j], court_norm_pts[k], court_norm_pts[l]) > min_area
+                    )
+                    if ok_court:
+                        return True
+    return False
+
+
+def _validate_calibration_points(src_px: np.ndarray, dst_m: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """Validate uniqueness and non-collinear quad coverage, returning (T_src, T_dst)."""
+    src_f = np.asarray(src_px, dtype=np.float64)
+    dst_f = np.asarray(dst_m, dtype=np.float64)
+    n_pts = len(src_f)
+    if n_pts < 4 or len(dst_f) != n_pts:
+        raise ValueError("Homography validation requires at least 4 matched point pairs.")
+    if not (np.all(np.isfinite(src_f)) and np.all(np.isfinite(dst_f))):
+        raise ValueError("Calibration points contain non-finite coordinates.")
+
+    for i in range(n_pts):
+        for j in range(i + 1, n_pts):
+            if math.hypot(float(dst_f[i, 0] - dst_f[j, 0]), float(dst_f[i, 1] - dst_f[j, 1])) < 1e-4:
+                raise ValueError("Duplicate court coordinates selected in calibration.")
+            if math.hypot(float(src_f[i, 0] - src_f[j, 0]), float(src_f[i, 1] - src_f[j, 1])) < 1e-4:
+                raise ValueError("Duplicate image points selected in calibration.")
+
+    T_src = _normalize_points_2d(src_f)
+    T_dst = _normalize_points_2d(dst_f)
+    if not _has_non_collinear_quad_subset(_apply_norm_2d(T_src, src_f), _apply_norm_2d(T_dst, dst_f)):
+        raise ValueError(
+            "Calibration points do not span a non-collinear quadrilateral in image and court space."
+        )
+    return T_src, T_dst
+
+
+def validate_homography(
+    H: np.ndarray,
+    src_px: np.ndarray,
+    dst_m: np.ndarray,
+) -> Tuple[np.ndarray, float, float, Optional[float]]:
+    """
+    Validate image-to-court homography H (src_px -> dst_m):
+      1. Unique court/image coordinates and non-collinear quad coverage.
+      2. Finite matrix, oriented so median depth denom > 0 and all points have denom > 0.
+      3. det(H) > 0 after sign orientation (rejects reflected / crossed-order clicks).
+      4. Normalized condition number cond(T_dst @ H @ inv(T_src)) <= 1e6.
+      5. For N >= 5 points, leave-one-out RMS metric reprojection error <= 1.5 m across
+         all removable folds (skipping structurally required points that leave no quad).
+    Returns (oriented_H, cond_num, det_h, loo_rms_m).
+    """
+    if H is None or H.shape != (3, 3) or not np.all(np.isfinite(H)):
+        raise ValueError("Homography matrix is non-finite or invalid.")
+
+    H_out = np.asarray(H, dtype=np.float64).copy()
+    src_f = np.asarray(src_px, dtype=np.float64)
+    dst_f = np.asarray(dst_m, dtype=np.float64)
+    n_pts = len(src_f)
+    T_src, T_dst = _validate_calibration_points(src_f, dst_f)
+
+    denoms = H_out[2, 0] * src_f[:, 0] + H_out[2, 1] * src_f[:, 1] + H_out[2, 2]
+    if float(np.median(denoms)) < 0.0:
+        H_out = -H_out
+        denoms = -denoms
+    if not np.all(denoms > 1e-4):
+        raise ValueError("Homography horizon check failed: calibration point has non-positive depth.")
+
+    det_h = float(np.linalg.det(H_out))
+    if not math.isfinite(det_h) or det_h <= 1e-12:
+        raise ValueError(
+            f"Homography orientation check failed: det(H)={det_h:.4e} <= 0 (check corner winding order)."
+        )
+
+    H_norm = T_dst @ H_out @ np.linalg.inv(T_src)
+    cond_num = float(np.linalg.cond(H_norm))
+    if not math.isfinite(cond_num) or cond_num > 1e6:
+        raise ValueError(f"Homography is ill-conditioned (cond={cond_num:.2e} > 1e6).")
+
+    loo_rms_m: Optional[float] = None
+    if n_pts >= 5:
+        sq_errs: List[float] = []
+        eval_count = 0
+        for i in range(n_pts):
+            sub_src = np.delete(src_f, i, axis=0)
+            sub_dst = np.delete(dst_f, i, axis=0)
+            sub_T_src = _normalize_points_2d(sub_src)
+            sub_T_dst = _normalize_points_2d(sub_dst)
+            if not _has_non_collinear_quad_subset(
+                _apply_norm_2d(sub_T_src, sub_src),
+                _apply_norm_2d(sub_T_dst, sub_dst),
+            ):
+                # Point i is structurally required because removing it leaves no non-collinear quad
+                continue
+
+            eval_count += 1
+            H_loo, _ = cv2.findHomography(sub_src.astype(np.float32), sub_dst.astype(np.float32), 0)
+            if H_loo is None or not np.all(np.isfinite(H_loo)):
+                raise ValueError(f"Leave-one-out homography degenerate at point {i}.")
+            H_loo = np.asarray(H_loo, dtype=np.float64)
+            sub_den = H_loo[2, 0] * sub_src[:, 0] + H_loo[2, 1] * sub_src[:, 1] + H_loo[2, 2]
+            if float(np.median(sub_den)) < 0.0:
+                H_loo = -H_loo
+                sub_den = -sub_den
+            if not np.all(sub_den > 1e-4) or float(np.linalg.det(H_loo)) <= 1e-12:
+                raise ValueError(f"Leave-one-out homography invalid orientation/depth at point {i}.")
+
+            px, py = float(src_f[i, 0]), float(src_f[i, 1])
+            denom_i = float(H_loo[2, 0] * px + H_loo[2, 1] * py + H_loo[2, 2])
+            if denom_i <= 1e-4:
+                raise ValueError(f"Leave-one-out point {i} has non-positive projective depth.")
+            pred_x = float((H_loo[0, 0] * px + H_loo[0, 1] * py + H_loo[0, 2]) / denom_i)
+            pred_y = float((H_loo[1, 0] * px + H_loo[1, 1] * py + H_loo[1, 2]) / denom_i)
+            if not (math.isfinite(pred_x) and math.isfinite(pred_y)):
+                raise ValueError(f"Leave-one-out reprojection non-finite at point {i}.")
+            err_sq = (pred_x - float(dst_f[i, 0])) ** 2 + (pred_y - float(dst_f[i, 1])) ** 2
+            sq_errs.append(err_sq)
+
+        if eval_count == 0:
+            raise ValueError(
+                "Leave-one-out cross-check failed: no removable point leaves a non-collinear quad."
+            )
+        loo_rms_m = math.sqrt(sum(sq_errs) / float(eval_count))
+        if not math.isfinite(loo_rms_m) or loo_rms_m > 1.5:
+            raise ValueError(
+                f"Homography leave-one-out RMS error too high ({loo_rms_m:.2f} m > 1.5 m)."
+            )
+
+    return H_out, cond_num, det_h, loo_rms_m
+
+
 def build_homography(
     norm_corners: List[List[float]],
     frame_w: int,
     frame_h: int,
     calibration_preset: str = "full_doubles",
 ) -> np.ndarray:
-    """Map normalized [TL, TR, BR, BL] or custom [nx, ny, mx, my] points to BWF court meters."""
+    """Map normalized [TL, TR, BR, BL] or N>=4 custom [nx, ny, mx, my] points to BWF court meters."""
     src, dst = _resolve_calibration_points(
         norm_corners, frame_w, frame_h, calibration_preset=calibration_preset
     )
-    matrix, _ = cv2.findHomography(src, dst)
+    _validate_calibration_points(src, dst)
+    matrix, _ = cv2.findHomography(src, dst, 0)
     if matrix is None:
         raise RuntimeError("Could not compute valid homography from court corners.")
-    src_cx, src_cy = float(src[:, 0].mean()), float(src[:, 1].mean())
-    if (matrix[2, 0] * src_cx + matrix[2, 1] * src_cy + matrix[2, 2]) < 0:
-        matrix = -matrix
-    return matrix
+    validated, _, _, _ = validate_homography(matrix, src, dst)
+    return validated
 
 
 def invert_homography(
@@ -457,12 +646,12 @@ def build_player_crop_bbox(
     H_inv: np.ndarray, frame_w: int, frame_h: int
 ) -> Tuple[int, int, int, int]:
     """Tight pixel crop around the user's court for foreground player detection."""
-    far_l = project_to_image(H_inv, -0.55, -0.5)
-    far_r = project_to_image(H_inv, COURT_WIDTH_M + 0.55, -0.5)
-    net_l = project_to_image(H_inv, -0.55, NET_Y_M)
-    net_r = project_to_image(H_inv, COURT_WIDTH_M + 0.55, NET_Y_M)
-    near_l = project_to_image(H_inv, -0.55, COURT_LENGTH_M + 0.4)
-    near_r = project_to_image(H_inv, COURT_WIDTH_M + 0.55, COURT_LENGTH_M + 0.4)
+    far_l = project_to_image(H_inv, -1.25, -0.5)
+    far_r = project_to_image(H_inv, COURT_WIDTH_M + 1.25, -0.5)
+    net_l = project_to_image(H_inv, -1.25, NET_Y_M)
+    net_r = project_to_image(H_inv, COURT_WIDTH_M + 1.25, NET_Y_M)
+    near_l = project_to_image(H_inv, -1.25, COURT_LENGTH_M + 0.4)
+    near_r = project_to_image(H_inv, COURT_WIDTH_M + 1.25, COURT_LENGTH_M + 0.4)
 
     if not all([far_l, far_r, net_l, net_r]):
         return (0, 0, frame_w, frame_h)
@@ -631,7 +820,7 @@ def _extract_torso_descriptor(
     kpts_xy: Optional[np.ndarray],
     kpts_conf: Optional[np.ndarray],
 ) -> Optional[np.ndarray]:
-    """Extract L2-normalized HSV jersey appearance descriptor from the player's torso ROI."""
+    """Extract green-masked CIELAB median jersey appearance descriptor [L, a, b] from the torso ROI."""
     fh, fw = frame.shape[:2]
     x1, y1, x2, y2 = float(box[0]), float(box[1]), float(box[2]), float(box[3])
     bw = max(1.0, x2 - x1)
@@ -667,30 +856,30 @@ def _extract_torso_descriptor(
 
     roi = frame[iy0:iy1, ix0:ix1]
     hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
-    hs_hist = cv2.calcHist([hsv], [0, 1], None, [12, 4], [0, 180, 0, 256]).flatten()
-    v_hist = cv2.calcHist([hsv], [2], None, [8], [0, 256]).flatten()
-
-    hs_sum = float(np.sum(hs_hist))
-    v_sum = float(np.sum(v_hist))
-    if hs_sum > 1e-6:
-        hs_hist = hs_hist / hs_sum
-    if v_sum > 1e-6:
-        v_hist = v_hist / v_sum
-
-    desc = np.concatenate([0.70 * hs_hist, 0.30 * v_hist]).astype(np.float32)
-    norm = float(np.linalg.norm(desc))
-    if norm <= 1e-6:
-        return None
-    return desc / norm
+    green_mask = (
+        (hsv[:, :, 0] >= 36)
+        & (hsv[:, :, 0] <= 92)
+        & (hsv[:, :, 1] >= 30)
+        & (hsv[:, :, 2] >= 25)
+    )
+    keep = ~green_mask
+    roi_pixels = int(roi.shape[0] * roi.shape[1])
+    if int(np.sum(keep)) < max(6, int(0.25 * roi_pixels)):
+        keep = np.ones((roi.shape[0], roi.shape[1]), dtype=bool)
+    lab = cv2.cvtColor(roi.astype(np.float32) / 255.0, cv2.COLOR_BGR2LAB)
+    return np.median(lab[keep], axis=0).astype(np.float32)
 
 
 def _appearance_distance(
     hist_a: Optional[np.ndarray],
     hist_b: Optional[np.ndarray],
 ) -> float:
-    """Cosine distance in [0, 1] between two torso descriptors; 0.0 if unavailable."""
+    """Normalized CIELAB Delta-E distance (or cosine fallback) in [0, 1]; 0.0 if unavailable."""
     if hist_a is None or hist_b is None:
         return 0.0
+    if len(hist_a) == 3 and len(hist_b) == 3:
+        delta_e = float(np.linalg.norm(hist_a - hist_b))
+        return float(min(1.0, delta_e / 60.0))
     sim = float(np.dot(hist_a, hist_b))
     return float(max(0.0, min(1.0, 1.0 - sim)))
 
@@ -847,92 +1036,244 @@ def build_ballistic_arcs(
     net_tape_y: float,
 ) -> Tuple[List[Optional[Tuple[float, float]]], List[int], List[FlightArc]]:
     """
-    Link multi-peak TrackNet candidates into physics-validated FlightArcs.
-    Eliminates static lights, crowd wristbands, cross-gap straight lines, and upward hooks.
+    Link multi-peak shuttle detections into physics-validated FlightArcs using a
+    Global Dynamic-Programming (DP) path solver with stationary blob suppression,
+    FPS-normalized gap penalties, and bounded dirty-interval re-solve.
     """
     n_frames = len(frame_candidates)
     if n_frames == 0:
         return [], [], []
 
-    max_gap = max(3, int(round(fps * 0.14)))
-    max_step = 0.095 * frame_w * (30.0 / max(fps, 15.0))
-    g_px = 0.0022 * frame_h * ((30.0 / max(fps, 15.0)) ** 2)
-
-    active_tracks: List[List[Tuple[int, float, float, float]]] = []
-    finished_tracks: List[List[Tuple[int, float, float, float]]] = []
-
+    eff_fps = max(float(fps), 15.0)
+    nodes: List[Tuple[int, float, float, float]] = []
     for f, cands in enumerate(frame_candidates):
-        still_active: List[List[Tuple[int, float, float, float]]] = []
-        for trk in active_tracks:
-            if f - trk[-1][0] > max_gap:
-                finished_tracks.append(trk)
-            else:
-                still_active.append(trk)
-        active_tracks = still_active
+        for cx, cy, conf in cands:
+            nodes.append((f, float(cx), float(cy), float(conf)))
 
-        # Sort active tracks by length & recency so established arcs get first pick
-        active_tracks.sort(key=lambda t: (len(t), t[-1][0]), reverse=True)
-        used_cand = [False] * len(cands)
+    m_nodes = len(nodes)
+    if m_nodes < 3:
+        return [None] * n_frames, [0] * n_frames, []
 
-        for trk in active_tracks:
-            f_last, x_last, y_last, _ = trk[-1]
-            dt = f - f_last
-            if dt <= 0:
+    nodes.sort(key=lambda item: item[0])
+    f_arr = np.array([n[0] for n in nodes], dtype=np.int64)
+    x_arr = np.array([n[1] for n in nodes], dtype=np.float64)
+    y_arr = np.array([n[2] for n in nodes], dtype=np.float64)
+    c_arr = np.array([n[3] for n in nodes], dtype=np.float64)
+    f_list = f_arr.tolist()
+    frame_lo = np.searchsorted(f_arr, np.arange(n_frames), side="left").tolist()
+    frame_hi = np.searchsorted(f_arr, np.arange(n_frames), side="right").tolist()
+
+    # 1. Stationary blob suppression (0.65-0.80 s in place)
+    stat_r_px = max(10.0, 0.010 * float(frame_w))
+    stat_win_f = max(3, int(round(0.80 * eff_fps)))
+    min_stat_frames = max(3, int(round(0.50 * eff_fps)))
+    stationary = np.zeros(m_nodes, dtype=bool)
+
+    for i in range(m_nodes):
+        fi = f_list[i]
+        lo = frame_lo[max(0, fi - stat_win_f)]
+        hi = frame_hi[min(n_frames - 1, fi + stat_win_f)]
+        if hi - lo < min_stat_frames:
+            continue
+        dists = np.hypot(x_arr[lo:hi] - x_arr[i], y_arr[lo:hi] - y_arr[i])
+        support_f = f_arr[lo:hi][dists <= stat_r_px]
+        if len(support_f) >= min_stat_frames:
+            ptp_s = float(support_f[-1] - support_f[0]) / eff_fps
+            if ptp_s >= 0.65:
+                uniq_n = 1 + int(np.count_nonzero(support_f[1:] != support_f[:-1]))
+                if uniq_n >= min_stat_frames:
+                    stationary[i] = True
+
+    base_weight = c_arr * np.where(stationary, 0.05, 1.0)
+    base_weight_list = base_weight.tolist()
+
+    # 2. Precompute vectorized predecessor links within max_gap_frames
+    max_gap_frames = max(4, int(round(eff_fps * 0.40)))
+    max_speed_pps = max(1400.0, 2.15 * float(frame_w))
+    min_moving_pps = max(22.0, 0.018 * float(frame_w))
+
+    preds_pairs: List[List[Tuple[int, float]]] = [[] for _ in range(m_nodes)]
+
+    for i in range(m_nodes):
+        fi = f_list[i]
+        if fi <= 0:
+            continue
+        lo = frame_lo[max(0, fi - max_gap_frames)]
+        hi = frame_lo[fi]
+        if hi <= lo:
+            continue
+        dt_s = (fi - f_arr[lo:hi]).astype(np.float64) / eff_fps
+        dist = np.hypot(x_arr[i] - x_arr[lo:hi], y_arr[i] - y_arr[lo:hi])
+        valid_mask = dist <= (max_speed_pps * dt_s)
+        if not np.any(valid_mask):
+            continue
+
+        j_indices = np.arange(lo, hi, dtype=np.int32)[valid_mask]
+        dt_v = dt_s[valid_mask]
+        dist_v = dist[valid_mask]
+        speed_v = dist_v / dt_v
+        gap_sec = (fi - f_arr[j_indices] - 1).astype(np.float64) / eff_fps
+
+        stat_j = stationary[j_indices]
+        both_stat = (stationary[i] & stat_j) | ((speed_v < min_moving_pps) & stat_j)
+        any_stat_or_slow = (speed_v < min_moving_pps) | stationary[i] | stat_j
+
+        rew = np.where(
+            both_stat,
+            -0.05,
+            np.where(
+                any_stat_or_slow,
+                base_weight_list[i] * 0.05,
+                base_weight_list[i] - 0.80 * gap_sec,
+            ),
+        )
+        preds_pairs[i] = list(zip(j_indices.tolist(), rew.tolist()))
+
+    # 3. Bounded iterative DP multi-chain extraction (pure Python lists for fast inner loop)
+    used_list: List[bool] = [False] * m_nodes
+    score_list: List[float] = list(base_weight_list)
+    prev_list: List[int] = [-1] * m_nodes
+
+    def _recompute_dp(start_f: int, dirty_end_f: int) -> None:
+        start_node = frame_lo[max(0, min(n_frames - 1, start_f))]
+        last_changed_f = dirty_end_f
+        for idx_n in range(start_node, m_nodes):
+            fn = f_list[idx_n]
+            if used_list[idx_n]:
+                if score_list[idx_n] != -1e9 or prev_list[idx_n] != -1:
+                    score_list[idx_n] = -1e9
+                    prev_list[idx_n] = -1
+                    last_changed_f = fn
                 continue
-            if len(trk) >= 2:
-                f_prev, x_prev, y_prev, _ = trk[-2]
-                dt_prev = max(1, f_last - f_prev)
-                vx = (x_last - x_prev) / float(dt_prev)
-                vy = (y_last - y_prev) / float(dt_prev)
-                pred_x = x_last + vx * dt
-                pred_y = y_last + vy * dt + 0.5 * g_px * (dt ** 2)
-                gate = min(max_step * dt, max(62.0, 0.052 * frame_w * dt))
-            else:
-                pred_x, pred_y = x_last, y_last
-                gate = min(max_step * dt, max(85.0, 0.075 * frame_w * dt))
-
+            best_s = base_weight_list[idx_n]
             best_j = -1
-            best_cost = 1e9
-            for j, (cx, cy, conf) in enumerate(cands):
-                if used_cand[j]:
+            for j, rw in preds_pairs[idx_n]:
+                if used_list[j]:
                     continue
-                d = math.hypot(cx - pred_x, cy - pred_y)
-                d_raw = math.hypot(cx - x_last, cy - y_last)
-                if d <= gate and d_raw <= max_step * dt:
-                    cost = (d / max(1.0, gate)) - 0.35 * conf
-                    if cost < best_cost:
-                        best_cost = cost
-                        best_j = j
-            if best_j >= 0:
-                used_cand[best_j] = True
-                cx, cy, conf = cands[best_j]
-                trk.append((f, cx, cy, conf))
+                cand_s = score_list[j] + rw
+                if cand_s > best_s:
+                    best_s = cand_s
+                    best_j = j
+            if score_list[idx_n] != best_s or prev_list[idx_n] != best_j:
+                score_list[idx_n] = best_s
+                prev_list[idx_n] = best_j
+                last_changed_f = fn
+            if fn > dirty_end_f and (fn - last_changed_f) > max_gap_frames:
+                break
 
-        for j, (cx, cy, conf) in enumerate(cands):
-            if not used_cand[j]:
-                if conf >= 0.21 or (cy < net_tape_y and conf >= 0.16):
-                    active_tracks.append([(f, cx, cy, conf)])
+    _recompute_dp(0, n_frames - 1)
 
-    finished_tracks.extend(active_tracks)
+    min_span_px = 0.032 * float(frame_w)
+    valid_chains: List[List[Tuple[int, float, float, float, bool]]] = []
+    max_chains = max(60, n_frames // 2)
+    accepted_count = 0
+    max_iters = m_nodes + 10
+    x_list = x_arr.tolist()
+    y_list = y_arr.tolist()
+    c_list = c_arr.tolist()
+    stat_list = stationary.tolist()
 
-    # Prune stationary or crowd-noise micro-fragments
-    min_span_px = 0.032 * frame_w
-    valid_chains: List[List[Tuple[int, float, float, float]]] = []
-    for trk in finished_tracks:
-        if len(trk) < 3:
+    for _ in range(max_iters):
+        if accepted_count >= max_chains:
+            break
+        best_end = -1
+        best_val = 0.0
+        for idx_n in range(m_nodes):
+            if not used_list[idx_n] and prev_list[idx_n] >= 0 and score_list[idx_n] > best_val:
+                best_val = score_list[idx_n]
+                best_end = idx_n
+        if best_end < 0:
+            break
+
+        chain_indices: List[int] = []
+        cur = best_end
+        while cur >= 0 and not used_list[cur]:
+            chain_indices.append(cur)
+            cur = prev_list[cur]
+        chain_indices.reverse()
+
+        if not chain_indices:
+            used_list[best_end] = True
+            score_list[best_end] = -1e9
+            prev_list[best_end] = -1
+            _recompute_dp(f_list[best_end], f_list[best_end] + max_gap_frames)
             continue
-        xs = [p[1] for p in trk]
-        ys = [p[2] for p in trk]
-        span = math.hypot(max(xs) - min(xs), max(ys) - min(ys))
-        if span < min_span_px:
-            continue
-        med_y = float(np.median(ys))
-        if med_y > net_tape_y + 15.0:
-            if len(trk) < 4 or (max(ys) - min(ys)) < 0.038 * frame_h:
-                continue
-        valid_chains.append(trk)
+
+        min_f_p = f_list[chain_indices[0]]
+        max_f_p = f_list[chain_indices[-1]]
+
+        for idx_n in chain_indices:
+            used_list[idx_n] = True
+            score_list[idx_n] = -1e9
+            prev_list[idx_n] = -1
+
+        keep_chain = len(chain_indices) >= 3 and not all(
+            stat_list[idx_n] for idx_n in chain_indices
+        )
+        if keep_chain:
+            xs = [x_list[idx_n] for idx_n in chain_indices]
+            ys = [y_list[idx_n] for idx_n in chain_indices]
+            span = math.hypot(max(xs) - min(xs), max(ys) - min(ys))
+            if span < min_span_px:
+                keep_chain = False
+            else:
+                med_y = float(np.median(ys))
+                if med_y > net_tape_y + 15.0:
+                    if len(chain_indices) < 4 or (max(ys) - min(ys)) < 0.038 * float(frame_h):
+                        keep_chain = False
+
+        if keep_chain:
+            accepted_count += 1
+            # Claim all duplicate candidates on frames used by this accepted chain
+            for idx_n in chain_indices:
+                fn = f_list[idx_n]
+                lo_fn, hi_fn = frame_lo[fn], frame_hi[fn]
+                for u_idx in range(lo_fn, hi_fn):
+                    used_list[u_idx] = True
+                    score_list[u_idx] = -1e9
+                    prev_list[u_idx] = -1
+            valid_chains.append(
+                [
+                    (f_list[idx_n], x_list[idx_n], y_list[idx_n], c_list[idx_n], stat_list[idx_n])
+                    for idx_n in chain_indices
+                ]
+            )
+            _recompute_dp(
+                max(0, min_f_p),
+                min(n_frames - 1, max_f_p + max_gap_frames),
+            )
+        else:
+            # Skip dirty-interval recompute when no downstream unused node depends on chain_indices
+            check_lo = frame_lo[min(n_frames - 1, min_f_p + 1)] if min_f_p + 1 < n_frames else m_nodes
+            check_hi = frame_hi[min(n_frames - 1, max_f_p + max_gap_frames)]
+            has_dependent = False
+            if check_hi > check_lo:
+                chain_set = set(chain_indices)
+                for k_idx in range(check_lo, check_hi):
+                    if not used_list[k_idx] and prev_list[k_idx] in chain_set:
+                        has_dependent = True
+                        break
+            if has_dependent:
+                _recompute_dp(
+                    max(0, min_f_p),
+                    min(n_frames - 1, max_f_p + max_gap_frames),
+                )
+
+    valid_chains.sort(key=lambda ch: ch[0][0])
 
     # Split chains at internal racket-contact direction reversals (FPS-normalized to px/sec)
+    def _is_valid_sub_arc(sub_pts: List[Tuple[int, float, float, float, bool]]) -> bool:
+        if len(sub_pts) < 3:
+            return False
+        if all(p[4] for p in sub_pts):
+            return False
+        sxs = [p[1] for p in sub_pts]
+        sys_y = [p[2] for p in sub_pts]
+        sub_span = math.hypot(max(sxs) - min(sxs), max(sys_y) - min(sys_y))
+        if sub_span < min_span_px or sub_span <= stat_r_px:
+            return False
+        return True
+
     raw_sub_arcs: List[List[Tuple[int, float, float, float]]] = []
     for chain in valid_chains:
         start_idx = 0
@@ -954,6 +1295,7 @@ def build_ballistic_arcs(
 
             # Reject passive gravity apex (rising -> falling with same horizontal direction)
             is_apex = (vy1 < 0.0 and vy2 > 0.0) and (vx1 * vx2 >= 0.0) and (s2 <= s1 * 1.35)
+            is_gravity_fall = (vy1 < 0.0 and vy2 > 0.0) and (vx1 * vx2 >= 0.0)
             is_hit_turn = (
                 (not is_apex)
                 and (s1_pps > 65.0 or s2_pps > 65.0)
@@ -961,19 +1303,20 @@ def build_ballistic_arcs(
                     cos_t < 0.32
                     or (vy1_pps > 45.0 and vy2_pps < -65.0)
                     or (vx1_pps * vx2_pps < -6000.0)
+                    or ((not is_gravity_fall) and s1_pps > 1e-3 and s2_pps > s1_pps * 1.85 and s2_pps > 0.40 * frame_w)
                 )
             )
             if is_hit_turn:
                 sub = chain[start_idx : i + 1]
-                if len(sub) >= 3:
-                    raw_sub_arcs.append(sub)
+                if _is_valid_sub_arc(sub):
+                    raw_sub_arcs.append([(p[0], p[1], p[2], p[3]) for p in sub])
                 start_idx = i
                 i += 2
             else:
                 i += 1
         tail = chain[start_idx:]
-        if len(tail) >= 3:
-            raw_sub_arcs.append(tail)
+        if _is_valid_sub_arc(tail):
+            raw_sub_arcs.append([(p[0], p[1], p[2], p[3]) for p in tail])
 
     # Fit gravity-constrained parabolas and resolve frame collisions by arc quality
     fitted_candidates: List[Tuple[float, FlightArc, Dict[int, Tuple[float, float]]]] = []
@@ -982,6 +1325,19 @@ def build_ballistic_arcs(
         res = _fit_gravity_ballistic_arc(sub, fps, frame_w, next_id)
         if res is not None:
             arc, fmap = res
+            fxs = [pt[0] for pt in fmap.values()]
+            fys = [pt[1] for pt in fmap.values()]
+            fit_bbox_span = math.hypot(max(fxs) - min(fxs), max(fys) - min(fys))
+            end_span = math.hypot(
+                arc.end_xy[0] - arc.start_xy[0],
+                arc.end_xy[1] - arc.start_xy[1],
+            )
+            if (
+                fit_bbox_span < min_span_px
+                or (end_span < 0.5 * min_span_px and arc.arc_rise_px < 0.5 * min_span_px)
+                or arc.peak_px_per_sec < min_moving_pps
+            ):
+                continue
             quality = len(fmap) * (0.5 + arc.mean_conf)
             fitted_candidates.append((quality, arc, fmap))
             next_id += 1
@@ -1153,7 +1509,7 @@ def rescue_blurred_shuttle_candidates(
                 if peak is not None:
                     updated_candidates[check_f].append(peak)
                     rescued_count += 1
-            gray_cache.pop(check_f - 1, None)
+        gray_cache.pop(check_f - 1, None)
 
         f_cur += 1
 
@@ -1289,12 +1645,100 @@ def _update_slot_hist(
         return
     prev = slot_hist.get(slot_name)
     if prev is None:
-        slot_hist[slot_name] = new_hist
+        slot_hist[slot_name] = new_hist.astype(np.float32)
     else:
-        blended = 0.88 * prev + 0.12 * new_hist
-        norm = float(np.linalg.norm(blended))
-        if norm > 1e-6:
-            slot_hist[slot_name] = (blended / norm).astype(np.float32)
+        blended = (0.88 * prev + 0.12 * new_hist).astype(np.float32)
+        if len(blended) == 3:
+            slot_hist[slot_name] = blended
+        else:
+            norm = float(np.linalg.norm(blended))
+            if norm > 1e-6:
+                slot_hist[slot_name] = (blended / norm).astype(np.float32)
+
+
+def stitch_court_tracklets(
+    tracklets: List[List[Tuple[int, Dict]]],
+    fps: float,
+    max_gap_s: float = 1.5,
+    max_speed_mps: float = 9.0,
+) -> List[List[Tuple[int, Dict]]]:
+    """
+    Stitch fragmented player tracklets across brief occlusions or edge dropouts
+    using cost-ordered 1-to-1 matching in calibrated court space + CIELAB Re-ID.
+    """
+    non_empty = [sorted(trk, key=lambda item: item[0]) for trk in tracklets if trk]
+    n_trks = len(non_empty)
+    if n_trks <= 1:
+        return non_empty
+
+    eff_fps = max(float(fps), 1.0)
+    starts = [trk[0][0] for trk in non_empty]
+    ends = [trk[-1][0] for trk in non_empty]
+    start_m = [trk[0][1].get("raw_court_m", trk[0][1]["court_m"]) for trk in non_empty]
+    end_m = [trk[-1][1].get("raw_court_m", trk[-1][1]["court_m"]) for trk in non_empty]
+
+    rep_desc: List[Optional[np.ndarray]] = []
+    for trk in non_empty:
+        hists = [d["torso_hist"] for _, d in trk if d.get("torso_hist") is not None]
+        if hists:
+            rep_desc.append(np.median(np.stack(hists, axis=0), axis=0).astype(np.float32))
+        else:
+            rep_desc.append(None)
+
+    candidates: List[Tuple[float, int, int]] = []
+    for i in range(n_trks):
+        for j in range(n_trks):
+            if i == j:
+                continue
+            gap_f = starts[j] - ends[i]
+            if gap_f <= 0:
+                continue
+            gap_s = gap_f / eff_fps
+            if gap_s > max_gap_s:
+                continue
+            dist_m = math.hypot(
+                start_m[j][0] - end_m[i][0],
+                start_m[j][1] - end_m[i][1],
+            )
+            if (dist_m / max(gap_s, 1e-3)) > max_speed_mps:
+                continue
+            app_dist = _appearance_distance(rep_desc[i], rep_desc[j])
+            if app_dist > 0.45:
+                continue
+            cost = dist_m + 2.0 * app_dist + 0.5 * gap_s
+            candidates.append((cost, i, j))
+
+    candidates.sort(key=lambda item: item[0])
+    next_of: Dict[int, int] = {}
+    prev_of: Dict[int, int] = {}
+    for _, i, j in candidates:
+        if i in next_of or j in prev_of:
+            continue
+        # Guard against cycles
+        cur = i
+        creates_cycle = False
+        while cur in prev_of:
+            cur = prev_of[cur]
+            if cur == j:
+                creates_cycle = True
+                break
+        if creates_cycle:
+            continue
+        next_of[i] = j
+        prev_of[j] = i
+
+    stitched: List[List[Tuple[int, Dict]]] = []
+    for i in range(n_trks):
+        if i in prev_of:
+            continue
+        merged_trk: List[Tuple[int, Dict]] = []
+        cur: Optional[int] = i
+        while cur is not None:
+            merged_trk.extend(non_empty[cur])
+            cur = next_of.get(cur)
+        stitched.append(merged_trk)
+
+    return stitched
 
 
 def _assign_zone_slots(
@@ -1306,16 +1750,19 @@ def _assign_zone_slots(
     H_inv: np.ndarray,
     max_interp_gap: int,
     min_std_px: Optional[float] = None,
+    fps: float = 30.0,
 ) -> Tuple[List[Dict[str, Dict]], Dict[str, float]]:
     """
-    Filter out stationary spectators from tracklets, assign active players to the
-    zone's dedicated slots using 2D spatial prediction + jersey appearance cues,
-    and smoothly interpolate short occlusions.
+    Filter out out-of-court stationary spectators while retaining stationary in-court
+    players, assign active players to dedicated slots using 2D spatial prediction +
+    CIELAB jersey cues, reject single-frame court-space spikes, and smooth contiguous
+    observed runs with an odd centered rolling mean.
     """
     k_slots = len(slot_names)
     if not tracklets or k_slots == 0:
         return [{} for _ in range(n_frames)], {}
 
+    eff_fps = max(float(fps), 1.0)
     eff_min_std = min_std_px if min_std_px is not None else 0.28 * min_travel_px
     scored_trks: List[Tuple[bool, bool, float, float, List[Tuple[int, Dict]]]] = []
     for trk in tracklets:
@@ -1324,13 +1771,30 @@ def _assign_zone_slots(
         xs = np.array([d["foot_xy"][0] for _, d in trk], dtype=np.float64)
         ys = np.array([d["foot_xy"][1] for _, d in trk], dtype=np.float64)
         bhs = np.array([d["box_h"] for _, d in trk], dtype=np.float64)
+        raw_cxs = np.array(
+            [d.get("raw_court_m", d["court_m"])[0] for _, d in trk], dtype=np.float64
+        )
+        raw_cys = np.array(
+            [d.get("raw_court_m", d["court_m"])[1] for _, d in trk], dtype=np.float64
+        )
         span_x = float(np.percentile(xs, 95) - np.percentile(xs, 5))
         span_y = float(np.percentile(ys, 95) - np.percentile(ys, 5))
         travel = math.hypot(span_x, span_y)
         std_xy = math.hypot(float(np.std(xs)), float(np.std(ys)))
         med_bh = float(np.median(bhs))
 
-        is_static_spectator = len(trk) >= 15 and std_xy < 0.65 * eff_min_std
+        med_cx_m = float(np.median(raw_cxs))
+        med_cy_m = float(np.median(raw_cys))
+        in_court_polygon = (
+            0.0 <= med_cx_m <= COURT_WIDTH_M
+            and 0.0 <= med_cy_m <= COURT_LENGTH_M
+        )
+
+        is_static_spectator = (
+            (not in_court_polygon)
+            and len(trk) >= 15
+            and std_xy < 0.65 * eff_min_std
+        )
         is_moving = (travel >= min_travel_px) and (std_xy >= eff_min_std)
         score = (
             len(trk)
@@ -1504,29 +1968,96 @@ def _assign_zone_slots(
                 _record_match(s0, d_s0, f, update_hist=well_separated)
                 _record_match(s1, d_s1, f, update_hist=well_separated)
 
-    # Interpolate short gaps (e.g. jump blur or foreground occlusion) & EMA-smooth
+    # Reject spikes, smooth contiguous observed runs with odd centered rolling mean, and fill short gaps
     out_frames: List[Dict[str, Dict]] = [{} for _ in range(n_frames)]
     distances_m: Dict[str, float] = {}
+    roll_win = max(1, int(round(0.25 * eff_fps)))
+    if roll_win % 2 == 0:
+        roll_win += 1
+    half_w = roll_win // 2
+    hold_max = min(12, max(1, int(round(0.5 * eff_fps))))
 
     for sname in slot_names:
         seen_f = [f for f in range(n_frames) if sname in raw_slot_frames[f]]
         if not seen_f:
             continue
 
-        # Fill short initial/trailing hold (up to 12 frames) and internal gaps <= max_interp_gap
-        filled: Dict[int, Dict] = {f: dict(raw_slot_frames[f][sname]) for f in seen_f}
+        obs_entries: Dict[int, Dict] = {}
+        for f in seen_f:
+            d_copy = dict(raw_slot_frames[f][sname])
+            raw_m = d_copy.get("raw_court_m", d_copy["court_m"])
+            d_copy["raw_court_m"] = (float(raw_m[0]), float(raw_m[1]))
+            d_copy["observed"] = True
+            obs_entries[f] = d_copy
+
+        # Two-sided neighbor court-space speed spike rejection (max_speed_mps = 12.0 m/s)
+        if len(seen_f) >= 3:
+            spike_frames = set()
+            for idx_k in range(1, len(seen_f) - 1):
+                f_prev, f_cur, f_next = seen_f[idx_k - 1], seen_f[idx_k], seen_f[idx_k + 1]
+                mp = obs_entries[f_prev]["raw_court_m"]
+                mc = obs_entries[f_cur]["raw_court_m"]
+                mn = obs_entries[f_next]["raw_court_m"]
+                dt1 = max(1, f_cur - f_prev) / eff_fps
+                dt2 = max(1, f_next - f_cur) / eff_fps
+                sp1 = math.hypot(mc[0] - mp[0], mc[1] - mp[1]) / dt1
+                sp2 = math.hypot(mn[0] - mc[0], mn[1] - mc[1]) / dt2
+                if sp1 > 12.0 and sp2 > 12.0:
+                    spike_frames.add(f_cur)
+            if spike_frames:
+                for sf in spike_frames:
+                    obs_entries.pop(sf, None)
+                seen_f = [f for f in seen_f if f not in spike_frames]
+                if not seen_f:
+                    continue
+
+        # Partition observed frames into contiguous runs and apply odd centered rolling mean
+        runs: List[List[int]] = []
+        for f in seen_f:
+            if not runs or f != runs[-1][-1] + 1:
+                runs.append([f])
+            else:
+                runs[-1].append(f)
+
+        filled: Dict[int, Dict] = {}
+        for run in runs:
+            r_len = len(run)
+            rmx = np.array([obs_entries[f]["raw_court_m"][0] for f in run], dtype=np.float64)
+            rmy = np.array([obs_entries[f]["raw_court_m"][1] for f in run], dtype=np.float64)
+            rfx = np.array([obs_entries[f]["foot_xy"][0] for f in run], dtype=np.float64)
+            rfy = np.array([obs_entries[f]["foot_xy"][1] for f in run], dtype=np.float64)
+            for idx_r, f in enumerate(run):
+                lo = max(0, idx_r - half_w)
+                hi = min(r_len, idx_r + half_w + 1)
+                sm_mx = float(np.mean(rmx[lo:hi]))
+                sm_my = float(np.mean(rmy[lo:hi]))
+                sm_fx = float(np.mean(rfx[lo:hi]))
+                sm_fy = float(np.mean(rfy[lo:hi]))
+                d_out = dict(obs_entries[f])
+                d_out["raw_court_m"] = (sm_mx, sm_my)
+                d_out["court_m"] = (
+                    max(0.05, min(COURT_WIDTH_M - 0.05, sm_mx)),
+                    max(0.05, min(COURT_LENGTH_M - 0.05, sm_my)),
+                )
+                d_out["foot_xy"] = (sm_fx, sm_fy)
+                d_out["foot_px"] = (int(round(sm_fx)), int(round(sm_fy)))
+                d_out["observed"] = True
+                filled[f] = d_out
+
         first_f, last_f = seen_f[0], seen_f[-1]
-        if 0 < first_f <= 12:
+        if 0 < first_f <= hold_max:
             d_first = filled[first_f]
             for fk in range(0, first_f):
                 hold_d = dict(d_first)
                 hold_d["swing_px"] = 0.0
+                hold_d["observed"] = False
                 filled[fk] = hold_d
-        if 0 < (n_frames - 1 - last_f) <= 12:
+        if 0 < (n_frames - 1 - last_f) <= hold_max:
             d_last = filled[last_f]
             for fk in range(last_f + 1, n_frames):
                 hold_d = dict(d_last)
                 hold_d["swing_px"] = 0.0
+                hold_d["observed"] = False
                 filled[fk] = hold_d
 
         for idx_s in range(len(seen_f) - 1):
@@ -1545,40 +2076,29 @@ def _assign_zone_slots(
                     interp_entry = {
                         "foot_px": (int(round(fx)), int(round(fy))),
                         "foot_xy": (fx, fy),
-                        "court_m": (mx, my),
+                        "court_m": (
+                            max(0.05, min(COURT_WIDTH_M - 0.05, mx)),
+                            max(0.05, min(COURT_LENGTH_M - 0.05, my)),
+                        ),
                         "box_h": bh,
                         "racket_pts_px": ref_d["racket_pts_px"],
                         "racket_box_px": ref_d["racket_box_px"],
                         "swing_px": 0.0,
+                        "observed": False,
                     }
                     if "pose_landmarks" in ref_d:
                         interp_entry["pose_landmarks"] = ref_d["pose_landmarks"]
                     filled[fk] = interp_entry
 
-        # EMA smooth court_m & foot_px and accumulate distance
-        ema_m: Optional[Tuple[float, float]] = None
-        ema_px: Optional[Tuple[float, float]] = None
         prev_m: Optional[Tuple[float, float]] = None
         for f in sorted(filled.keys()):
             d = filled[f]
-            cx_m, cy_m = d["court_m"]
-            fx, fy = d["foot_xy"]
-            if ema_m is None:
-                ema_m = (cx_m, cy_m)
-                ema_px = (fx, fy)
-            else:
-                assert ema_px is not None
-                ema_m = (0.32 * cx_m + 0.68 * ema_m[0], 0.32 * cy_m + 0.68 * ema_m[1])
-                ema_px = (0.45 * fx + 0.55 * ema_px[0], 0.45 * fy + 0.55 * ema_px[1])
-
+            cur_m = d["court_m"]
             if prev_m is not None:
-                step = math.hypot(ema_m[0] - prev_m[0], ema_m[1] - prev_m[1])
+                step = math.hypot(cur_m[0] - prev_m[0], cur_m[1] - prev_m[1])
                 if step < 1.1:
                     distances_m[sname] = distances_m.get(sname, 0.0) + step
-            prev_m = ema_m
-
-            d["court_m"] = ema_m
-            d["foot_px"] = (int(round(ema_px[0])), int(round(ema_px[1])))
+            prev_m = cur_m
             out_frames[f][sname] = d
 
     return out_frames, distances_m
@@ -1749,7 +2269,7 @@ def track_court_players_two_zone(
                 else:
                     cx_m = mapped[0]
 
-                if not (-0.75 <= cx_m <= COURT_WIDTH_M + 0.75):
+                if not (-1.20 <= cx_m <= COURT_WIDTH_M + 1.20):
                     continue
 
                 if foot_y >= net_floor_y - 4.0:
@@ -1762,6 +2282,7 @@ def track_court_players_two_zone(
                     {
                         "foot_px": (int(round(foot_x)), int(round(eff_foot_y))),
                         "foot_xy": (foot_x, eff_foot_y),
+                        "raw_court_m": (float(cx_m), float(cy_m)),
                         "court_m": (max(0.05, min(COURT_WIDTH_M - 0.05, cx_m)), cy_m),
                         "box_h": bh,
                         "box_xyxy": (float(box[0]), float(box[1]), float(box[2]), float(box[3])),
@@ -1855,10 +2376,10 @@ def track_court_players_two_zone(
                     p_sl_l = project_to_image(H_inv, 0.0, cy_m)
                     p_sl_r = project_to_image(H_inv, COURT_WIDTH_M, cy_m)
                     if p_sl_l and p_sl_r and (p_sl_r[0] - p_sl_l[0]) > 35.0:
-                        cx_m = COURT_WIDTH_M * (foot_x - p_sl_l[0]) / (p_sl_r[0] - p_sl_l[0])
+                        raw_cx_m = COURT_WIDTH_M * (foot_x - p_sl_l[0]) / (p_sl_r[0] - p_sl_l[0])
                     else:
-                        cx_m = mapped_far[0]
-                    cx_m = max(0.15, min(COURT_WIDTH_M - 0.15, cx_m))
+                        raw_cx_m = mapped_far[0]
+                    cx_m = max(0.15, min(COURT_WIDTH_M - 0.15, raw_cx_m))
 
                     torso_hist = _extract_torso_descriptor(frame, fbox, fk_xy, fk_cf)
 
@@ -1866,6 +2387,7 @@ def track_court_players_two_zone(
                         {
                             "foot_px": (int(round(foot_x)), int(round(foot_y))),
                             "foot_xy": (foot_x, foot_y),
+                            "raw_court_m": (float(raw_cx_m), float(cy_m)),
                             "court_m": (cx_m, cy_m),
                             "box_h": fbh,
                             "box_xyxy": (float(fbox[0]), float(fbox[1]), float(fbox[2]), float(fbox[3])),
@@ -1898,6 +2420,8 @@ def track_court_players_two_zone(
     far_trks = _link_zone_detections(
         far_dets_all, max_gap=max(8, int(round(fps * 0.7))), gate_px=0.05 * width
     )
+    near_trks = stitch_court_tracklets(near_trks, fps=fps, max_gap_s=1.5, max_speed_mps=9.0)
+    far_trks = stitch_court_tracklets(far_trks, fps=fps, max_gap_s=1.5, max_speed_mps=9.0)
 
     near_frames, near_dist = _assign_zone_slots(
         near_trks,
@@ -1908,6 +2432,7 @@ def track_court_players_two_zone(
         H_inv=H_inv,
         max_interp_gap=max(10, int(round(fps * 0.8))),
         min_std_px=0.0085 * width,
+        fps=fps,
     )
     far_frames, far_dist = _assign_zone_slots(
         far_trks,
@@ -1918,6 +2443,7 @@ def track_court_players_two_zone(
         H_inv=H_inv,
         max_interp_gap=max(15, int(round(fps * 1.6))),
         min_std_px=0.0028 * width,
+        fps=fps,
     )
 
     merged_frames: List[Dict[str, Dict]] = []
@@ -1927,10 +2453,13 @@ def track_court_players_two_zone(
          combined.update(far_frames[f])
          merged_frames.append(combined)
 
-    # Compute per-frame wrist/racket swing speed for hit confirmation
+    # Compute per-frame wrist/racket swing speed for hit confirmation (observed frames only)
     prev_racket: Dict[str, Tuple[float, float]] = {}
     for f in range(n_frames):
         for lbl, pdata in merged_frames[f].items():
+            if not pdata.get("observed", True):
+                pdata["swing_px"] = 0.0
+                continue
             rpts = pdata["racket_pts_px"]
             cur_r = rpts[-1] if rpts else (float(pdata["foot_px"][0]), float(pdata["foot_px"][1]))
             if lbl in prev_racket:
@@ -2019,7 +2548,7 @@ def _min_player_racket_dist_norm(
     return best_d, has_players
 
 
-def detect_rally_hits(
+def segment_rally_hits_state_machine(
     flight_arcs: List[FlightArc],
     ballistic_pts: List[Optional[Tuple[float, float]]],
     frame_players: List[Dict[str, Dict]],
@@ -2029,118 +2558,389 @@ def detect_rally_hits(
     match_format: str,
     far_corridor_x: Tuple[float, float],
     airspace_polygon: Optional[np.ndarray] = None,
-) -> List[Tuple[int, str, str, Optional[FlightArc]]]:
+    net_tape_y: Optional[float] = None,
+    net_floor_y: Optional[float] = None,
+    H: Optional[np.ndarray] = None,
+) -> Tuple[List[Tuple[int, str, str, Optional[FlightArc]]], List[Tuple[int, int]]]:
     """
-    Detect shots from ballistic arc launches/rebounds + racket proximity, filter dead-ball
-    and background noise, and enforce badminton's Near <-> Far rally side-alternation rule.
+    Rally state machine (IDLE vs. ACTIVE) + shot detection:
+      - IDLE -> ACTIVE on a validated flight crossing the net plane OR sustained travel
+        from a player with visible swing motion.
+      - ACTIVE -> IDLE when the shuttle drops below net height and stays stationary or
+        absent for > 1.0 s, or after an unconditional absence > 1.5 s.
+      - Enforces cooldown and badminton's Near <-> Far rally alternation rule.
+    Returns (rally_hits, active_intervals).
     """
     if not flight_arcs:
-        return []
+        return [], []
 
-    cooldown = max(7, int(round(fps * 0.30)))
-    max_rebound_gap = max(10, int(round(fps * 0.55)))
+    eff_fps = max(float(fps), 1.0)
+    eff_net_tape_y = net_tape_y if net_tape_y is not None else float(frame_h) * 0.58
+    eff_net_floor_y = net_floor_y if net_floor_y is not None else float(frame_h) * 0.72
+
+    cooldown = max(7, int(round(eff_fps * 0.30)))
+    max_rebound_gap = max(10, int(round(eff_fps * 0.55)))
+    min_moving_pps = max(22.0, 0.018 * float(frame_w))
+    dead_walk_pps = max(min_moving_pps * 2.5, 0.055 * float(frame_w))
+    below_net_timeout_f = int(round(eff_fps * 1.0))
+    absent_timeout_f = int(round(eff_fps * 1.5))
+
+    n_pts = max(
+        len(ballistic_pts),
+        max((a.end_f for a in flight_arcs), default=0) + 1,
+    )
+
+    def _can_start_rally(arc: FlightArc) -> Tuple[bool, bool]:
+        hx, hy = arc.start_xy
+        arc_span = math.hypot(arc.end_xy[0] - hx, arc.end_xy[1] - hy)
+        arc_frames = arc.end_f - arc.start_f
+        min_d, has_players = _min_player_racket_dist_norm(
+            hx, hy, frame_players, arc.start_f, frame_h
+        )
+
+        is_clip_start = arc.start_f <= max(2, int(round(eff_fps * 0.10)))
+        if is_clip_start and len(flight_arcs) > 1 and has_players and min_d > 1.25:
+            return False, False
+
+        y0, y1 = arc.start_xy[1], arc.end_xy[1]
+        crosses_img = min(y0, y1) <= eff_net_tape_y <= max(y0, y1)
+        crosses_court = False
+        if H is not None:
+            ms = project_to_court_safe(H, arc.start_xy[0], arc.start_xy[1])
+            me = project_to_court_safe(H, arc.end_xy[0], arc.end_xy[1])
+            if (
+                ms is not None
+                and me is not None
+                and (0.0 <= ms[1] <= COURT_LENGTH_M)
+                and (0.0 <= me[1] <= COURT_LENGTH_M)
+            ):
+                crosses_court = (ms[1] <= NET_Y_M <= me[1]) or (
+                    me[1] <= NET_Y_M <= ms[1]
+                )
+                same_side_court = (
+                    (ms[1] > NET_Y_M + 0.5 and me[1] > NET_Y_M + 0.5)
+                    or (ms[1] < NET_Y_M - 0.5 and me[1] < NET_Y_M - 0.5)
+                )
+                if same_side_court:
+                    crosses_img = crosses_img and (min(y0, y1) < eff_net_tape_y - 0.03 * frame_h)
+
+        min_net_frames = max(3, int(round(eff_fps * 0.06)))
+        min_clean_frames = max(4, int(round(eff_fps * 0.10)))
+        net_crossing_ok = (
+            (crosses_img or crosses_court)
+            and arc_frames >= min_net_frames
+            and arc.peak_px_per_sec >= 0.20 * frame_w
+            and arc_span >= 0.06 * frame_w
+            and (
+                (not has_players or min_d <= 1.85)
+                or (arc_span >= 0.11 * frame_w and arc_frames >= min_clean_frames)
+            )
+        )
+
+        has_swing_key = False
+        max_swing_px = 0.0
+        if frame_players:
+            for f_p in range(max(0, arc.start_f - 4), min(len(frame_players), arc.start_f + 5)):
+                for pdata in frame_players[f_p].values():
+                    if "swing_px" in pdata:
+                        has_swing_key = True
+                        max_swing_px = max(max_swing_px, float(pdata.get("swing_px", 0.0)))
+
+        vel_ok = arc.peak_px_per_sec >= 0.18 * frame_w
+        len_ok = arc_frames >= 3 and (arc_span >= 0.045 * frame_w)
+        if has_players:
+            if has_swing_key:
+                swing_ok = (min_d <= 1.35) and (max_swing_px >= 0.012 * frame_h)
+            else:
+                swing_ok = (min_d <= 1.25) and (arc_span >= 0.06 * frame_w)
+        else:
+            swing_ok = False
+
+        upward_or_net = (
+            (arc.vy_start * eff_fps < -35.0)
+            or (arc.arc_rise_px >= 0.018 * frame_h)
+            or (min(y0, y1) <= eff_net_tape_y + 0.05 * frame_h)
+        )
+        fast_drive_or_smash = (
+            (arc.peak_px_per_sec >= 0.35 * frame_w)
+            and (arc_span >= 0.09 * frame_w)
+        )
+        sustained_swing_ok = vel_ok and len_ok and swing_ok and (upward_or_net or fast_drive_or_smash)
+        return (net_crossing_ok or sustained_swing_ok), net_crossing_ok
+
+    state = "IDLE"
+    active_start_f: Optional[int] = None
+    last_live_f = 0
+    sim_f = 0
+    last_y = eff_net_tape_y
+    prev_active_arc: Optional[FlightArc] = None
+    active_intervals: List[Tuple[int, int]] = []
     raw_hits: List[Tuple[int, str, str, float, Optional[FlightArc]]] = []
+    cur_interval_hits: List[Tuple[int, str, str, float, Optional[FlightArc]]] = []
+
+    consec_below_dead = 0
+    consec_absent = 0
+    prev_pt_f: Optional[int] = None
+    prev_pt_xy: Optional[Tuple[float, float]] = None
+
+    def _reset_idle_timers() -> None:
+        nonlocal consec_below_dead, consec_absent, prev_pt_f, prev_pt_xy
+        consec_below_dead = 0
+        consec_absent = 0
+        prev_pt_f = None
+        prev_pt_xy = None
+
+    def _close_active_interval() -> None:
+        nonlocal state, active_start_f, prev_active_arc
+        if active_start_f is None:
+            state = "IDLE"
+            return
+        s_f = active_start_f
+        e_f = max(s_f, last_live_f)
+        keep_interval = True
+        if len(cur_interval_hits) == 1:
+            only_arc = cur_interval_hits[0][4]
+            if only_arc is not None:
+                only_span = math.hypot(
+                    only_arc.end_xy[0] - only_arc.start_xy[0],
+                    only_arc.end_xy[1] - only_arc.start_xy[1],
+                )
+                only_frames = only_arc.end_f - only_arc.start_f
+                if only_frames < max(6, int(round(eff_fps * 0.14))) and only_span < 0.14 * frame_w:
+                    keep_interval = False
+        elif len(cur_interval_hits) == 0:
+            keep_interval = False
+
+        if keep_interval:
+            active_intervals.append((s_f, e_f))
+            raw_hits.extend(cur_interval_hits)
+        cur_interval_hits.clear()
+        state = "IDLE"
+        active_start_f = None
+        prev_active_arc = None
+        _reset_idle_timers()
+
+    def _advance_idle_check(end_f_excl: int) -> None:
+        nonlocal last_y, last_live_f, consec_below_dead, consec_absent, prev_pt_f, prev_pt_xy
+        if state != "ACTIVE" or active_start_f is None:
+            return
+
+        for f in range(max(0, sim_f), min(n_pts, end_f_excl)):
+            pt = ballistic_pts[f] if f < len(ballistic_pts) else None
+            if pt is None:
+                consec_absent += 1
+                if last_y > eff_net_tape_y:
+                    consec_below_dead += 1
+                else:
+                    consec_below_dead = 0
+            else:
+                spd_pps: Optional[float] = None
+                if prev_pt_xy is not None and prev_pt_f is not None and 0 < (f - prev_pt_f) <= 4:
+                    spd_pps = (
+                        math.hypot(pt[0] - prev_pt_xy[0], pt[1] - prev_pt_xy[1])
+                        * eff_fps
+                        / float(f - prev_pt_f)
+                    )
+                prev_pt_f = f
+                prev_pt_xy = pt
+
+                # Isolated single-frame blips (gap > 4 frames) must not reset idle timers or extend active rally
+                if spd_pps is None:
+                    consec_absent += 1
+                    if last_y > eff_net_tape_y or pt[1] > eff_net_tape_y:
+                        consec_below_dead += 1
+                    else:
+                        consec_below_dead = 0
+                else:
+                    consec_absent = 0
+                    last_y = pt[1]
+                    stat_thresh = dead_walk_pps if pt[1] > eff_net_tape_y else min_moving_pps
+                    is_stat = spd_pps < stat_thresh
+                    if pt[1] > eff_net_tape_y and is_stat:
+                        consec_below_dead += 1
+                    else:
+                        consec_below_dead = 0
+                    if not is_stat:
+                        last_live_f = max(last_live_f, f)
+
+            if consec_below_dead > below_net_timeout_f or consec_absent > absent_timeout_f:
+                _close_active_interval()
+                break
 
     for idx, arc in enumerate(flight_arcs):
+        _advance_idle_check(arc.start_f)
+
         hx, hy = arc.start_xy
         if not point_in_polygon(hx, hy, airspace_polygon):
+            _advance_idle_check(arc.end_f + 1)
+            sim_f = max(sim_f, arc.end_f + 1)
             continue
 
-        arc_span = math.hypot(arc.end_xy[0] - arc.start_xy[0], arc.end_xy[1] - arc.start_xy[1])
-        vy_start_pps = arc.vy_start * fps
+        arc_span = math.hypot(arc.end_xy[0] - hx, arc.end_xy[1] - hy)
+        vy_start_pps = arc.vy_start * eff_fps
         is_hit = False
         hit_f = arc.start_f
         score = arc.mean_conf
         is_sharp_reversal = False
         dead_ball_gap = False
+        net_start_ok = False
+        was_idle_start = state == "IDLE"
 
-        if idx == 0:
-            is_clip_start = arc.start_f <= max(2, int(round(fps * 0.10)))
-            if is_clip_start and len(flight_arcs) > 1:
-                min_d0, has_players0 = _min_player_racket_dist_norm(
-                    hx, hy, frame_players, arc.start_f, frame_h
-                )
-                if has_players0 and min_d0 > 1.25:
-                    is_hit = False
-                else:
+        if was_idle_start:
+            can_start, net_start_ok = _can_start_rally(arc)
+            if can_start:
+                state = "ACTIVE"
+                active_start_f = arc.start_f
+                last_live_f = arc.end_f
+                last_y = arc.end_xy[1]
+                cur_interval_hits.clear()
+                _reset_idle_timers()
+                is_hit = True
+                score += 0.4
+                if idx > 0:
+                    prev_arc_any = flight_arcs[idx - 1]
+                    gap_prev = arc.start_f - prev_arc_any.end_f
+                    if 0 <= gap_prev <= max_rebound_gap:
+                        s1 = math.hypot(prev_arc_any.vx_end, prev_arc_any.vy_end)
+                        s2 = math.hypot(arc.vx_start, arc.vy_start)
+                        cos_t = (
+                            prev_arc_any.vx_end * arc.vx_start
+                            + prev_arc_any.vy_end * arc.vy_start
+                        ) / max(1e-5, s1 * s2)
+                        if cos_t < 0.65 or (s2 > s1 * 1.45):
+                            hit_f = (prev_arc_any.end_f + arc.start_f) // 2
+                            is_sharp_reversal = (
+                                cos_t < -0.25 and arc.peak_px_per_sec >= 0.28 * frame_w
+                            )
+                prev_active_arc = arc
+            else:
+                sim_f = max(sim_f, arc.end_f + 1)
+                continue
+        else:
+            is_sharp_net_drop = False
+            if prev_active_arc is None:
+                if arc.peak_px_per_sec >= dead_walk_pps:
                     is_hit = True
                     score += 0.4
             else:
-                is_hit = True
-                score += 0.4
-        else:
-            prev_arc = flight_arcs[idx - 1]
-            gap = arc.start_f - prev_arc.end_f
-            vy_prev_end_pps = prev_arc.vy_end * fps
-            vx_prev_end_pps = prev_arc.vx_end * fps
-            vx_start_pps = arc.vx_start * fps
+                gap = arc.start_f - prev_active_arc.end_f
+                vy_prev_end_pps = prev_active_arc.vy_end * eff_fps
+                vx_prev_end_pps = prev_active_arc.vx_end * eff_fps
+                vx_start_pps = arc.vx_start * eff_fps
 
-            if gap <= max_rebound_gap:
-                s1 = math.hypot(prev_arc.vx_end, prev_arc.vy_end)
-                s2 = math.hypot(arc.vx_start, arc.vy_start)
-                cos_t = (
-                    prev_arc.vx_end * arc.vx_start + prev_arc.vy_end * arc.vy_start
-                ) / max(1e-5, s1 * s2)
-                is_apex = (
-                    prev_arc.vy_end < 0.0
-                    and arc.vy_start > 0.0
-                    and (prev_arc.vx_end * arc.vx_start >= 0.0)
-                    and s2 <= s1 * 1.35
-                )
-                if not is_apex and (
-                    cos_t < 0.65
-                    or (vy_prev_end_pps > 25.0 and vy_start_pps < -38.0)
-                    or (vx_prev_end_pps * vx_start_pps < -4000.0)
-                    or (s2 > s1 * 1.45)
-                ):
-                    is_hit = True
-                    hit_f = (prev_arc.end_f + arc.start_f) // 2
-                    score += 0.5
-                    is_sharp_reversal = (
-                        cos_t < -0.25 and arc.peak_px_per_sec >= 0.28 * frame_w
+                if gap <= max_rebound_gap:
+                    s1 = math.hypot(prev_active_arc.vx_end, prev_active_arc.vy_end)
+                    s2 = math.hypot(arc.vx_start, arc.vy_start)
+                    cos_t = (
+                        prev_active_arc.vx_end * arc.vx_start
+                        + prev_active_arc.vy_end * arc.vy_start
+                    ) / max(1e-5, s1 * s2)
+                    is_apex = (
+                        prev_active_arc.vy_end < 0.0
+                        and arc.vy_start > 0.0
+                        and (prev_active_arc.vx_end * arc.vx_start >= 0.0)
+                        and s2 <= s1 * 1.35
                     )
-            else:
-                dead_ball_gap = (
-                    vy_prev_end_pps > 45.0
-                    and prev_arc.end_xy[1] >= 0.55 * frame_h
-                    and gap > int(round(fps * 0.90))
-                )
-                if (arc.peak_px_per_sec >= 0.20 * frame_w or vy_start_pps < -85.0) and arc_span >= 0.045 * frame_w:
-                    is_hit = True
-                    score += 0.35
+                    is_sharp_net_drop = (
+                        not is_apex
+                        and cos_t < 0.0
+                        and arc_span > 0.045 * frame_w
+                    )
+                    if not is_apex and (arc.peak_px_per_sec >= dead_walk_pps or is_sharp_net_drop) and (
+                        cos_t < 0.65
+                        or (vy_prev_end_pps > 25.0 and vy_start_pps < -38.0)
+                        or (vx_prev_end_pps * vx_start_pps < -4000.0)
+                        or (s2 > s1 * 1.45)
+                    ):
+                        is_hit = True
+                        hit_f = (prev_active_arc.end_f + arc.start_f) // 2
+                        score += 0.5
+                        is_sharp_reversal = (
+                            cos_t < -0.25 and arc.peak_px_per_sec >= 0.28 * frame_w
+                        )
+                else:
+                    dead_ball_gap = (
+                        vy_prev_end_pps > 45.0
+                        and prev_active_arc.end_xy[1] >= 0.55 * frame_h
+                        and gap > int(round(eff_fps * 0.90))
+                    )
+                    if (
+                        arc.peak_px_per_sec >= dead_walk_pps
+                        and (arc.peak_px_per_sec >= 0.20 * frame_w or vy_start_pps < -85.0)
+                        and arc_span >= 0.045 * frame_w
+                    ):
+                        is_hit = True
+                        score += 0.35
 
+            if arc.peak_px_per_sec < dead_walk_pps and not is_sharp_net_drop:
+                _advance_idle_check(arc.end_f + 1)
+                sim_f = max(sim_f, arc.end_f + 1)
+                continue
+
+        hit_accepted = False
         if is_hit:
-            p_pt = ballistic_pts[hit_f] or arc.start_xy
+            p_pt = (
+                ballistic_pts[hit_f]
+                if hit_f < len(ballistic_pts) and ballistic_pts[hit_f] is not None
+                else arc.start_xy
+            )
             min_d, has_players = _min_player_racket_dist_norm(
                 p_pt[0], p_pt[1], frame_players, hit_f, frame_h
             )
+            reject_hit = False
             if dead_ball_gap:
                 if arc_span < 0.075 * frame_w or (arc.end_f - arc.start_f) < 4:
-                    continue
-                if has_players and min_d > 1.55:
-                    continue
-            elif has_players and min_d > 1.85 and not is_sharp_reversal:
-                continue
+                    reject_hit = True
+                elif has_players and min_d > 1.55:
+                    reject_hit = True
+            elif has_players and min_d > 1.85 and not is_sharp_reversal and not net_start_ok:
+                reject_hit = True
 
-            lbl, side = _classify_hit_player_and_side(
-                p_pt[0],
-                p_pt[1],
-                arc.vy_start,
-                frame_players,
-                hit_f,
-                match_format,
-                far_corridor_x,
-                frame_h,
-            )
-            raw_hits.append((hit_f, lbl, side, score, arc))
+            if not reject_hit:
+                lbl, side = _classify_hit_player_and_side(
+                    p_pt[0],
+                    p_pt[1],
+                    arc.vy_start,
+                    frame_players,
+                    hit_f,
+                    match_format,
+                    far_corridor_x,
+                    frame_h,
+                )
+                cur_interval_hits.append((hit_f, lbl, side, score, arc))
+                hit_accepted = True
+
+        is_airborne_cont = (
+            (arc.peak_px_per_sec >= 0.16 * frame_w)
+            and (arc_span >= 0.045 * frame_w)
+        )
+        if hit_accepted or (not is_hit and is_airborne_cont):
+            last_live_f = max(last_live_f, arc.end_f)
+            last_y = arc.end_xy[1]
+            prev_active_arc = arc
+            _reset_idle_timers()
+        else:
+            if was_idle_start and not hit_accepted:
+                state = "IDLE"
+                active_start_f = None
+                prev_active_arc = None
+                cur_interval_hits.clear()
+                _reset_idle_timers()
+            else:
+                _advance_idle_check(arc.end_f + 1)
+        sim_f = max(sim_f, arc.end_f + 1)
+
+    _advance_idle_check(n_pts)
+    if state == "ACTIVE" and active_start_f is not None:
+        _close_active_interval()
 
     if not raw_hits:
-        return []
+        return [], active_intervals
 
     # Enforce cooldown & badminton Near <-> Far rally alternation (without fabricating phantom hits)
     rally_hits: List[Tuple[int, str, str, float, Optional[FlightArc]]] = []
-    max_rally_gap_f = int(round(fps * 2.4))
-    min_turnaround_f = int(round(fps * 0.85))
+    max_rally_gap_f = int(round(eff_fps * 2.4))
+    min_turnaround_f = int(round(eff_fps * 0.85))
 
     for hf, lbl, side, sc, arc in raw_hits:
         if not rally_hits:
@@ -2209,7 +3009,39 @@ def detect_rally_hits(
 
         rally_hits.append((hf, lbl, side, sc, arc))
 
-    return [(hf, lbl, side, arc) for (hf, lbl, side, _, arc) in rally_hits]
+    return [(hf, lbl, side, arc) for (hf, lbl, side, _, arc) in rally_hits], active_intervals
+
+
+def detect_rally_hits(
+    flight_arcs: List[FlightArc],
+    ballistic_pts: List[Optional[Tuple[float, float]]],
+    frame_players: List[Dict[str, Dict]],
+    fps: float,
+    frame_w: int,
+    frame_h: int,
+    match_format: str,
+    far_corridor_x: Tuple[float, float],
+    airspace_polygon: Optional[np.ndarray] = None,
+    net_tape_y: Optional[float] = None,
+    net_floor_y: Optional[float] = None,
+    H: Optional[np.ndarray] = None,
+) -> List[Tuple[int, str, str, Optional[FlightArc]]]:
+    """Backward-compatible rally hit detector backed by the IDLE/ACTIVE state machine."""
+    hits, _ = segment_rally_hits_state_machine(
+        flight_arcs,
+        ballistic_pts,
+        frame_players,
+        fps,
+        frame_w,
+        frame_h,
+        match_format,
+        far_corridor_x,
+        airspace_polygon=airspace_polygon,
+        net_tape_y=net_tape_y,
+        net_floor_y=net_floor_y,
+        H=H,
+    )
+    return hits
 
 
 def detect_hit_events(
@@ -2366,24 +3198,54 @@ def build_shot_events(
 
         # 1) Peak off-the-strings 2D transverse launch velocity using pinhole depth scale
         ppm_hit = pinhole_ppm_at_y(f_px, z_far_m, start_y)
-        peak_px_s = arc.peak_px_per_sec if arc is not None else 0.0
+        max_trans_pps = 85.0 * ppm_hit  # ~306 km/h transverse upper bound
+        peak_px_s = min(arc.peak_px_per_sec, max_trans_pps) if arc is not None else 0.0
         if peak_px_s <= 1.0 and t_i < n:
-            # Measure max step velocity over first 0.22s post-hit
+            # Measure validated step velocity over first 0.22s post-hit with two-sided spike rejection
             probe_lim = min(n - 1, min(t_end, t_i + max(3, int(round(fps * 0.22)))))
-            prev_f_v, prev_p_v = None, None
-            for f in range(t_i, probe_lim + 1):
-                if cleaned_pts[f] is not None:
-                    if prev_p_v is not None and prev_f_v is not None and f > prev_f_v:
-                        step_v = (
-                            math.hypot(
-                                cleaned_pts[f][0] - prev_p_v[0],
-                                cleaned_pts[f][1] - prev_p_v[1],
-                            )
-                            * fps
-                            / float(f - prev_f_v)
-                        )
-                        peak_px_s = max(peak_px_s, step_v)
-                    prev_f_v, prev_p_v = f, cleaned_pts[f]
+            raw_pts_win: List[Tuple[int, float, float]] = [
+                (f, float(cleaned_pts[f][0]), float(cleaned_pts[f][1]))  # type: ignore[index]
+                for f in range(t_i, probe_lim + 1)
+                if cleaned_pts[f] is not None
+            ]
+            if len(raw_pts_win) >= 3:
+                keep_mask = [True] * len(raw_pts_win)
+                for k_pt in range(1, len(raw_pts_win) - 1):
+                    fa, xa, ya = raw_pts_win[k_pt - 1]
+                    fb, xb, yb = raw_pts_win[k_pt]
+                    fc, xc, yc = raw_pts_win[k_pt + 1]
+                    v_l = math.hypot(xb - xa, yb - ya) * fps / float(max(1, fb - fa))
+                    v_r = math.hypot(xc - xb, yc - yb) * fps / float(max(1, fc - fb))
+                    if v_l > max_trans_pps and v_r > max_trans_pps:
+                        keep_mask[k_pt] = False
+                validated_win = [pt for pt, ok in zip(raw_pts_win, keep_mask) if ok]
+            else:
+                validated_win = raw_pts_win
+
+            if len(validated_win) >= 2:
+                step_vs = [
+                    math.hypot(
+                        validated_win[k + 1][1] - validated_win[k][1],
+                        validated_win[k + 1][2] - validated_win[k][2],
+                    )
+                    * fps
+                    / float(max(1, validated_win[k + 1][0] - validated_win[k][0]))
+                    for k in range(len(validated_win) - 1)
+                ]
+                med_step_v = float(np.median(step_vs)) if len(step_vs) >= 4 else None
+                valid_step_vs: List[float] = []
+                for k, sv in enumerate(step_vs):
+                    if sv > max_trans_pps:
+                        continue
+                    if med_step_v is not None:
+                        left_spike = k > 0 and step_vs[k - 1] > 2.5 * max(1.0, med_step_v) and sv > 2.5 * max(1.0, med_step_v)
+                        right_spike = (k + 1) < len(step_vs) and sv > 2.5 * max(1.0, med_step_v) and step_vs[k + 1] > 2.5 * max(1.0, med_step_v)
+                        if left_spike or right_spike:
+                            continue
+                    valid_step_vs.append(sv)
+                if valid_step_vs:
+                    peak_px_s = max(valid_step_vs)
+
         v_trans_mps = min(68.0, peak_px_s / ppm_hit) if peak_px_s > 0.0 else 0.0
         if arc is not None and ((arc.end_f - arc.start_f) < 3 or arc.mean_conf < 0.30):
             v_trans_mps = min(v_trans_mps, 40.0)
@@ -2415,9 +3277,10 @@ def build_shot_events(
         else:
             v_launch_mps = v_long_mps
 
-        speed_kmh = round(min(305.0, max(38.0, v_launch_mps * 3.6)), 1)
+        # Internal non-null speed estimate (NO 38.0 floor clamp) for classification & quality
+        est_speed_kmh = round(min(305.0, v_launch_mps * 3.6), 1)
         if contact_posture == "underhand":
-            speed_kmh = min(speed_kmh, 138.0)
+            est_speed_kmh = min(est_speed_kmh, 138.0)
 
         # Pose-gated shot classification (Serve, Clear, Lift, Drop, Drive, Smash, Net)
         is_clip_start = idx == 0 and t_i <= int(round(fps * 0.25))
@@ -2441,7 +3304,7 @@ def build_shot_events(
             is_new_rally
             and not_steep_downward
             and contact_posture != "overhead"
-            and speed_kmh <= 115.0
+            and est_speed_kmh <= 115.0
             and 2.6 <= start_y <= 11.4
         )
         if serve_ok and is_clip_start:
@@ -2468,14 +3331,14 @@ def build_shot_events(
             shot_type = "Serve"
         elif (
             arc is not None
-            and speed_kmh >= 150.0
+            and est_speed_kmh >= 150.0
             and arc_rise_norm < 0.070
             and d_court >= 3.4
             and contact_posture != "underhand"
             and vy_start_pps >= -35.0
         ):
             shot_type = "Smash"
-        elif speed_kmh >= 105.0 and arc_rise_norm < 0.055 and d_court >= 3.0 and not is_high_arc:
+        elif est_speed_kmh >= 105.0 and arc_rise_norm < 0.055 and d_court >= 3.0 and not is_high_arc:
             shot_type = "Drive"
         elif is_high_arc and (
             contact_posture == "underhand"
@@ -2484,22 +3347,50 @@ def build_shot_events(
             shot_type = "Lift"
         elif is_high_arc and (is_deep or arc_rise_norm >= 0.065 or vy_start_pps < -130.0):
             shot_type = "Clear"
-        elif is_front_to_front and speed_kmh < 105.0 and not is_high_arc:
+        elif is_front_to_front and est_speed_kmh < 105.0 and not is_high_arc:
             shot_type = "Net"
         elif arc is not None and vy_start_pps < -95.0:
             shot_type = "Lift" if contact_posture == "underhand" else "Clear"
         else:
             shot_type = "Drop"
 
-        if shot_type == "Serve":
-            speed_kmh = min(speed_kmh, 115.0)
-        elif shot_type == "Net":
-            speed_kmh = min(speed_kmh, 95.0)
-        elif shot_type == "Clear":
-            speed_kmh = min(speed_kmh, 165.0)
-        elif shot_type == "Lift":
-            speed_kmh = min(speed_kmh, 145.0)
-        speed_mph = round(speed_kmh * 0.621371, 1)
+        def _cap_shot_speed(val_kmh: float) -> float:
+            if contact_posture == "underhand":
+                val_kmh = min(val_kmh, 138.0)
+            if shot_type == "Serve":
+                val_kmh = min(val_kmh, 115.0)
+            elif shot_type == "Net":
+                val_kmh = min(val_kmh, 95.0)
+            elif shot_type == "Clear":
+                val_kmh = min(val_kmh, 165.0)
+            elif shot_type == "Lift":
+                val_kmh = min(val_kmh, 145.0)
+            return round(val_kmh, 1)
+
+        est_speed_kmh = _cap_shot_speed(est_speed_kmh)
+
+        # Speed provenance contract
+        has_verified_arc = arc is not None and (arc.end_f - arc.start_f) >= 2
+        if has_verified_arc and v_launch_mps > 0.0:
+            speed_provenance = "arc"
+            speed_kmh: Optional[float] = est_speed_kmh
+            speed_mph: Optional[float] = round(est_speed_kmh * 0.621371, 1)
+        elif (
+            (not has_verified_arc)
+            and has_real_endpoint
+            and opposite_halves
+            and dt >= 0.14
+            and d_court >= 2.2
+            and v_long_mps > 0.0
+        ):
+            speed_provenance = "net_crossing_est"
+            nc_kmh = _cap_shot_speed(min(305.0, v_long_mps * 3.6))
+            speed_kmh = nc_kmh
+            speed_mph = round(nc_kmh * 0.621371, 1)
+        else:
+            speed_provenance = "unavailable"
+            speed_kmh = None
+            speed_mph = None
 
         is_err = False
         if is_terminal and has_real_endpoint:
@@ -2514,6 +3405,7 @@ def build_shot_events(
             )
             is_err = out_of_bounds or failed_net
 
+        eff_speed_kmh = speed_kmh if speed_kmh is not None else est_speed_kmh
         if is_err:
             quality = 2.5
         else:
@@ -2525,9 +3417,9 @@ def build_shot_events(
             elif shot_type in ("Drop", "Net") and (FAR_SHORT_SERVICE_Y_M - 0.3) <= end_y <= (NEAR_SHORT_SERVICE_Y_M + 0.3):
                 bonus = 2.0
             elif shot_type == "Smash":
-                bonus = min(2.8, speed_kmh / 95.0)
+                bonus = min(2.8, eff_speed_kmh / 95.0)
             elif shot_type == "Drive":
-                bonus = min(2.1, speed_kmh / 90.0)
+                bonus = min(2.1, eff_speed_kmh / 90.0)
             elif shot_type == "Serve":
                 bonus = 1.6
             quality = min(10.0, round(6.2 + bonus, 1))
@@ -2550,6 +3442,7 @@ def build_shot_events(
                 start_y_m=round(start_y, 2),
                 contact_posture=contact_posture,
                 court_zone=court_zone,
+                speed_provenance=speed_provenance,
             )
         )
 
@@ -2695,6 +3588,7 @@ def draw_hud(
     active_shot: Optional[ShotEvent],
     shot_count: int,
     speed_confidence: str,
+    player_observed: Optional[Dict[str, bool]] = None,
 ) -> np.ndarray:
     """Render sleek glassmorphic HUD cards, foot circles/labels, minimal shuttle arc, and 2D court map."""
     h, w = frame.shape[:2]
@@ -2723,27 +3617,34 @@ def draw_hud(
         cv2.circle(frame, head, max(2, int(round(2.5 * s))), (255, 255, 255), -1, cv2.LINE_AA)
 
     # 2. Perspective-scaled player foot circles & pill labels on the floor
-    foot_glow = frame.copy()
+    has_any_observed = any(
+        (True if player_observed is None else player_observed.get(lbl, True))
+        for lbl in player_positions_px.keys()
+    )
+    if has_any_observed:
+        foot_glow = frame.copy()
+        for label in sorted(player_positions_px.keys()):
+            is_obs = True if player_observed is None else player_observed.get(label, True)
+            if not is_obs:
+                continue
+            px, py = player_positions_px[label]
+            color = PLAYER_COLORS.get(label, HUD_TEXT_WHITE)
+            cy_m = player_positions_m.get(label, (3.0, 10.0))[1]
+            is_far = cy_m < NET_Y_M
+            rx = int(round((19 if is_far else 34) * s))
+            ry = int(round((7 if is_far else 12) * s))
+            cv2.ellipse(foot_glow, (px, py), (rx, ry), 0, 0, 360, color, -1, cv2.LINE_AA)
+        cv2.addWeighted(foot_glow, 0.22, frame, 0.78, 0, frame)
+
     for label in sorted(player_positions_px.keys()):
+        is_obs = True if player_observed is None else player_observed.get(label, True)
         px, py = player_positions_px[label]
         color = PLAYER_COLORS.get(label, HUD_TEXT_WHITE)
         cy_m = player_positions_m.get(label, (3.0, 10.0))[1]
         is_far = cy_m < NET_Y_M
         rx = int(round((19 if is_far else 34) * s))
         ry = int(round((7 if is_far else 12) * s))
-        cv2.ellipse(foot_glow, (px, py), (rx, ry), 0, 0, 360, color, -1, cv2.LINE_AA)
-    cv2.addWeighted(foot_glow, 0.22, frame, 0.78, 0, frame)
 
-    for label in sorted(player_positions_px.keys()):
-        px, py = player_positions_px[label]
-        color = PLAYER_COLORS.get(label, HUD_TEXT_WHITE)
-        cy_m = player_positions_m.get(label, (3.0, 10.0))[1]
-        is_far = cy_m < NET_Y_M
-        rx = int(round((19 if is_far else 34) * s))
-        ry = int(round((7 if is_far else 12) * s))
-        cv2.ellipse(frame, (px, py), (rx, ry), 0, 0, 360, color, max(2, int(round(1.8 * s))), cv2.LINE_AA)
-
-        # Compact pill tag anchored right beside the foot circle
         f_scale = (0.38 if is_far else 0.46) * s
         (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_DUPLEX, f_scale, 1)
         pad_x, pad_y = int(6 * s), int(4 * s)
@@ -2751,11 +3652,23 @@ def draw_hud(
         by0 = py - th // 2 - pad_y
         if bx0 + tw + pad_x * 2 > w - 10:
             bx0 = px - rx - tw - pad_x * 2 - int(4 * s)
-        _draw_glass_card(frame, bx0, by0, bx0 + tw + pad_x * 2, by0 + th + pad_y * 2, alpha=0.68, radius=int(6 * s))
-        cv2.putText(
-            frame, label, (bx0 + pad_x, by0 + th + pad_y - 1),
-            cv2.FONT_HERSHEY_DUPLEX, f_scale, color, 1, cv2.LINE_AA
-        )
+
+        if is_obs:
+            cv2.ellipse(frame, (px, py), (rx, ry), 0, 0, 360, color, max(2, int(round(1.8 * s))), cv2.LINE_AA)
+            _draw_glass_card(frame, bx0, by0, bx0 + tw + pad_x * 2, by0 + th + pad_y * 2, alpha=0.68, radius=int(6 * s))
+            cv2.putText(
+                frame, label, (bx0 + pad_x, by0 + th + pad_y - 1),
+                cv2.FONT_HERSHEY_DUPLEX, f_scale, color, 1, cv2.LINE_AA
+            )
+        else:
+            faded = frame.copy()
+            cv2.ellipse(faded, (px, py), (rx, ry), 0, 0, 360, color, max(1, int(round(1.4 * s))), cv2.LINE_AA)
+            _draw_glass_card(faded, bx0, by0, bx0 + tw + pad_x * 2, by0 + th + pad_y * 2, alpha=0.45, radius=int(6 * s))
+            cv2.putText(
+                faded, label, (bx0 + pad_x, by0 + th + pad_y - 1),
+                cv2.FONT_HERSHEY_DUPLEX, f_scale, color, 1, cv2.LINE_AA
+            )
+            cv2.addWeighted(faded, 0.38, frame, 0.62, 0, frame)
 
     # 3. Top-Left Card: SHUTTLE SPEED (updates every shot in km/h)
     tl_w = int(round(275 * s))
@@ -2766,18 +3679,28 @@ def draw_hud(
         (m + int(16 * s), m + int(25 * s)),
         cv2.FONT_HERSHEY_DUPLEX, 0.44 * s, HUD_TEXT_MUTED, 1, cv2.LINE_AA
     )
-    speed_str = f"{int(round(active_shot.speed_kmh))} km/h" if active_shot else "-- km/h"
+    if (
+        active_shot is None
+        or active_shot.speed_provenance == "unavailable"
+        or active_shot.speed_kmh is None
+    ):
+        speed_str = "-- km/h"
+    else:
+        speed_str = f"{int(round(active_shot.speed_kmh))} km/h"
     cv2.putText(
         frame, speed_str,
         (m + int(16 * s), m + int(62 * s)),
         cv2.FONT_HERSHEY_DUPLEX, 0.96 * s, HUD_TEXT_WHITE, 2, cv2.LINE_AA
     )
-    tier_tag = "PEAK" if speed_confidence == "high" else "EST."
-    sub_tl = (
-        f"{active_shot.player_label}  |  SHOT {active_shot.shot_number:02d}  |  {tier_tag}"
-        if active_shot
-        else f"FPS TIER: {speed_confidence.upper()}"
-    )
+    if active_shot is None:
+        sub_tl = f"FPS TIER: {speed_confidence.upper()}"
+    elif active_shot.speed_provenance == "unavailable" or active_shot.speed_kmh is None:
+        sub_tl = f"{active_shot.player_label}  |  SHOT {active_shot.shot_number:02d}  |  NO ARC"
+    elif active_shot.speed_provenance == "net_crossing_est":
+        sub_tl = f"{active_shot.player_label}  |  SHOT {active_shot.shot_number:02d}  |  EST."
+    else:
+        tier_tag = "PEAK" if speed_confidence == "high" else "ARC"
+        sub_tl = f"{active_shot.player_label}  |  SHOT {active_shot.shot_number:02d}  |  {tier_tag}"
     sub_col = PLAYER_COLORS.get(active_shot.player_label, HUD_ACCENT_CYAN) if active_shot else HUD_TEXT_MUTED
     cv2.putText(
         frame, sub_tl,
@@ -2873,11 +3796,15 @@ def draw_hud(
     # 4 distinct colored player dots on the 2D court map
     dot_r = max(6, int(round(5.8 * s)))
     for label in sorted(player_positions_m.keys()):
+        is_obs = True if player_observed is None else player_observed.get(label, True)
         cx_m, cy_m = player_positions_m[label]
         p_dot = _to_map(cx_m, cy_m)
         col = PLAYER_COLORS.get(label, HUD_TEXT_WHITE)
-        cv2.circle(frame, p_dot, dot_r, col, -1, cv2.LINE_AA)
-        cv2.circle(frame, p_dot, dot_r, (255, 255, 255), 1, cv2.LINE_AA)
+        if is_obs:
+            cv2.circle(frame, p_dot, dot_r, col, -1, cv2.LINE_AA)
+            cv2.circle(frame, p_dot, dot_r, (255, 255, 255), 1, cv2.LINE_AA)
+        else:
+            cv2.circle(frame, p_dot, dot_r, col, max(2, int(round(1.5 * s))), cv2.LINE_AA)
 
     # Minimal moving white shuttlecock dot + short fading white trail on the 2D court map
     if minimap_shuttle_trail:
@@ -2894,6 +3821,32 @@ def draw_hud(
         cv2.circle(frame, s_dot, s_r, (255, 255, 255), -1, cv2.LINE_AA)
 
     return frame
+
+
+def has_audio_track(video_path: Path) -> bool:
+    """Return True if the video container contains at least one audio stream."""
+    try:
+        proc = subprocess.run(
+            [
+                "ffprobe",
+                "-v",
+                "quiet",
+                "-print_format",
+                "json",
+                "-show_streams",
+                str(video_path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        if proc.returncode != 0 or not proc.stdout:
+            return False
+        info = json.loads(proc.stdout)
+        streams = info.get("streams", [])
+        return any(s.get("codec_type") == "audio" for s in streams)
+    except Exception:
+        return False
 
 
 def analyze_video(
@@ -2929,7 +3882,22 @@ def analyze_video(
     near_r = project_to_image(H_inv, COURT_WIDTH_M, COURT_LENGTH_M)
 
     far_floor_y = 0.5 * (far_l[1] + far_r[1])
-    net_tape_y = far_floor_y - 0.16 * height
+    f_px_cal, z_far_cal = calibrate_camera_pinhole(H_inv, width)
+    net_l = project_to_image(H_inv, 0.0, NET_Y_M)
+    net_r = project_to_image(H_inv, COURT_WIDTH_M, NET_Y_M)
+    if net_l is not None and net_r is not None:
+        net_floor_y = 0.5 * (net_l[1] + net_r[1])
+        net_tape_y = max(
+            0.05 * height,
+            min(
+                0.90 * height,
+                net_floor_y - 1.55 * pinhole_ppm_at_y(f_px_cal, z_far_cal, NET_Y_M),
+            ),
+        )
+    else:
+        net_floor_y = far_floor_y + 0.02 * height
+        net_tape_y = far_floor_y - 0.16 * height
+
     if near_l is None or near_r is None or max(near_l[1], near_r[1]) >= height * 0.92:
         max_floor_y_px = height
     else:
@@ -2938,7 +3906,7 @@ def analyze_video(
     pose_weights = model_weights or str(Path(__file__).resolve().parent / "yolo11n-pose.pt")
     pose_model = YOLO(pose_weights)
 
-    # Pass 1a: Court-masked shuttle candidate extraction + ballistic arc linking
+    # Pass 1a: Court-masked shuttle candidate extraction + optional YOLO11s-ball fusion
     shuttle_engine_name = "MotionFallback"
     shuttle_tracker: object
     if use_tracknet:
@@ -2957,6 +3925,23 @@ def analyze_video(
         airspace_polygon=airspace_poly,
         max_floor_y_px=max_floor_y_px,
     )
+
+    if use_tracknet:
+        ball_weights = ensure_ball_weights()
+        if ball_weights is not None:
+            try:
+                yolo_ball = YoloBallDetector(ball_weights)
+                yolo_cands = yolo_ball.track_video_candidates(
+                    input_path,
+                    airspace_polygon=airspace_poly,
+                    max_floor_y_px=max_floor_y_px,
+                )
+                frame_candidates = fuse_shuttle_candidates(
+                    frame_candidates, yolo_cands, width, max_per_frame=6
+                )
+                shuttle_engine_name = f"{shuttle_engine_name}+YOLO11sBall"
+            except Exception as exc:
+                print(f"[FeatherIQ] YoloBallDetector skipped ({exc}); using {shuttle_engine_name} only.")
 
     # Pass 1b: 2-zone Near + zoomed Far player tracking (recognizes all 4 court players)
     print("[FeatherIQ] Pass 1b: Running 2-zone (Near + zoomed Far) YOLO11n-pose player tracking...")
@@ -2992,7 +3977,7 @@ def analyze_video(
         sum(1 for p in ballistic_pts if p is not None) / max(1, total_frames), 3
     )
 
-    rally_hits_full = detect_rally_hits(
+    rally_hits_full, active_intervals = segment_rally_hits_state_machine(
         flight_arcs,
         ballistic_pts,
         frame_players,
@@ -3002,6 +3987,9 @@ def analyze_video(
         match_format,
         far_corridor_x=(far_l[0], far_r[0]),
         airspace_polygon=airspace_poly,
+        net_tape_y=net_tape_y,
+        net_floor_y=net_floor_y,
+        H=H,
     )
     hits_simple = [(hf, lbl) for (hf, lbl, _, _) in rally_hits_full]
     arc_by_hit = {hf: arc for (hf, _, _, arc) in rally_hits_full}
@@ -3035,11 +4023,17 @@ def analyze_video(
         if match_format == "doubles"
         else None
     )
-    rally_active_sec = (
-        round((shots[-1].end_frame - shots[0].hit_frame) / max(fps, 1.0), 1)
-        if shots
-        else 0.0
-    )
+    if active_intervals:
+        rally_active_sec = round(
+            sum(max(1, e - s + 1) for s, e in active_intervals) / max(fps, 1.0),
+            1,
+        )
+    elif shots:
+        rally_active_sec = round(
+            (shots[-1].end_frame - shots[0].hit_frame) / max(fps, 1.0), 1
+        )
+    else:
+        rally_active_sec = 0.0
     dead_time_sec = round(max(0.0, (total_frames / max(fps, 1.0)) - rally_active_sec), 1)
 
     # Pass 2: Render glassmorphic HUD overlays and encode H.264 MP4
@@ -3113,6 +4107,7 @@ def analyze_video(
         p_data = frame_players[frame_idx] if frame_idx < len(frame_players) else {}
         p_px = {lbl: d["foot_px"] for lbl, d in p_data.items()}
         p_m = {lbl: d["court_m"] for lbl, d in p_data.items()}
+        p_obs = {lbl: bool(d.get("observed", True)) for lbl, d in p_data.items()}
 
         annotated = draw_hud(
             frame,
@@ -3125,6 +4120,7 @@ def analyze_video(
             active_shot,
             active_shot_count,
             speed_confidence,
+            player_observed=p_obs,
         )
         writer.write(annotated)
         frame_idx += 1
@@ -3132,24 +4128,57 @@ def analyze_video(
     cap.release()
     writer.release()
 
-    subprocess.run(
-        [
-            "ffmpeg", "-y", "-i", str(raw_out),
-            "-c:v", "libx264", "-preset", "fast", "-crf", "23",
-            "-pix_fmt", "yuv420p", "-movflags", "+faststart",
-            str(output_path),
-        ],
-        check=True,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
+    def _run_video_only_ffmpeg() -> None:
+        vid_proc = subprocess.run(
+            [
+                "ffmpeg", "-y", "-i", str(raw_out),
+                "-map", "0:v:0", "-an",
+                "-c:v", "libx264", "-preset", "fast", "-crf", "23",
+                "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+                str(output_path),
+            ],
+            capture_output=True,
+            text=True,
+        )
+        if vid_proc.returncode != 0:
+            raise RuntimeError(
+                f"FFmpeg video export failed: {(vid_proc.stderr or '')[-500:]}"
+            )
+
+    if has_audio_track(input_path):
+        mux_proc = subprocess.run(
+            [
+                "ffmpeg", "-y",
+                "-i", str(raw_out),
+                "-i", str(input_path),
+                "-map", "0:v:0",
+                "-map", "1:a:0?",
+                "-c:v", "libx264", "-preset", "fast", "-crf", "23",
+                "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-b:a", "160k",
+                "-shortest",
+                "-movflags", "+faststart",
+                str(output_path),
+            ],
+            capture_output=True,
+            text=True,
+        )
+        if mux_proc.returncode != 0:
+            print(
+                "[FeatherIQ] Audio muxing failed; falling back to video-only export: "
+                + (mux_proc.stderr or "")[-500:]
+            )
+            _run_video_only_ffmpeg()
+    else:
+        _run_video_only_ffmpeg()
+
     raw_out.unlink(missing_ok=True)
 
     summary = {
         "fps": round(fps, 2),
         "speed_confidence": speed_confidence,
         "total_shots": len(shots),
-        "max_speed_kmh": max((s.speed_kmh for s in shots), default=0.0),
+        "max_speed_kmh": max((s.speed_kmh for s in shots if s.speed_kmh is not None), default=None),
         "avg_quality_score": round(
             sum(s.quality_score for s in shots) / len(shots), 1
         ) if shots else 0.0,
@@ -3175,8 +4204,10 @@ def _parse_corners_arg(raw: str) -> List[List[float]]:
     path = Path(raw)
     text = path.read_text(encoding="utf-8") if path.exists() else raw
     parsed = json.loads(text)
-    if not isinstance(parsed, list) or len(parsed) != 4:
-        raise ValueError("--corners must be a JSON array of 4 [x, y] pairs.")
+    if not isinstance(parsed, list) or len(parsed) < 4:
+        raise ValueError("--corners must be a JSON array of at least 4 calibration points.")
+    if len(parsed) > 4 and not all(isinstance(pt, (list, tuple)) and len(pt) >= 4 for pt in parsed):
+        raise ValueError("--corners with >4 points requires [nx, ny, mx, my] tuples.")
     return parsed
 
 
@@ -3242,9 +4273,11 @@ if __name__ == "__main__":
         print("\nShots:")
         for s in result["shots"]:
             err_tag = " [ERR]" if s["is_unforced_error"] else ""
+            speed_disp = f"{s['speed_kmh']:5.1f} km/h" if s["speed_kmh"] is not None else "   -- km/h"
+            prov_tag = s.get("speed_provenance", "unavailable")
             print(
                 f"  #{s['shot_number']:02d} {s['timestamp_sec']:5.2f}s | {s['player_label']} | "
-                f"{s['shot_type']:<5} | {s['speed_kmh']:5.1f} km/h | Q={s['quality_score']}/10 | "
+                f"{s['shot_type']:<5} | {speed_disp} ({prov_tag}) | Q={s['quality_score']}/10 | "
                 f"({s['landing_x_m']:.2f}m, {s['landing_y_m']:.2f}m){err_tag}"
             )
     else:
