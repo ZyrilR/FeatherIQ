@@ -1,16 +1,17 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
-import { Activity, Award, Flame, Gauge, Loader2, Target, Trash2 } from "lucide-react";
+import React, { useEffect, useRef, useState } from "react";
+import { Activity, Award, Check, Flame, Gauge, Loader2, Target, Trash2 } from "lucide-react";
 import { CALIBRATION_PRESETS, isValidCalibrationPreset } from "@/lib/courtPresets";
+import ProgressBar from "@/components/ProgressBar";
 
 interface ShotRow {
   id: string;
   shot_number: number;
   player_label: string;
   shot_type: string;
-  speed_kmh: number;
-  speed_mph: number;
+  speed_kmh: number | string | null;
+  speed_mph: number | string | null;
   quality_score: number;
   timestamp_sec: number;
   is_unforced_error: boolean;
@@ -23,12 +24,14 @@ interface MatchRecord {
   target_player_label: string;
   calibration_preset?: string;
   status: "queued" | "processing" | "completed" | "failed";
+  progress_pct?: number | null;
+  progress_stage?: string | null;
   fps?: number;
   speed_confidence?: string;
   error_message?: string;
   summary_stats?: {
     total_shots?: number;
-    max_speed_kmh?: number;
+    max_speed_kmh?: number | string | null;
     avg_quality_score?: number;
     distance_covered_ft?: Record<string, number>;
     shot_type_counts?: Record<string, number>;
@@ -47,12 +50,28 @@ interface MatchRecord {
 interface MatchDashboardProps {
   matchId: string;
   onDeleted?: (matchId: string) => void;
+  onStatusChange?: () => void;
 }
 
-export default function MatchDashboard({ matchId, onDeleted }: MatchDashboardProps) {
+const ANALYSIS_MILESTONES = [
+  { label: "Queue", minPct: 0 },
+  { label: "Download", minPct: 2 },
+  { label: "Shuttle & Player AI", minPct: 12 },
+  { label: "HUD Render", minPct: 64 },
+  { label: "Coaching & Save", minPct: 86 },
+] as const;
+
+export default function MatchDashboard({
+  matchId,
+  onDeleted,
+  onStatusChange,
+}: MatchDashboardProps) {
   const [match, setMatch] = useState<MatchRecord | null>(null);
   const [shots, setShots] = useState<ShotRow[]>([]);
   const [videoUrl, setVideoUrl] = useState<string | null>(null);
+  const lastStatusRef = useRef<string | null>(null);
+  const onStatusChangeRef = useRef(onStatusChange);
+  onStatusChangeRef.current = onStatusChange;
 
   const [confirmingDelete, setConfirmingDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
@@ -62,6 +81,7 @@ export default function MatchDashboard({ matchId, onDeleted }: MatchDashboardPro
     let timer: ReturnType<typeof setTimeout> | null = null;
     let active = true;
 
+    lastStatusRef.current = null;
     setConfirmingDelete(false);
     setDeleteError(null);
 
@@ -71,12 +91,24 @@ export default function MatchDashboard({ matchId, onDeleted }: MatchDashboardPro
       const data = await res.json();
       if (!active) return;
 
+      const nextStatus: string | undefined = data.match?.status;
+      if (
+        lastStatusRef.current !== null &&
+        nextStatus &&
+        lastStatusRef.current !== nextStatus
+      ) {
+        onStatusChangeRef.current?.();
+      }
+      if (nextStatus) {
+        lastStatusRef.current = nextStatus;
+      }
+
       setMatch(data.match);
       setShots(data.shots || []);
       setVideoUrl(data.annotatedVideoUrl || null);
 
       if (data.match.status === "queued" || data.match.status === "processing") {
-        timer = setTimeout(load, 4000);
+        timer = setTimeout(load, 2000);
       }
     };
 
@@ -160,9 +192,20 @@ export default function MatchDashboard({ matchId, onDeleted }: MatchDashboardPro
     : "Full Doubles";
 
   if (match.status === "queued" || match.status === "processing") {
+    const progressPct =
+      typeof match.progress_pct === "number" && Number.isFinite(match.progress_pct)
+        ? Math.max(0, Math.min(100, Math.round(match.progress_pct)))
+        : 0;
+    const isIndeterminate = match.status === "queued" || progressPct <= 0;
+    const stageText =
+      match.progress_stage?.trim() ||
+      (match.status === "queued"
+        ? "Waiting in queue for Vision AI worker..."
+        : "Analyzing shuttle speed, footwork & shot quality...");
+
     return (
       <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-8">
-        <div className="mb-4 flex items-center justify-between gap-3">
+        <div className="mb-6 flex items-center justify-between gap-3">
           <div className="text-left">
             <h2 className="text-base font-semibold text-white">{match.title}</h2>
             <p className="text-xs text-slate-400">
@@ -171,15 +214,66 @@ export default function MatchDashboard({ matchId, onDeleted }: MatchDashboardPro
           </div>
           {renderDeleteControl()}
         </div>
-        <div className="py-4 text-center">
-          <Loader2 className="mx-auto h-8 w-8 animate-spin text-sky-400" />
-          <h3 className="mt-4 text-lg font-semibold text-white">
-            {match.status === "queued"
-              ? "Waiting for Vision AI Worker..."
-              : "Analyzing Shuttle Speed, Footwork & Shot Quality..."}
-          </h3>
-          <p className="mt-1 text-sm text-slate-400">
-            Make sure your local `worker.py` or Colab notebook is running. This page updates automatically.
+
+        <div className="space-y-4 rounded-xl border border-sky-500/25 bg-slate-950/70 p-5">
+          <div className="flex items-center justify-between gap-3">
+            <div role="status" aria-live="polite" className="min-w-0">
+              <p className="text-sm font-semibold text-white">
+                {match.status === "queued"
+                  ? "Waiting for Vision AI Worker"
+                  : "Analyzing Video with FeatherIQ"}
+              </p>
+              <p className="mt-0.5 truncate text-xs text-sky-300">{stageText}</p>
+            </div>
+            <span className="shrink-0 rounded-full border border-sky-500/30 bg-sky-500/10 px-2.5 py-1 font-mono text-xs font-semibold text-sky-300">
+              {isIndeterminate ? "Queued" : `${progressPct}%`}
+            </span>
+          </div>
+
+          <ProgressBar
+            value={progressPct}
+            indeterminate={isIndeterminate}
+            label={`Analysis progress for ${match.title}`}
+            heightClassName="h-3"
+          />
+
+          <div className="grid grid-cols-2 gap-2 pt-1 sm:grid-cols-5">
+            {ANALYSIS_MILESTONES.map((step, idx) => {
+              const nextMin = ANALYSIS_MILESTONES[idx + 1]?.minPct ?? 101;
+              const isDone = match.status === "processing" && progressPct >= nextMin;
+              const isActive =
+                (match.status === "queued" && idx === 0) ||
+                (match.status === "processing" &&
+                  progressPct >= step.minPct &&
+                  progressPct < nextMin);
+              return (
+                <div
+                  key={step.label}
+                  className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11px] font-medium transition ${
+                    isDone
+                      ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
+                      : isActive
+                        ? "border-sky-500/40 bg-sky-500/15 text-sky-200"
+                        : "border-slate-800 bg-slate-900/50 text-slate-500"
+                  }`}
+                >
+                  {isDone ? (
+                    <Check className="h-3 w-3 shrink-0 text-emerald-400" />
+                  ) : (
+                    <span
+                      className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                        isActive ? "bg-sky-400" : "bg-slate-600"
+                      }`}
+                    />
+                  )}
+                  <span className="truncate">{step.label}</span>
+                </div>
+              );
+            })}
+          </div>
+
+          <p className="text-xs text-slate-400">
+            Make sure your local <code className="text-slate-300">worker.py</code> or Colab notebook is running. Updates automatically every 2s.
           </p>
         </div>
       </div>
@@ -258,7 +352,15 @@ export default function MatchDashboard({ matchId, onDeleted }: MatchDashboardPro
             <Gauge className="h-4 w-4 text-sky-400" /> Est. Launch Speed
           </div>
           <div className="mt-2 text-2xl font-bold text-white">
-            {stats.max_speed_kmh ? `${Math.round(stats.max_speed_kmh)} km/h` : "--"}
+            {(() => {
+              const maxSpeedVal =
+                stats.max_speed_kmh == null ? null : Number(stats.max_speed_kmh);
+              return maxSpeedVal === null ||
+                !Number.isFinite(maxSpeedVal) ||
+                maxSpeedVal <= 0
+                ? "-- km/h"
+                : `${Math.round(maxSpeedVal)} km/h`;
+            })()}
           </div>
           <p className="mt-0.5 text-[11px] text-slate-400">
             {match.speed_confidence === "high" ? "High-FPS peak" : "Off-racket estimate"}
@@ -393,7 +495,12 @@ export default function MatchDashboard({ matchId, onDeleted }: MatchDashboardPro
                   ) : null}
                 </td>
                 <td className="px-4 py-2.5">
-                  {Math.round(s.speed_kmh)} km/h
+                  {(() => {
+                    const speedVal = s.speed_kmh == null ? null : Number(s.speed_kmh);
+                    return speedVal === null || !Number.isFinite(speedVal) || speedVal <= 0
+                      ? "-- km/h"
+                      : `${Math.round(speedVal)} km/h`;
+                  })()}
                 </td>
                 <td className="px-4 py-2.5">{s.quality_score} / 10</td>
                 <td className="px-4 py-2.5 text-slate-400">{s.timestamp_sec}s</td>

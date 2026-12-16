@@ -143,10 +143,10 @@ export const CALIBRATION_PRESETS: Record<CalibrationPresetId, CalibrationPreset>
   },
   custom: {
     id: "custom",
-    label: "Custom (Pick Any 4 Visible Intersections)",
-    shortLabel: "Custom 4 Points",
+    label: "Custom (Pick 4+ Visible Intersections)",
+    shortLabel: "Custom (4+ Pts)",
     description:
-      "Best for cropped or angled clips where standard corners are hidden. Pick any 4 visible court line intersections on the diagram, then click them on the video.",
+      "Best for cropped or angled clips where standard corners are hidden. Pick 4 or more visible court line intersections (5+ enables accuracy cross-checking), then click them on the video.",
     isCustom: true,
     cornerLabels: [
       "Selected Intersection 1",
@@ -231,77 +231,543 @@ export const COURT_WIREFRAME_SEGMENTS: CourtLineSegment[] = [
   { x1: 0, y1: NET_Y_M, x2: COURT_WIDTH_M, y2: NET_Y_M, isNet: true },
 ];
 
+interface Normalization2D {
+  T: number[]; // 3x3 row-major
+  TInv: number[]; // 3x3 row-major
+  pts: [number, number][];
+}
+
+function normalizePoints2D(pts: readonly [number, number][]): Normalization2D | null {
+  const n = pts.length;
+  if (n === 0) return null;
+  let mx = 0;
+  let my = 0;
+  for (let i = 0; i < n; i++) {
+    const [x, y] = pts[i];
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+    mx += x;
+    my += y;
+  }
+  mx /= n;
+  my /= n;
+
+  let meanDist = 0;
+  for (let i = 0; i < n; i++) {
+    meanDist += Math.hypot(pts[i][0] - mx, pts[i][1] - my);
+  }
+  meanDist /= n;
+  if (!Number.isFinite(meanDist) || meanDist < 1e-8) {
+    return null;
+  }
+
+  const s = Math.SQRT2 / meanDist;
+  const normPts: [number, number][] = pts.map(([x, y]) => [s * (x - mx), s * (y - my)]);
+  const T = [s, 0, -s * mx, 0, s, -s * my, 0, 0, 1];
+  const invS = 1 / s;
+  const TInv = [invS, 0, mx, 0, invS, my, 0, 0, 1];
+  return { T, TInv, pts: normPts };
+}
+
+export function matMul3x3(A: readonly number[], B: readonly number[]): number[] {
+  return [
+    A[0] * B[0] + A[1] * B[3] + A[2] * B[6],
+    A[0] * B[1] + A[1] * B[4] + A[2] * B[7],
+    A[0] * B[2] + A[1] * B[5] + A[2] * B[8],
+    A[3] * B[0] + A[4] * B[3] + A[5] * B[6],
+    A[3] * B[1] + A[4] * B[4] + A[5] * B[7],
+    A[3] * B[2] + A[4] * B[5] + A[5] * B[8],
+    A[6] * B[0] + A[7] * B[3] + A[8] * B[6],
+    A[6] * B[1] + A[7] * B[4] + A[8] * B[7],
+    A[6] * B[2] + A[7] * B[5] + A[8] * B[8],
+  ];
+}
+
+export function det3x3(H: readonly number[]): number {
+  if (H.length !== 9) return 0;
+  return (
+    H[0] * (H[4] * H[8] - H[5] * H[7]) -
+    H[1] * (H[3] * H[8] - H[5] * H[6]) +
+    H[2] * (H[3] * H[7] - H[4] * H[6])
+  );
+}
+
+export function invert3x3(H: readonly number[]): number[] | null {
+  if (H.length !== 9) return null;
+  const d = det3x3(H);
+  if (!Number.isFinite(d) || Math.abs(d) < 1e-14) return null;
+  const invD = 1 / d;
+  const inv = [
+    (H[4] * H[8] - H[5] * H[7]) * invD,
+    (H[2] * H[7] - H[1] * H[8]) * invD,
+    (H[1] * H[5] - H[2] * H[4]) * invD,
+    (H[5] * H[6] - H[3] * H[8]) * invD,
+    (H[0] * H[8] - H[2] * H[6]) * invD,
+    (H[2] * H[3] - H[0] * H[5]) * invD,
+    (H[3] * H[7] - H[4] * H[6]) * invD,
+    (H[1] * H[6] - H[0] * H[7]) * invD,
+    (H[0] * H[4] - H[1] * H[3]) * invD,
+  ];
+  return inv.every(Number.isFinite) ? inv : null;
+}
+
 /**
- * Solve 4-point planar homography mapping srcPts -> dstPts using 8x8 Gaussian elimination
- * with partial pivoting. Returns row-major 3x3 matrix [h0..h8] with h8 = 1, or null if singular.
+ * Symmetric Jacobi eigensolver for small n x n matrices (e.g. 9x9 AtA or 3x3 HtH).
+ * Returns eigenvalues and corresponding column eigenvectors sorted ascending by eigenvalue.
+ */
+function jacobiSymmetricEigen(
+  M: number[][],
+  maxSweeps = 100
+): { eigenvalues: number[]; eigenvectors: number[][] } {
+  const n = M.length;
+  const A = M.map((row) => [...row]);
+  const V: number[][] = Array.from({ length: n }, (_, i) =>
+    Array.from({ length: n }, (__, j) => (i === j ? 1 : 0))
+  );
+
+  for (let sweep = 0; sweep < maxSweeps; sweep++) {
+    let maxOff = 0;
+    for (let p = 0; p < n - 1; p++) {
+      for (let q = p + 1; q < n; q++) {
+        const val = Math.abs(A[p][q]);
+        if (val > maxOff) maxOff = val;
+      }
+    }
+    if (maxOff <= 1e-15) break;
+
+    for (let p = 0; p < n - 1; p++) {
+      for (let q = p + 1; q < n; q++) {
+        const apq = A[p][q];
+        if (Math.abs(apq) <= 1e-16) continue;
+
+        const tau = (A[q][q] - A[p][p]) / (2 * apq);
+        const t =
+          tau >= 0
+            ? 1 / (tau + Math.sqrt(1 + tau * tau))
+            : -1 / (-tau + Math.sqrt(1 + tau * tau));
+        const c = 1 / Math.sqrt(1 + t * t);
+        const s = t * c;
+
+        const app = A[p][p];
+        const aqq = A[q][q];
+        A[p][p] = app - t * apq;
+        A[q][q] = aqq + t * apq;
+        A[p][q] = 0;
+        A[q][p] = 0;
+
+        for (let r = 0; r < n; r++) {
+          if (r === p || r === q) continue;
+          const arp = A[r][p];
+          const arq = A[r][q];
+          A[r][p] = c * arp - s * arq;
+          A[p][r] = A[r][p];
+          A[r][q] = s * arp + c * arq;
+          A[q][r] = A[r][q];
+        }
+
+        for (let r = 0; r < n; r++) {
+          const vrp = V[r][p];
+          const vrq = V[r][q];
+          V[r][p] = c * vrp - s * vrq;
+          V[r][q] = s * vrp + c * vrq;
+        }
+      }
+    }
+  }
+
+  const order = Array.from({ length: n }, (_, i) => i).sort((a, b) => A[a][a] - A[b][b]);
+  return {
+    eigenvalues: order.map((idx) => A[idx][idx]),
+    eigenvectors: order.map((idx) => V.map((row) => row[idx])),
+  };
+}
+
+function conditionNumber3x3(H: readonly number[]): number {
+  const fNorm = Math.hypot(...H);
+  if (!Number.isFinite(fNorm) || fNorm < 1e-15) return Infinity;
+  const Hn = H.map((v) => v / fNorm);
+
+  // G = Hn^T * Hn (3x3 symmetric)
+  const G: number[][] = [
+    [0, 0, 0],
+    [0, 0, 0],
+    [0, 0, 0],
+  ];
+  for (let i = 0; i < 3; i++) {
+    for (let j = 0; j < 3; j++) {
+      G[i][j] =
+        Hn[0 * 3 + i] * Hn[0 * 3 + j] +
+        Hn[1 * 3 + i] * Hn[1 * 3 + j] +
+        Hn[2 * 3 + i] * Hn[2 * 3 + j];
+    }
+  }
+  const { eigenvalues } = jacobiSymmetricEigen(G, 40);
+  const minEig = eigenvalues[0];
+  const maxEig = eigenvalues[2];
+  if (minEig <= 1e-16 || maxEig <= 0) return Infinity;
+  return Math.sqrt(maxEig / minEig);
+}
+
+/**
+ * Solve planar homography mapping srcPts -> dstPts for any N >= 4 points using
+ * Hartley-normalized Direct Linear Transform (DLT) + Jacobi eigensolver on A^T A.
+ * Returns row-major 3x3 matrix [h0..h8], or null if degenerate/singular.
  */
 export function computeHomography(
   srcPts: readonly [number, number][],
   dstPts: readonly [number, number][]
 ): number[] | null {
-  if (srcPts.length !== 4 || dstPts.length !== 4) return null;
+  const n = srcPts.length;
+  if (n < 4 || dstPts.length !== n) return null;
 
-  const A: number[][] = [];
-  const b: number[] = [];
+  const normSrc = normalizePoints2D(srcPts);
+  const normDst = normalizePoints2D(dstPts);
+  if (!normSrc || !normDst) return null;
 
-  for (let i = 0; i < 4; i++) {
-    const [x, y] = srcPts[i];
-    const [u, v] = dstPts[i];
-    if (
-      !Number.isFinite(x) ||
-      !Number.isFinite(y) ||
-      !Number.isFinite(u) ||
-      !Number.isFinite(v)
-    ) {
-      return null;
-    }
-    A.push([x, y, 1, 0, 0, 0, -x * u, -y * u]);
-    b.push(u);
-    A.push([0, 0, 0, x, y, 1, -x * v, -y * v]);
-    b.push(v);
-  }
+  // Accumulate symmetric 9x9 matrix M = A^T A directly without allocating 2N x 9 array
+  const M: number[][] = Array.from({ length: 9 }, () => new Array<number>(9).fill(0));
+  const row1 = new Array<number>(9);
+  const row2 = new Array<number>(9);
 
-  const n = 8;
-  for (let col = 0; col < n; col++) {
-    let pivotRow = col;
-    let maxVal = Math.abs(A[col][col]);
-    for (let r = col + 1; r < n; r++) {
-      const val = Math.abs(A[r][col]);
-      if (val > maxVal) {
-        maxVal = val;
-        pivotRow = r;
+  for (let i = 0; i < n; i++) {
+    const [x, y] = normSrc.pts[i];
+    const [u, v] = normDst.pts[i];
+
+    row1[0] = -x;
+    row1[1] = -y;
+    row1[2] = -1;
+    row1[3] = 0;
+    row1[4] = 0;
+    row1[5] = 0;
+    row1[6] = u * x;
+    row1[7] = u * y;
+    row1[8] = u;
+
+    row2[0] = 0;
+    row2[1] = 0;
+    row2[2] = 0;
+    row2[3] = -x;
+    row2[4] = -y;
+    row2[5] = -1;
+    row2[6] = v * x;
+    row2[7] = v * y;
+    row2[8] = v;
+
+    for (let r = 0; r < 9; r++) {
+      const r1 = row1[r];
+      const r2 = row2[r];
+      for (let c = r; c < 9; c++) {
+        M[r][c] += r1 * row1[c] + r2 * row2[c];
       }
     }
-    if (maxVal < 1e-10) {
-      return null;
+  }
+  for (let r = 0; r < 9; r++) {
+    for (let c = 0; c < r; c++) {
+      M[r][c] = M[c][r];
     }
-    if (pivotRow !== col) {
-      [A[col], A[pivotRow]] = [A[pivotRow], A[col]];
-      [b[col], b[pivotRow]] = [b[pivotRow], b[col]];
-    }
+  }
 
-    const pivot = A[col][col];
-    for (let r = col + 1; r < n; r++) {
-      const factor = A[r][col] / pivot;
-      if (factor === 0) continue;
-      for (let c = col; c < n; c++) {
-        A[r][c] -= factor * A[col][c];
+  const { eigenvalues, eigenvectors } = jacobiSymmetricEigen(M, 100);
+  const maxEig = Math.max(1e-12, Math.abs(eigenvalues[8]));
+  if (eigenvalues[1] <= 1e-10 * maxEig) {
+    return null;
+  }
+
+  const hNorm = eigenvectors[0];
+  const H = matMul3x3(normDst.TInv, matMul3x3(hNorm, normSrc.T));
+  if (!H.every(Number.isFinite)) return null;
+
+  if (Math.abs(H[8]) > 1e-10) {
+    const scale = 1 / H[8];
+    for (let i = 0; i < 9; i++) H[i] *= scale;
+  } else {
+    const fNorm = Math.hypot(...H);
+    if (!Number.isFinite(fNorm) || fNorm < 1e-12) return null;
+    for (let i = 0; i < 9; i++) H[i] /= fNorm;
+  }
+
+  if (Math.abs(det3x3(H)) < 1e-12) return null;
+  return H;
+}
+
+function triangleArea(
+  a: readonly [number, number],
+  b: readonly [number, number],
+  c: readonly [number, number]
+): number {
+  return 0.5 * Math.abs(a[0] * (b[1] - c[1]) + b[0] * (c[1] - a[1]) + c[0] * (a[1] - b[1]));
+}
+
+function hasNonCollinearQuadSubset(
+  imgNormPts: readonly [number, number][],
+  courtNormPts: readonly [number, number][]
+): boolean {
+  const n = imgNormPts.length;
+  if (n < 4) return false;
+  const minArea = 1e-4;
+  for (let i = 0; i < n - 3; i++) {
+    for (let j = i + 1; j < n - 2; j++) {
+      for (let k = j + 1; k < n - 1; k++) {
+        if (
+          triangleArea(imgNormPts[i], imgNormPts[j], imgNormPts[k]) <= minArea ||
+          triangleArea(courtNormPts[i], courtNormPts[j], courtNormPts[k]) <= minArea
+        ) {
+          continue;
+        }
+        for (let l = k + 1; l < n; l++) {
+          const okImg =
+            triangleArea(imgNormPts[i], imgNormPts[j], imgNormPts[l]) > minArea &&
+            triangleArea(imgNormPts[i], imgNormPts[k], imgNormPts[l]) > minArea &&
+            triangleArea(imgNormPts[j], imgNormPts[k], imgNormPts[l]) > minArea;
+          if (!okImg) continue;
+          const okCourt =
+            triangleArea(courtNormPts[i], courtNormPts[j], courtNormPts[l]) > minArea &&
+            triangleArea(courtNormPts[i], courtNormPts[k], courtNormPts[l]) > minArea &&
+            triangleArea(courtNormPts[j], courtNormPts[k], courtNormPts[l]) > minArea;
+          if (okCourt) return true;
+        }
       }
-      b[r] -= factor * b[col];
+    }
+  }
+  return false;
+}
+
+function orientHomographySign(
+  H: readonly number[],
+  pts: readonly [number, number][]
+): { H: number[]; denoms: number[]; medianDenom: number } | null {
+  const rawDenoms = pts.map(([x, y]) => H[6] * x + H[7] * y + H[8]);
+  const sorted = [...rawDenoms].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  const med =
+    sorted.length % 2 === 1 ? sorted[mid] : 0.5 * (sorted[mid - 1] + sorted[mid]);
+  if (!Number.isFinite(med) || Math.abs(med) < 1e-8) return null;
+
+  const sign = med < 0 ? -1 : 1;
+  const oriented = H.map((v) => v * sign);
+  const denoms = rawDenoms.map((d) => d * sign);
+  return { H: oriented, denoms, medianDenom: med * sign };
+}
+
+export interface HomographyValidationResult {
+  valid: boolean;
+  H_imgToCourt: number[] | null;
+  H_courtToImg: number[] | null;
+  condNumber: number;
+  detH: number;
+  leaveOneOutErrorM: number | null;
+  warnings: string[];
+  error: string | null;
+}
+
+/**
+ * Validate imageNorm -> courtMeters calibration across N >= 4 correspondences:
+ * 1) Duplicate landmark & general-position check
+ * 2) Sign-oriented horizon check (median & all denom_i > 0)
+ * 3) Orientation/chirality check (det(H_imgToCourt) > 0 after sign orientation)
+ * 4) Normalized condition number <= 1e6 (warn > 5e4)
+ * 5) Leave-One-Out (LOO) RMS metric error <= 1.5 m for N >= 5 (warn > 0.35 m)
+ */
+export function validateHomography(
+  imagePts: readonly [number, number][],
+  courtMeters: readonly [number, number][]
+): HomographyValidationResult {
+  const fail = (
+    error: string,
+    partial?: Partial<HomographyValidationResult>
+  ): HomographyValidationResult => ({
+    valid: false,
+    H_imgToCourt: null,
+    H_courtToImg: null,
+    condNumber: Infinity,
+    detH: 0,
+    leaveOneOutErrorM: null,
+    warnings: [],
+    error,
+    ...partial,
+  });
+
+  const n = imagePts.length;
+  if (n < 4 || courtMeters.length !== n) {
+    return fail(`Need at least 4 matching points (got ${n} image / ${courtMeters.length} court).`);
+  }
+
+  for (let i = 0; i < n; i++) {
+    const [ix, iy] = imagePts[i];
+    const [mx, my] = courtMeters[i];
+    if (!Number.isFinite(ix) || !Number.isFinite(iy) || !Number.isFinite(mx) || !Number.isFinite(my)) {
+      return fail("Calibration points contain non-finite coordinates.");
+    }
+    for (let j = i + 1; j < n; j++) {
+      if (Math.hypot(mx - courtMeters[j][0], my - courtMeters[j][1]) < 1e-4) {
+        return fail("Duplicate court intersections selected. Each calibration point must be unique.");
+      }
+      if (Math.hypot(ix - imagePts[j][0], iy - imagePts[j][1]) < 1e-4) {
+        return fail("Two clicked video points overlap. Place each point on a distinct spot.");
+      }
     }
   }
 
-  const h = new Array<number>(9).fill(0);
-  h[8] = 1;
-  for (let r = n - 1; r >= 0; r--) {
-    let sum = b[r];
-    for (let c = r + 1; c < n; c++) {
-      sum -= A[r][c] * h[c];
-    }
-    h[r] = sum / A[r][r];
+  if (n === 4 && !areCourtPointsNonCollinear(courtMeters)) {
+    return fail(
+      "Selected court intersections are too collinear (3 or more share one line). Choose points forming a wide quadrilateral."
+    );
   }
 
-  return h.every(Number.isFinite) ? h : null;
+  const normImg = normalizePoints2D(imagePts);
+  const normCourt = normalizePoints2D(courtMeters);
+  if (!normImg || !normCourt) {
+    return fail("Calibration points are too clustered together.");
+  }
+
+  if (!hasNonCollinearQuadSubset(normImg.pts, normCourt.pts)) {
+    return fail(
+      "Calibration points do not span a non-collinear quadrilateral in both the video and court diagram."
+    );
+  }
+
+  const Hraw = computeHomography(imagePts, courtMeters);
+  if (!Hraw) {
+    return fail("Could not solve a stable court homography from these points.");
+  }
+
+  const oriented = orientHomographySign(Hraw, imagePts);
+  if (!oriented) {
+    return fail("Homography places calibration points on the camera horizon.");
+  }
+  const H_imgToCourt = oriented.H;
+
+  if (oriented.denoms.some((d) => d <= 1e-6)) {
+    return fail(
+      "One or more calibration points lie behind the camera horizon. Check your point order.",
+      { H_imgToCourt }
+    );
+  }
+
+  const detH = det3x3(H_imgToCourt);
+  if (!Number.isFinite(detH) || detH <= 1e-12) {
+    return fail(
+      "Calibration points appear crossed or reflected (det(H) <= 0). Ensure click order matches the numbered court diagram.",
+      { H_imgToCourt, detH }
+    );
+  }
+
+  const H_norm = matMul3x3(normCourt.T, matMul3x3(H_imgToCourt, normImg.TInv));
+  const condNumber = conditionNumber3x3(H_norm);
+  if (!Number.isFinite(condNumber) || condNumber > 1e6) {
+    return fail(
+      `Homography is numerically ill-conditioned (cond=${Number.isFinite(condNumber) ? Math.round(condNumber).toLocaleString() : "∞"} > 1,000,000). Spread points wider across the court.`,
+      { H_imgToCourt, detH, condNumber }
+    );
+  }
+
+  const warnings: string[] = [];
+  if (condNumber > 5e4) {
+    warnings.push(
+      `High condition number (${Math.round(condNumber).toLocaleString()}) — spreading calibration points wider improves speed accuracy.`
+    );
+  }
+
+  let leaveOneOutErrorM: number | null = null;
+  if (n >= 5) {
+    let sumSq = 0;
+    let evalCount = 0;
+    let looValid = true;
+    for (let i = 0; i < n; i++) {
+      const subImg = imagePts.filter((_, idx) => idx !== i);
+      const subCourt = courtMeters.filter((_, idx) => idx !== i);
+      const normSubImg = normalizePoints2D(subImg);
+      const normSubCourt = normalizePoints2D(subCourt);
+      if (
+        !normSubImg ||
+        !normSubCourt ||
+        !hasNonCollinearQuadSubset(normSubImg.pts, normSubCourt.pts)
+      ) {
+        // Point i is structurally required because removing it leaves no non-collinear quad
+        continue;
+      }
+      evalCount++;
+      const HsubRaw = computeHomography(subImg, subCourt);
+      if (!HsubRaw) {
+        looValid = false;
+        break;
+      }
+      const subOriented = orientHomographySign(HsubRaw, subImg);
+      if (
+        !subOriented ||
+        subOriented.denoms.some((d) => d <= 1e-6) ||
+        det3x3(subOriented.H) <= 1e-12
+      ) {
+        looValid = false;
+        break;
+      }
+      const [ix, iy] = imagePts[i];
+      const denomI =
+        subOriented.H[6] * ix + subOriented.H[7] * iy + subOriented.H[8];
+      if (!Number.isFinite(denomI) || denomI <= 1e-6) {
+        looValid = false;
+        break;
+      }
+      const predX =
+        (subOriented.H[0] * ix + subOriented.H[1] * iy + subOriented.H[2]) / denomI;
+      const predY =
+        (subOriented.H[3] * ix + subOriented.H[4] * iy + subOriented.H[5]) / denomI;
+      const errM = Math.hypot(predX - courtMeters[i][0], predY - courtMeters[i][1]);
+      if (!Number.isFinite(errM)) {
+        looValid = false;
+        break;
+      }
+      sumSq += errM * errM;
+    }
+
+    if (!looValid || evalCount === 0) {
+      return fail(
+        "Leave-one-out cross-check failed: at least one point is inconsistent or leaves the remaining points degenerate.",
+        { H_imgToCourt, detH, condNumber, leaveOneOutErrorM: Infinity, warnings }
+      );
+    }
+
+    leaveOneOutErrorM = Math.sqrt(sumSq / evalCount);
+    if (!Number.isFinite(leaveOneOutErrorM) || leaveOneOutErrorM > 1.5) {
+      return fail(
+        `Leave-one-out court error is too high (${leaveOneOutErrorM.toFixed(2)} m > 1.50 m). Check that every clicked point matches its numbered intersection.`,
+        { H_imgToCourt, detH, condNumber, leaveOneOutErrorM, warnings }
+      );
+    }
+    if (leaveOneOutErrorM > 0.35) {
+      warnings.push(
+        `Moderate leave-one-out fit error (${leaveOneOutErrorM.toFixed(2)} m). Drag handles slightly closer to line centers.`
+      );
+    }
+  }
+
+  const H_courtToImgRaw = invert3x3(H_imgToCourt);
+  if (!H_courtToImgRaw) {
+    return fail("Homography matrix could not be inverted for wireframe preview.", {
+      H_imgToCourt,
+      detH,
+      condNumber,
+      leaveOneOutErrorM,
+      warnings,
+    });
+  }
+
+  const meanMx = courtMeters.reduce((s, p) => s + p[0], 0) / n;
+  const meanMy = courtMeters.reduce((s, p) => s + p[1], 0) / n;
+  const centerDenom =
+    H_courtToImgRaw[6] * meanMx + H_courtToImgRaw[7] * meanMy + H_courtToImgRaw[8];
+  const invSign = centerDenom < 0 ? -1 : 1;
+  const H_courtToImg = H_courtToImgRaw.map((v) => v * invSign);
+
+  return {
+    valid: true,
+    H_imgToCourt,
+    H_courtToImg,
+    condNumber,
+    detH,
+    leaveOneOutErrorM,
+    warnings,
+    error: null,
+  };
 }
 
 export function projectPoint(
@@ -318,11 +784,11 @@ export function projectPoint(
   return [px, py];
 }
 
-function projectPointInFront(
+export function projectPointInFront(
   H: readonly number[],
   x: number,
   y: number,
-  sign: number
+  sign = 1
 ): [number, number] | null {
   if (H.length !== 9) return null;
   const denom = (H[6] * x + H[7] * y + H[8]) * sign;

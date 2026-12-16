@@ -28,6 +28,8 @@ CREATE TABLE IF NOT EXISTS matches (
     summary_stats JSONB, -- total shots, avg/max smash speed, distance covered, etc.
     coaching_feedback JSONB, -- Gemini AI assessment: strengths, weaknesses, drills
     status TEXT NOT NULL DEFAULT 'queued' CHECK (status IN ('queued', 'processing', 'completed', 'failed')),
+    progress_pct INTEGER NOT NULL DEFAULT 0,
+    progress_stage TEXT,
     error_message TEXT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     completed_at TIMESTAMPTZ
@@ -64,3 +66,7 @@ CREATE TABLE IF NOT EXISTS analysis_jobs (
 CREATE INDEX IF NOT EXISTS idx_matches_player_created ON matches(player_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_shots_match ON shots(match_id, shot_number);
 CREATE INDEX IF NOT EXISTS idx_jobs_status ON analysis_jobs(status, created_at ASC);
+
+-- Idempotent column upgrades for existing databases
+ALTER TABLE matches ADD COLUMN IF NOT EXISTS progress_pct INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE matches ADD COLUMN IF NOT EXISTS progress_stage TEXT;

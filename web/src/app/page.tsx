@@ -1,16 +1,16 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useEffect, useState } from "react";
 import { Upload, Video, Sparkles, ChevronRight } from "lucide-react";
 import CourtCalibrator from "@/components/CourtCalibrator";
 import MatchDashboard from "@/components/MatchDashboard";
+import ProgressBar from "@/components/ProgressBar";
 import VideoRallyEditor, { EditorMode } from "@/components/VideoRallyEditor";
 import {
   CALIBRATION_PRESETS,
   COURT_INTERSECTION_MAP,
   CalibrationPresetId,
-  areCourtPointsNonCollinear,
-  computeHomography,
+  validateHomography,
 } from "@/lib/courtPresets";
 import {
   MAX_CLIP_UPLOAD_BYTES,
@@ -23,7 +23,38 @@ interface MatchSummaryItem {
   title: string;
   match_format: string;
   status: string;
+  progress_pct?: number | null;
+  progress_stage?: string | null;
   created_at: string;
+}
+
+function uploadFileWithProgress(
+  uploadUrl: string,
+  file: File,
+  contentType: string,
+  onProgress: (fraction: number) => void
+): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("PUT", uploadUrl);
+    xhr.setRequestHeader("Content-Type", contentType);
+    xhr.upload.onprogress = (event) => {
+      if (event.lengthComputable && event.total > 0) {
+        onProgress(Math.min(1, event.loaded / event.total));
+      }
+    };
+    xhr.onload = () => {
+      if (xhr.status >= 200 && xhr.status < 300) {
+        onProgress(1);
+        resolve();
+      } else {
+        reject(new Error("Failed to upload video to Cloudflare R2"));
+      }
+    };
+    xhr.onerror = () => reject(new Error("Failed to upload video to Cloudflare R2"));
+    xhr.onabort = () => reject(new Error("Video upload was aborted"));
+    xhr.send(file);
+  });
 }
 
 export default function HomePage() {
@@ -49,7 +80,7 @@ export default function HomePage() {
   } | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  const loadMatches = async () => {
+  const loadMatches = useCallback(async () => {
     try {
       const res = await fetch("/api/matches");
       if (res.ok) {
@@ -59,11 +90,22 @@ export default function HomePage() {
     } catch {
       // Ignore initial load error when DB env vars are not configured yet
     }
-  };
+  }, []);
 
   useEffect(() => {
     loadMatches();
-  }, []);
+  }, [loadMatches]);
+
+  useEffect(() => {
+    const hasActiveJobs = matches.some(
+      (m) => m.status === "queued" || m.status === "processing"
+    );
+    if (!hasActiveJobs) return;
+    const timer = setTimeout(() => {
+      void loadMatches();
+    }, 3000);
+    return () => clearTimeout(timer);
+  }, [matches, loadMatches]);
 
   const activeDstMeters: [number, number][] =
     calibrationPreset === "custom"
@@ -74,10 +116,10 @@ export default function HomePage() {
       : CALIBRATION_PRESETS[calibrationPreset].dstMeters;
 
   const hasValidCalibration =
-    corners.length === 4 &&
-    activeDstMeters.length === 4 &&
-    areCourtPointsNonCollinear(activeDstMeters) &&
-    computeHomography(activeDstMeters, corners) !== null;
+    corners.length >= 4 &&
+    (calibrationPreset === "custom" ? corners.length <= 22 : corners.length === 4) &&
+    activeDstMeters.length === corners.length &&
+    validateHomography(corners, activeDstMeters).valid;
 
   const serializedCourtCorners =
     calibrationPreset === "custom" && hasValidCalibration
@@ -122,7 +164,7 @@ export default function HomePage() {
         clipIndex,
         clipCount,
         clipLabel,
-        pct: 35,
+        pct: 0,
       });
 
       const urlRes = await fetch("/api/upload-url", {
@@ -140,19 +182,23 @@ export default function HomePage() {
       }
       const { key, uploadUrl } = await urlRes.json();
 
-      const putRes = await fetch(uploadUrl, {
-        method: "PUT",
-        headers: { "Content-Type": clipFile.type || "video/mp4" },
-        body: clipFile,
+      const resolvedContentType = clipFile.type || "video/mp4";
+      await uploadFileWithProgress(uploadUrl, clipFile, resolvedContentType, (frac) => {
+        setProgressStatus({
+          stage: "uploading",
+          clipIndex,
+          clipCount,
+          clipLabel,
+          pct: Math.round(frac * 100),
+        });
       });
-      if (!putRes.ok) throw new Error("Failed to upload video to Cloudflare R2");
 
       setProgressStatus({
         stage: "queuing",
         clipIndex,
         clipCount,
         clipLabel,
-        pct: 90,
+        pct: 95,
       });
 
       const matchRes = await fetch("/api/matches", {
@@ -286,6 +332,9 @@ export default function HomePage() {
                 setSelectedMatchId(null);
                 void loadMatches();
               }}
+              onStatusChange={() => {
+                void loadMatches();
+              }}
             />
           ) : (
             <form
@@ -377,54 +426,55 @@ export default function HomePage() {
                 </>
               )}
 
-              {progressStatus && (
-                <div className="space-y-2 rounded-xl border border-sky-500/30 bg-sky-950/30 p-3.5">
-                  <div className="flex items-center justify-between text-xs font-medium text-sky-200">
-                    <span>
-                      {progressStatus.stage === "trimming"
-                        ? "Trimming locally in browser"
-                        : progressStatus.stage === "uploading"
-                          ? "Uploading clip to R2"
-                          : "Queuing analysis job"}{" "}
-                      · Clip {progressStatus.clipIndex} of {progressStatus.clipCount} (
-                      {progressStatus.clipLabel})
-                    </span>
-                    <span className="font-mono">{progressStatus.pct}%</span>
-                  </div>
-                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
-                    <div
-                      style={{ width: `${progressStatus.pct}%` }}
-                      className="h-full bg-sky-400 transition-all duration-150"
-                    />
-                  </div>
-                </div>
-              )}
-
               {error && (
                 <p className="rounded-lg bg-rose-950/50 px-3 py-2 text-sm text-rose-300">
                   {error}
                 </p>
               )}
 
-              <button
-                type="submit"
-                disabled={!canSubmit}
-                className="w-full rounded-xl bg-sky-500 py-3 text-sm font-semibold text-slate-950 transition hover:bg-sky-400 disabled:cursor-not-allowed disabled:opacity-40"
-              >
-                {submitting
-                  ? progressStatus?.stage === "trimming"
-                    ? `Trimming Clip ${progressStatus.clipIndex} of ${progressStatus.clipCount} (${progressStatus.pct}%)...`
-                    : progressStatus
-                      ? `Uploading Clip ${progressStatus.clipIndex} of ${progressStatus.clipCount}...`
-                      : "Uploading & Queuing..."
-                  : editorMode === "split"
+              {submitting ? (
+                <div className="space-y-2.5 rounded-xl border border-sky-500/30 bg-sky-950/30 p-4">
+                  <div
+                    role="status"
+                    aria-live="polite"
+                    className="flex items-center justify-between gap-3 text-xs font-medium text-sky-200"
+                  >
+                    <span>
+                      {progressStatus?.stage === "trimming"
+                        ? "Trimming locally in browser"
+                        : progressStatus?.stage === "uploading"
+                          ? "Uploading clip to Cloudflare R2"
+                          : "Queuing Vision AI analysis job"}
+                      {progressStatus
+                        ? ` · Clip ${progressStatus.clipIndex} of ${progressStatus.clipCount} (${progressStatus.clipLabel})`
+                        : ""}
+                    </span>
+                    <span className="font-mono font-semibold text-sky-300">
+                      {progressStatus ? `${progressStatus.pct}%` : "..."}
+                    </span>
+                  </div>
+                  <ProgressBar
+                    value={progressStatus?.pct ?? null}
+                    indeterminate={!progressStatus || progressStatus.stage === "queuing"}
+                    label="Video upload and queuing progress"
+                    heightClassName="h-2.5"
+                  />
+                </div>
+              ) : (
+                <button
+                  type="submit"
+                  disabled={!canSubmit}
+                  className="w-full rounded-xl bg-sky-500 py-3 text-sm font-semibold text-slate-950 transition hover:bg-sky-400 disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  {editorMode === "split"
                     ? rallyClips.length > 0
                       ? `Trim & Analyze ${rallyClips.length} Rally ${
                           rallyClips.length === 1 ? "Clip" : "Clips"
                         } with FeatherIQ`
                       : "Add at least 1 Rally Clip above to Analyze"
                     : "Analyze Rally with FeatherIQ"}
-              </button>
+                </button>
+              )}
             </form>
           )}
         </section>
@@ -450,13 +500,36 @@ export default function HomePage() {
                       : "border-slate-800 bg-slate-900/50 hover:border-slate-700"
                   }`}
                 >
-                  <div>
-                    <div className="text-sm font-medium text-white">{m.title}</div>
-                    <div className="text-xs text-slate-400">
-                      {m.match_format} · {m.status}
+                  <div className="min-w-0 flex-1 pr-2">
+                    <div className="truncate text-sm font-medium text-white">{m.title}</div>
+                    <div className="flex items-center justify-between gap-2 text-xs text-slate-400">
+                      <span>
+                        {m.match_format} · {m.status}
+                      </span>
+                      {(m.status === "queued" || m.status === "processing") && (
+                        <span className="font-mono text-[11px] text-sky-300">
+                          {m.status === "processing" && typeof m.progress_pct === "number" && m.progress_pct > 0
+                            ? `${Math.round(m.progress_pct)}%`
+                            : "Queued"}
+                        </span>
+                      )}
                     </div>
+                    {(m.status === "queued" || m.status === "processing") && (
+                      <div className="mt-1.5">
+                        <ProgressBar
+                          value={m.progress_pct ?? 0}
+                          indeterminate={
+                            m.status === "queued" ||
+                            typeof m.progress_pct !== "number" ||
+                            m.progress_pct <= 0
+                          }
+                          label={`Progress for ${m.title}`}
+                          heightClassName="h-1.5"
+                        />
+                      </div>
+                    )}
                   </div>
-                  <ChevronRight className="h-4 w-4 text-slate-500" />
+                  <ChevronRight className="h-4 w-4 shrink-0 text-slate-500" />
                 </button>
               ))}
             </div>

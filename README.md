@@ -1,7 +1,7 @@
 # FeatherIQ — Badminton Skill & Rally Analytics
 
-**FeatherIQ** is an AI-powered badminton match and rally analyzer. Upload a single-camera rear-court video (30/60/120+ fps, singles or doubles), calibrate 4 court reference points (full court or low-angle cropped presets with a live projected court wireframe), pick which player is you, and receive:
-- **Annotated HUD Video Replay** (court wireframe, shuttlecock trail, drag-adjusted shuttle speed, shot type callouts, shot counter, player floor rings, distance covered, and a 2D court minimap)
+**FeatherIQ** is an AI-powered badminton match and rally analyzer. Upload a single-camera rear-court video (30/60/120+ fps, singles or doubles), calibrate 4+ court reference points (full court, low-angle cropped presets, BWF line-alignment auto-detect/snap, or custom intersections with a live projected court wireframe), pick which player is you, and receive:
+- **Annotated HUD Video Replay** (preserving original audio when present, with court wireframe, shuttlecock trail, provenance-verified shuttle speed, shot type callouts, shot counter, player floor/occlusion rings, and a 2D court minimap)
 - **Shot-by-Shot Quality Assessment** (speed, landing depth, net clearance, unforced errors)
 - **Gemini AI Coaching Feedback** (*"What You're Lacking"* breakdown + personalized drill recommendations)
 
@@ -11,10 +11,10 @@
 
 | Component | Service | Purpose |
 | :--- | :--- | :--- |
-| **Frontend (PWA)** | **Vercel** (Next.js + Tailwind CSS) | Mobile-friendly Progressive Web App for uploading clips, calibrating court corners (full & low-angle presets), managing stored matches, and viewing skill dashboards. |
+| **Frontend (PWA)** | **Vercel** (Next.js + Tailwind CSS) | Mobile-friendly Progressive Web App for trimming/uploading clips (with audio preserved), auto-detecting or calibrating 4+ court points, managing stored matches, and viewing skill dashboards. |
 | **Database & Job Queue** | **Neon** (Free PostgreSQL) | Stores player profiles, match metadata (`calibration_preset`), shot-by-shot metrics, and pending video analysis jobs. |
 | **Video Storage** | **Cloudflare R2** (10 GB Free) | Temporarily holds raw uploaded `.mp4` files and stores finished annotated clips (raw uploads are auto-deleted after analysis; dashboard Delete Match removes R2 objects). |
-| **Vision AI Worker** | **Google Colab / Local Python** (PyTorch + OpenCV + FFmpeg) | Runs court homography, spectator-filtered `YOLO11n-pose` + `ByteTrack`, **TrackNetV3** shuttle tracking (with court-masked motion fallback), 2-pass drag-physics shot analysis, and HUD rendering. |
+| **Vision AI Worker** | **Google Colab / Local Python** (PyTorch + OpenCV + FFmpeg) | Runs validated court homography, CIELAB Re-ID + fragment-stitched `YOLO11n-pose` player tracking, **TrackNetV3 + YOLO11s-ball** shuttle fusion with Global DP linking, rally state-machine shot detection, observed speed provenance, HUD rendering, and FFmpeg AAC audio remuxing. |
 | **Coaching AI** | **Google Gemini API** (Free Tier) | Analyzes structured match stats and generates personalized skill-gap insights and drills. |
 
 ---
@@ -64,12 +64,12 @@ npm.cmd run dev
 ### 5. Local Vision AI Testing (`cv-worker/`)
 
 #### Option A: Standalone Local Video Test (no R2/Neon upload needed)
-On first run, `TrackNet_best.pt` (~136 MB) is automatically downloaded to `cv-worker/weights/`:
+On first run, `TrackNet_best.pt` (~136 MB) and `yolo11s-ball.pt` (~19 MB) are automatically downloaded to `cv-worker/weights/` (alongside `cv-worker/yolo11n-pose.pt`):
 ```powershell
 cd cv-worker
 .\.venv\Scripts\python.exe pipeline.py --video "C:\path\to\rally.mp4" --preset cropped_near_doubles --format doubles
 ```
-Use `--no-tracknet` to test with the lightweight motion fallback instead of TrackNetV3.
+Use `--no-tracknet` to test with the lightweight `MotionShuttleTracker` fallback without downloading TrackNetV3 or YOLO11s-ball weights. If the source video has an audio stream, FFmpeg preserves it in the annotated `.mp4` output.
 
 #### Option B: Full Local End-to-End Test (Web UI + Neon + R2 + Worker)
 1. Start the web app (`npm.cmd run dev` in `web/`), upload a clip at `http://localhost:3000`, calibrate corners, and verify the cyan court wireframe aligns with the court lines.
