@@ -9,8 +9,8 @@ interface ShotRow {
   shot_number: number;
   player_label: string;
   shot_type: string;
-  speed_kmh: number;
-  speed_mph: number;
+  speed_kmh: number | string | null;
+  speed_mph: number | string | null;
   quality_score: number;
   timestamp_sec: number;
   is_unforced_error: boolean;
@@ -28,7 +28,7 @@ interface MatchRecord {
   error_message?: string;
   summary_stats?: {
     total_shots?: number;
-    max_speed_kmh?: number;
+    max_speed_kmh?: number | string | null;
     avg_quality_score?: number;
     distance_covered_ft?: Record<string, number>;
     shot_type_counts?: Record<string, number>;
@@ -258,7 +258,15 @@ export default function MatchDashboard({ matchId, onDeleted }: MatchDashboardPro
             <Gauge className="h-4 w-4 text-sky-400" /> Est. Launch Speed
           </div>
           <div className="mt-2 text-2xl font-bold text-white">
-            {stats.max_speed_kmh ? `${Math.round(stats.max_speed_kmh)} km/h` : "--"}
+            {(() => {
+              const maxSpeedVal =
+                stats.max_speed_kmh == null ? null : Number(stats.max_speed_kmh);
+              return maxSpeedVal === null ||
+                !Number.isFinite(maxSpeedVal) ||
+                maxSpeedVal <= 0
+                ? "-- km/h"
+                : `${Math.round(maxSpeedVal)} km/h`;
+            })()}
           </div>
           <p className="mt-0.5 text-[11px] text-slate-400">
             {match.speed_confidence === "high" ? "High-FPS peak" : "Off-racket estimate"}
@@ -393,7 +401,12 @@ export default function MatchDashboard({ matchId, onDeleted }: MatchDashboardPro
                   ) : null}
                 </td>
                 <td className="px-4 py-2.5">
-                  {Math.round(s.speed_kmh)} km/h
+                  {(() => {
+                    const speedVal = s.speed_kmh == null ? null : Number(s.speed_kmh);
+                    return speedVal === null || !Number.isFinite(speedVal) || speedVal <= 0
+                      ? "-- km/h"
+                      : `${Math.round(speedVal)} km/h`;
+                  })()}
                 </td>
                 <td className="px-4 py-2.5">{s.quality_score} / 10</td>
                 <td className="px-4 py-2.5 text-slate-400">{s.timestamp_sec}s</td>
