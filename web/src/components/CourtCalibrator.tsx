@@ -1,7 +1,15 @@
 "use client";
 
-import React, { useEffect, useRef, useState } from "react";
-import { RotateCcw, Undo2 } from "lucide-react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import {
+  AlertTriangle,
+  CheckCircle2,
+  Crosshair,
+  RotateCcw,
+  Sparkles,
+  Undo2,
+  X,
+} from "lucide-react";
 import {
   CALIBRATION_PRESET_LIST,
   CALIBRATION_PRESETS,
@@ -11,12 +19,12 @@ import {
   COURT_LENGTH_M,
   COURT_WIDTH_M,
   COURT_WIREFRAME_SEGMENTS,
-  areCourtPointsNonCollinear,
   buildCourtAirspacePreviewPolygon,
-  computeHomography,
   getCourtPointsSpread,
-  projectPoint,
+  projectPointInFront,
+  validateHomography,
 } from "@/lib/courtPresets";
+import { autoDetectCourtCorners, snapCornersToLines } from "@/lib/courtAutoDetect";
 
 interface CourtCalibratorProps {
   videoFile: File;
@@ -168,33 +176,51 @@ function MiniCourtDiagram({
       </svg>
 
       {isCustom && (
-        <div className="w-44 space-y-1.5 text-[11px]">
-          <div className="font-semibold uppercase tracking-wider text-slate-400">
-            Picked Intersections ({customIntersectionIds.length}/4)
+        <div className="w-48 space-y-1.5 text-[11px]">
+          <div className="flex items-center justify-between font-semibold uppercase tracking-wider text-slate-400">
+            <span>Picked ({customIntersectionIds.length} · min 4)</span>
+            <span className="text-[10px] font-normal text-sky-300/80">5+ LOO check</span>
           </div>
-          {[0, 1, 2, 3].map((slotIdx) => {
-            const id = customIntersectionIds[slotIdx];
-            const info = id ? COURT_INTERSECTION_MAP[id] : null;
-            const isPlaced = slotIdx < nextCornerIndex;
-            const isNext = Boolean(info) && slotIdx === nextCornerIndex;
-            return (
-              <div
-                key={slotIdx}
-                className={`flex items-center gap-1.5 rounded-md border px-2 py-1 ${
-                  isPlaced
-                    ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-200"
-                    : isNext
-                      ? "border-sky-500/50 bg-sky-500/15 text-sky-200"
-                      : "border-slate-800 bg-slate-900/60 text-slate-400"
-                }`}
-              >
-                <span className="font-bold">{slotIdx + 1}.</span>
-                <span className="truncate">
-                  {info ? info.shortLabel : "Click dot on court"}
-                </span>
-              </div>
-            );
-          })}
+          <div className="max-h-52 space-y-1 overflow-y-auto pr-0.5">
+            {Array.from(
+              { length: Math.max(4, Math.min(COURT_INTERSECTIONS.length, customIntersectionIds.length + 1)) },
+              (_, slotIdx) => {
+                const id = customIntersectionIds[slotIdx];
+                const info = id ? COURT_INTERSECTION_MAP[id] : null;
+                const isPlaced = slotIdx < nextCornerIndex;
+                const isNext = Boolean(info) && slotIdx === nextCornerIndex;
+                return (
+                  <div
+                    key={slotIdx}
+                    className={`flex items-center justify-between gap-1.5 rounded-md border px-2 py-1 ${
+                      isPlaced
+                        ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-200"
+                        : isNext
+                          ? "border-sky-500/50 bg-sky-500/15 text-sky-200"
+                          : "border-slate-800 bg-slate-900/60 text-slate-400"
+                    }`}
+                  >
+                    <div className="flex min-w-0 items-center gap-1.5">
+                      <span className="font-bold">{slotIdx + 1}.</span>
+                      <span className="truncate">
+                        {info ? info.shortLabel : "Click dot on court"}
+                      </span>
+                    </div>
+                    {info && onToggleCustomIntersection && (
+                      <button
+                        type="button"
+                        onClick={() => onToggleCustomIntersection(info.id)}
+                        title={`Remove ${info.shortLabel}`}
+                        className="shrink-0 text-slate-400 hover:text-rose-300"
+                      >
+                        <X className="h-3 w-3" />
+                      </button>
+                    )}
+                  </div>
+                );
+              }
+            )}
+          </div>
         </div>
       )}
     </div>
@@ -223,22 +249,33 @@ export default function CourtCalibrator({
   const [frameImage, setFrameImage] = useState<HTMLImageElement | null>(null);
   const [durationSec, setDurationSec] = useState<number>(0);
   const [seekSec, setSeekSec] = useState<number>(0.2);
+  const [detectStatus, setDetectStatus] = useState<{
+    tone: "success" | "info" | "warning";
+    text: string;
+  } | null>(null);
 
   const preset = CALIBRATION_PRESETS[calibrationPreset];
   const isCustomMode = calibrationPreset === "custom";
-  const activeDstMeters: [number, number][] = isCustomMode
-    ? customIntersectionIds
-        .map((id) => COURT_INTERSECTION_MAP[id])
-        .filter((pt): pt is NonNullable<typeof pt> => Boolean(pt))
-        .map((pt) => [pt.x_m, pt.y_m])
-    : preset.dstMeters;
+  const activeDstMeters: [number, number][] = useMemo(
+    () =>
+      isCustomMode
+        ? customIntersectionIds
+            .map((id) => COURT_INTERSECTION_MAP[id])
+            .filter((pt): pt is NonNullable<typeof pt> => Boolean(pt))
+            .map((pt) => [pt.x_m, pt.y_m])
+        : preset.dstMeters,
+    [isCustomMode, customIntersectionIds, preset.dstMeters]
+  );
 
-  const isCustomCollinear =
-    isCustomMode &&
-    activeDstMeters.length === 4 &&
-    !areCourtPointsNonCollinear(activeDstMeters);
+  const validation = useMemo(() => {
+    if (corners.length < 4 || corners.length !== activeDstMeters.length) {
+      return null;
+    }
+    return validateHomography(corners, activeDstMeters);
+  }, [corners, activeDstMeters]);
+
   const customSpread =
-    isCustomMode && activeDstMeters.length === 4
+    isCustomMode && activeDstMeters.length >= 4
       ? getCourtPointsSpread(activeDstMeters)
       : null;
   const isCustomTightSpread =
@@ -303,80 +340,85 @@ export default function CourtCalibrator({
     canvas.height = frameImage.height;
     ctx.drawImage(frameImage, 0, 0);
 
-    // Draw projected full BWF court wireframe & shaded court-focus airspace when all 4 corners are placed
-    if (corners.length === 4 && activeDstMeters.length === 4 && !isCustomCollinear) {
-      const H = computeHomography(activeDstMeters, corners);
-      if (H) {
-        const airspacePoly = buildCourtAirspacePreviewPolygon(H, activeDstMeters);
-        if (airspacePoly && airspacePoly.length >= 3) {
-          ctx.save();
-          ctx.beginPath();
-          ctx.rect(0, 0, canvas.width, canvas.height);
-          airspacePoly.forEach(([nx, ny], idx) => {
-            const px = nx * canvas.width;
-            const py = ny * canvas.height;
-            if (idx === 0) ctx.moveTo(px, py);
-            else ctx.lineTo(px, py);
-          });
-          ctx.closePath();
-          ctx.fillStyle = "rgba(2, 6, 23, 0.50)";
-          ctx.fill("evenodd");
-
-          ctx.beginPath();
-          airspacePoly.forEach(([nx, ny], idx) => {
-            const px = nx * canvas.width;
-            const py = ny * canvas.height;
-            if (idx === 0) ctx.moveTo(px, py);
-            else ctx.lineTo(px, py);
-          });
-          ctx.closePath();
-          ctx.strokeStyle = "rgba(56, 189, 248, 0.65)";
-          ctx.lineWidth = Math.max(1.5, canvas.width / 640);
-          ctx.setLineDash([6, 6]);
-          ctx.stroke();
-          ctx.restore();
-        }
-
+    // Draw projected full BWF court wireframe & shaded court-focus airspace when calibration is valid
+    if (
+      corners.length >= 4 &&
+      activeDstMeters.length === corners.length &&
+      validation?.valid &&
+      validation.H_courtToImg
+    ) {
+      const H = validation.H_courtToImg;
+      const airspacePoly = buildCourtAirspacePreviewPolygon(H, activeDstMeters);
+      if (airspacePoly && airspacePoly.length >= 3) {
         ctx.save();
-        for (const seg of COURT_WIREFRAME_SEGMENTS) {
-          const p1 = projectPoint(H, seg.x1, seg.y1);
-          const p2 = projectPoint(H, seg.x2, seg.y2);
-          if (!p1 || !p2) continue;
-          ctx.beginPath();
-          ctx.moveTo(p1[0] * canvas.width, p1[1] * canvas.height);
-          ctx.lineTo(p2[0] * canvas.width, p2[1] * canvas.height);
-          ctx.strokeStyle = seg.isNet
-            ? "rgba(245, 158, 11, 0.9)"
-            : "rgba(56, 189, 248, 0.72)";
-          ctx.lineWidth = Math.max(2, canvas.width / 480);
-          if (seg.isNet) {
-            ctx.setLineDash([8, 6]);
-          } else {
-            ctx.setLineDash([]);
-          }
-          ctx.stroke();
-        }
+        ctx.beginPath();
+        ctx.rect(0, 0, canvas.width, canvas.height);
+        airspacePoly.forEach(([nx, ny], idx) => {
+          const px = nx * canvas.width;
+          const py = ny * canvas.height;
+          if (idx === 0) ctx.moveTo(px, py);
+          else ctx.lineTo(px, py);
+        });
+        ctx.closePath();
+        ctx.fillStyle = "rgba(2, 6, 23, 0.50)";
+        ctx.fill("evenodd");
+
+        ctx.beginPath();
+        airspacePoly.forEach(([nx, ny], idx) => {
+          const px = nx * canvas.width;
+          const py = ny * canvas.height;
+          if (idx === 0) ctx.moveTo(px, py);
+          else ctx.lineTo(px, py);
+        });
+        ctx.closePath();
+        ctx.strokeStyle = "rgba(56, 189, 248, 0.65)";
+        ctx.lineWidth = Math.max(1.5, canvas.width / 640);
+        ctx.setLineDash([6, 6]);
+        ctx.stroke();
         ctx.restore();
       }
+
+      ctx.save();
+      for (const seg of COURT_WIREFRAME_SEGMENTS) {
+        const p1 = projectPointInFront(H, seg.x1, seg.y1);
+        const p2 = projectPointInFront(H, seg.x2, seg.y2);
+        if (!p1 || !p2) continue;
+        ctx.beginPath();
+        ctx.moveTo(p1[0] * canvas.width, p1[1] * canvas.height);
+        ctx.lineTo(p2[0] * canvas.width, p2[1] * canvas.height);
+        ctx.strokeStyle = seg.isNet
+          ? "rgba(245, 158, 11, 0.9)"
+          : "rgba(56, 189, 248, 0.72)";
+        ctx.lineWidth = Math.max(2, canvas.width / 480);
+        if (seg.isNet) {
+          ctx.setLineDash([8, 6]);
+        } else {
+          ctx.setLineDash([]);
+        }
+        ctx.stroke();
+      }
+      ctx.restore();
     }
 
-    // Draw selected calibration polygon & draggable handles
+    // Draw selected calibration polygon (only for <= 4 corners; for 5+ rely on wireframe + handles) & draggable handles
     if (corners.length > 0) {
-      ctx.strokeStyle = "#38bdf8";
-      ctx.lineWidth = Math.max(2.5, canvas.width / 380);
-      ctx.beginPath();
-      corners.forEach(([nx, ny], idx) => {
-        const x = nx * canvas.width;
-        const y = ny * canvas.height;
-        if (idx === 0) ctx.moveTo(x, y);
-        else ctx.lineTo(x, y);
-      });
-      if (corners.length === 4) {
-        ctx.closePath();
-        ctx.fillStyle = "rgba(56, 189, 248, 0.12)";
-        ctx.fill();
+      if (corners.length <= 4) {
+        ctx.strokeStyle = "#38bdf8";
+        ctx.lineWidth = Math.max(2.5, canvas.width / 380);
+        ctx.beginPath();
+        corners.forEach(([nx, ny], idx) => {
+          const x = nx * canvas.width;
+          const y = ny * canvas.height;
+          if (idx === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        });
+        if (corners.length === 4) {
+          ctx.closePath();
+          ctx.fillStyle = "rgba(56, 189, 248, 0.12)";
+          ctx.fill();
+        }
+        ctx.stroke();
       }
-      ctx.stroke();
 
       const radius = Math.max(9, canvas.width / 100);
       corners.forEach(([nx, ny], idx) => {
@@ -395,7 +437,7 @@ export default function CourtCalibrator({
         ctx.fillText(`${idx + 1}`, x + radius + 4, y - radius + 4);
       });
     }
-  }, [frameImage, corners, activeDstMeters, isCustomCollinear]);
+  }, [frameImage, corners, activeDstMeters, validation]);
 
   const getNormalizedCoords = (e: React.PointerEvent<HTMLCanvasElement>): [number, number] | null => {
     const canvas = canvasRef.current;
@@ -409,23 +451,23 @@ export default function CourtCalibrator({
 
   const handleToggleCustomIntersection = (id: string) => {
     if (!onCustomIntersectionIdsChange) return;
+    setDetectStatus(null);
     const idx = customIntersectionIds.indexOf(id);
     if (idx === -1) {
-      if (customIntersectionIds.length < 4) {
+      if (customIntersectionIds.length < COURT_INTERSECTIONS.length) {
         onCustomIntersectionIdsChange([...customIntersectionIds, id]);
       }
       return;
     }
-    if (idx === customIntersectionIds.length - 1) {
-      const nextIds = customIntersectionIds.slice(0, -1);
-      onCustomIntersectionIdsChange(nextIds);
-      if (corners.length > nextIds.length) {
-        onCornersChange(corners.slice(0, nextIds.length));
-      }
+    const nextIds = customIntersectionIds.filter((_, i) => i !== idx);
+    onCustomIntersectionIdsChange(nextIds);
+    if (idx < corners.length) {
+      onCornersChange(corners.filter((_, i) => i !== idx));
     }
   };
 
   const handleUndoPoint = () => {
+    setDetectStatus(null);
     if (isCustomMode) {
       if (corners.length > 0 && corners.length >= customIntersectionIds.length) {
         onCornersChange(corners.slice(0, -1));
@@ -442,9 +484,53 @@ export default function CourtCalibrator({
   };
 
   const handleResetCalibration = () => {
+    setDetectStatus(null);
     onCornersChange([]);
     if (isCustomMode) {
       onCustomIntersectionIdsChange?.([]);
+    }
+  };
+
+  const handleAutoDetect = () => {
+    if (!frameImage) return;
+    const res = autoDetectCourtCorners(frameImage);
+    if (!res) {
+      setDetectStatus({
+        tone: "warning",
+        text: "Could not auto-detect clear court lines on this frame. Try scrubbing to an unobstructed frame or place the corners manually.",
+      });
+      return;
+    }
+    onCalibrationPresetChange(res.preset);
+    onCustomIntersectionIdsChange?.([]);
+    onCornersChange(res.corners);
+    setDetectStatus({
+      tone: "success",
+      text: res.message,
+    });
+  };
+
+  const handleSnapToLines = () => {
+    if (!frameImage || corners.length < 4 || corners.length !== activeDstMeters.length) return;
+    const res = snapCornersToLines(frameImage, corners, activeDstMeters);
+    if (!res) {
+      setDetectStatus({
+        tone: "warning",
+        text: "Could not refine corners on this frame. Existing corners were kept unchanged.",
+      });
+      return;
+    }
+    if (res.improved) {
+      onCornersChange(res.corners);
+      setDetectStatus({
+        tone: "success",
+        text: `Snapped ${corners.length} points closer to court lines (${Math.round(res.scoreBefore * 100)}% → ${Math.round(res.scoreAfter * 100)}% match).`,
+      });
+    } else {
+      setDetectStatus({
+        tone: "info",
+        text: `Corners are already well aligned (${Math.round(res.scoreAfter * 100)}% line match).`,
+      });
     }
   };
 
@@ -453,7 +539,7 @@ export default function CourtCalibrator({
     const canvas = canvasRef.current;
     if (!coords || !canvas) return;
 
-    // Check if grabbing an existing corner handle (within ~2.5% of frame width)
+    // Check if grabbing an existing corner handle (within ~2.8% of frame width)
     const hitIdx = corners.findIndex(
       ([cx, cy]) => Math.hypot(cx - coords[0], cy - coords[1]) < 0.028
     );
@@ -464,7 +550,8 @@ export default function CourtCalibrator({
     }
 
     const maxPlaceable = isCustomMode ? activeDstMeters.length : 4;
-    if (corners.length < maxPlaceable && corners.length < 4) {
+    if (corners.length < maxPlaceable) {
+      setDetectStatus(null);
       onCornersChange([...corners, coords]);
     }
   };
@@ -499,6 +586,7 @@ export default function CourtCalibrator({
             <select
               value={calibrationPreset}
               onChange={(e) => {
+                setDetectStatus(null);
                 onCalibrationPresetChange(e.target.value as CalibrationPresetId);
                 onCornersChange([]);
                 onCustomIntersectionIdsChange?.([]);
@@ -516,13 +604,14 @@ export default function CourtCalibrator({
               <button
                 type="button"
                 onClick={() => {
+                  setDetectStatus(null);
                   onCalibrationPresetChange("custom");
                   onCornersChange([]);
                   onCustomIntersectionIdsChange?.([]);
                 }}
                 className="text-xs font-medium text-sky-400 hover:text-sky-300"
               >
-                Corners cut off? Switch to Custom 4 Points →
+                Corners cut off? Switch to Custom (4+ Points) →
               </button>
             )}
           </div>
@@ -539,20 +628,40 @@ export default function CourtCalibrator({
         <p className="text-sm text-slate-300">
           {isCustomMode
             ? corners.length === activeDstMeters.length && activeDstMeters.length < 4
-              ? `Step 1: Click intersection ${activeDstMeters.length + 1}/4 on the court diagram above.`
+              ? `Step 1: Click intersection ${activeDstMeters.length + 1} (min 4) on the court diagram above.`
               : corners.length < activeDstMeters.length
-                ? `Step 2: Click point ${corners.length + 1}/4 on the video: ${
+                ? `Step 2: Click point ${corners.length + 1} of ${activeDstMeters.length} on the video: ${
                     COURT_INTERSECTION_MAP[customIntersectionIds[corners.length]]?.label ??
                     `Point ${corners.length + 1}`
                   }`
-                : isCustomCollinear
-                  ? "Selected intersections are too collinear (3+ on one line). Undo and pick points forming a quadrilateral."
-                  : "All 4 points placed — drag any handle to align the cyan court lines with the floor."
+                : validation && !validation.valid
+                  ? "Calibration failed validation — adjust handles or undo/replace points."
+                  : `${corners.length} points placed — drag handles to align cyan lines, or click another dot on the diagram to add more.`
             : corners.length < 4
               ? `Click point ${corners.length + 1}/4: ${preset.cornerLabels[corners.length]}`
-              : "All 4 points placed — drag any handle to fine-tune the cyan court wireframe."}
+              : validation && !validation.valid
+                ? "Calibration failed validation — adjust handles or reset points."
+                : "All 4 points placed — drag any handle to fine-tune the cyan court wireframe."}
         </p>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            disabled={!frameImage}
+            onClick={handleAutoDetect}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/15 px-3 py-1.5 text-xs font-semibold text-sky-300 hover:bg-sky-500/25 disabled:opacity-40"
+          >
+            <Sparkles className="h-3.5 w-3.5" />
+            Auto-Detect Corners
+          </button>
+          <button
+            type="button"
+            disabled={!frameImage || corners.length < 4 || corners.length !== activeDstMeters.length}
+            onClick={handleSnapToLines}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-3 py-1.5 text-xs font-semibold text-emerald-300 hover:bg-emerald-500/25 disabled:opacity-40"
+          >
+            <Crosshair className="h-3.5 w-3.5" />
+            Snap to Lines
+          </button>
           <button
             type="button"
             disabled={corners.length === 0 && (!isCustomMode || customIntersectionIds.length === 0)}
@@ -573,15 +682,59 @@ export default function CourtCalibrator({
         </div>
       </div>
 
-      {isCustomCollinear && (
-        <p className="rounded-lg border border-amber-500/40 bg-amber-950/30 px-3 py-2 text-xs text-amber-200">
-          The 4 selected intersections are too collinear (3 or more share the same court line). Click Undo Point and choose 4 points that form a wide rectangle or trapezoid.
+      {detectStatus && (
+        <p
+          className={`rounded-lg border px-3 py-2 text-xs ${
+            detectStatus.tone === "success"
+              ? "border-emerald-500/40 bg-emerald-950/30 text-emerald-200"
+              : detectStatus.tone === "warning"
+                ? "border-amber-500/40 bg-amber-950/30 text-amber-200"
+                : "border-sky-500/40 bg-sky-950/30 text-sky-200"
+          }`}
+        >
+          {detectStatus.text}
         </p>
       )}
 
-      {!isCustomCollinear && isCustomTightSpread && (
+      {validation && (
+        <div
+          className={`flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs ${
+            validation.valid
+              ? "border-emerald-500/35 bg-emerald-950/25 text-emerald-200"
+              : "border-rose-500/40 bg-rose-950/30 text-rose-200"
+          }`}
+        >
+          <div className="flex items-center gap-2">
+            {validation.valid ? (
+              <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
+            ) : (
+              <AlertTriangle className="h-4 w-4 shrink-0 text-rose-400" />
+            )}
+            <span>
+              {validation.valid
+                ? `Homography Valid (${corners.length} pts · det(H) > 0 · cond ${Math.round(validation.condNumber).toLocaleString()})`
+                : validation.error || "Invalid homography calibration."}
+            </span>
+          </div>
+          {validation.leaveOneOutErrorM !== null && Number.isFinite(validation.leaveOneOutErrorM) && (
+            <span className="rounded-md bg-slate-900/70 px-2 py-0.5 font-mono text-[11px] text-sky-200">
+              LOO RMS Error: {validation.leaveOneOutErrorM.toFixed(2)} m
+            </span>
+          )}
+        </div>
+      )}
+
+      {validation?.valid && validation.warnings.length > 0 && (
+        <div className="space-y-1 rounded-lg border border-amber-500/35 bg-amber-950/25 px-3 py-2 text-xs text-amber-200">
+          {validation.warnings.map((w, i) => (
+            <p key={i}>{w}</p>
+          ))}
+        </div>
+      )}
+
+      {validation?.valid && isCustomTightSpread && (
         <p className="rounded-lg border border-amber-500/30 bg-amber-950/20 px-3 py-1.5 text-xs text-amber-200/90">
-          Tip: Spreading your 4 intersections wider across the court improves speed &amp; wireframe extrapolation accuracy.
+          Tip: Spreading your intersections wider across the court improves speed &amp; wireframe extrapolation accuracy.
         </p>
       )}
 

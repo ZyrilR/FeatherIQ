@@ -1,22 +1,26 @@
 import { NextResponse } from "next/server";
 import { getDb } from "@/lib/db";
 import {
+  CALIBRATION_PRESETS,
   COURT_LENGTH_M,
   COURT_WIDTH_M,
-  areCourtPointsNonCollinear,
-  computeHomography,
+  CalibrationPresetId,
   isValidCalibrationPreset,
+  validateHomography,
 } from "@/lib/courtPresets";
 
 function isValidCourtCorners(
   corners: unknown,
-  calibrationPreset: string
+  calibrationPreset: CalibrationPresetId
 ): corners is number[][] {
-  if (!Array.isArray(corners) || corners.length !== 4) {
+  if (!Array.isArray(corners)) {
     return false;
   }
 
   if (calibrationPreset === "custom") {
+    if (corners.length < 4 || corners.length > 22) {
+      return false;
+    }
     const validTuples = corners.every(
       (pt) =>
         Array.isArray(pt) &&
@@ -34,13 +38,20 @@ function isValidCourtCorners(
     if (!validTuples) return false;
     const srcPts: [number, number][] = corners.map((pt) => [pt[0], pt[1]]);
     const dstPts: [number, number][] = corners.map((pt) => [pt[2], pt[3]]);
-    return (
-      areCourtPointsNonCollinear(dstPts) &&
-      computeHomography(dstPts, srcPts) !== null
-    );
+    for (let i = 0; i < dstPts.length; i++) {
+      for (let j = i + 1; j < dstPts.length; j++) {
+        if (Math.hypot(dstPts[i][0] - dstPts[j][0], dstPts[i][1] - dstPts[j][1]) < 1e-4) {
+          return false;
+        }
+      }
+    }
+    return validateHomography(srcPts, dstPts).valid;
   }
 
-  return corners.every(
+  if (corners.length !== 4) {
+    return false;
+  }
+  const validStandard = corners.every(
     (pt) =>
       Array.isArray(pt) &&
       (pt.length === 2 || pt.length === 4) &&
@@ -50,6 +61,10 @@ function isValidCourtCorners(
       pt[1] >= 0 &&
       pt[1] <= 1
   );
+  if (!validStandard) return false;
+  const imgPts: [number, number][] = corners.map((pt) => [pt[0], pt[1]]);
+  const presetDst = CALIBRATION_PRESETS[calibrationPreset].dstMeters;
+  return validateHomography(imgPts, presetDst).valid;
 }
 
 export async function GET() {
@@ -90,7 +105,7 @@ export async function POST(req: Request) {
 
     if (!rawVideoKey || !isValidCourtCorners(courtCorners, calibrationPreset)) {
       return NextResponse.json(
-        { error: "rawVideoKey and 4 valid courtCorners are required." },
+        { error: "rawVideoKey and valid calibrated courtCorners are required." },
         { status: 400 }
       );
     }

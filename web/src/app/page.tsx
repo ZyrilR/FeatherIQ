@@ -9,8 +9,7 @@ import {
   CALIBRATION_PRESETS,
   COURT_INTERSECTION_MAP,
   CalibrationPresetId,
-  areCourtPointsNonCollinear,
-  computeHomography,
+  validateHomography,
 } from "@/lib/courtPresets";
 import {
   MAX_CLIP_UPLOAD_BYTES,
@@ -74,10 +73,10 @@ export default function HomePage() {
       : CALIBRATION_PRESETS[calibrationPreset].dstMeters;
 
   const hasValidCalibration =
-    corners.length === 4 &&
-    activeDstMeters.length === 4 &&
-    areCourtPointsNonCollinear(activeDstMeters) &&
-    computeHomography(activeDstMeters, corners) !== null;
+    corners.length >= 4 &&
+    (calibrationPreset === "custom" ? corners.length <= 22 : corners.length === 4) &&
+    activeDstMeters.length === corners.length &&
+    validateHomography(corners, activeDstMeters).valid;
 
   const serializedCourtCorners =
     calibrationPreset === "custom" && hasValidCalibration
