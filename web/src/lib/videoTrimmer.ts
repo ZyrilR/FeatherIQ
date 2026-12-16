@@ -57,52 +57,83 @@ export async function trimVideoSegment({
     formats: mb.ALL_FORMATS,
   });
 
-  const target = new mb.BufferTarget();
-  const output = new mb.Output({
-    format: new mb.Mp4OutputFormat({ fastStart: "in-memory" }),
-    target,
-  });
-
   try {
-    const conversion = await mb.Conversion.init({
-      input,
-      output,
-      trim: {
-        start: startSec,
-        end: endSec,
-      },
-      audio: {
-        discard: true,
-      },
-    });
+    const audioTracks = await input.getAudioTracks();
+    const hasAudio = audioTracks.length > 0;
 
-    if (!conversion.isValid) {
-      const reasons = conversion.discardedTracks
-        .map((t) => `${t.track.type}: ${t.reason}`)
-        .join(", ");
-      throw new Error(
-        `Browser could not trim this video format with WebCodecs (${reasons || "unsupported codec"}). Ensure Chrome/Edge is up to date and the source is H.264/HEVC MP4 or MOV.`
-      );
-    }
+    const runConversion = async (discardAudio: boolean): Promise<File> => {
+      const target = new mb.BufferTarget();
+      const output = new mb.Output({
+        format: new mb.Mp4OutputFormat({ fastStart: "in-memory" }),
+        target,
+      });
 
-    conversion.onProgress = (progress) => {
-      onProgress?.(Math.max(0, Math.min(1, progress)));
+      const conversion = await mb.Conversion.init({
+        input,
+        output,
+        tracks: "primary",
+        trim: {
+          start: startSec,
+          end: endSec,
+        },
+        ...(discardAudio ? { audio: { discard: true } } : {}),
+      });
+
+      if (!conversion.isValid) {
+        const audioIncompatible =
+          !discardAudio &&
+          conversion.discardedTracks.some(
+            (t) =>
+              t.track.type === "audio" &&
+              (t.reason === "unknown_source_codec" ||
+                t.reason === "undecodable_source_codec" ||
+                t.reason === "no_encodable_target_codec")
+          );
+        if (audioIncompatible) {
+          return runConversion(true);
+        }
+
+        const reasons = conversion.discardedTracks
+          .map((t) => `${t.track.type}: ${t.reason}`)
+          .join(", ");
+        throw new Error(
+          `Browser could not trim this video format with WebCodecs (${reasons || "unsupported codec"}). Ensure Chrome/Edge is up to date and the source is H.264/HEVC MP4 or MOV.`
+        );
+      }
+
+      conversion.onProgress = (progress) => {
+        onProgress?.(Math.max(0, Math.min(1, progress)));
+      };
+
+      await conversion.execute();
+
+      const buffer = target.buffer;
+      if (!buffer || buffer.byteLength === 0) {
+        throw new Error("Trimming produced an empty video file.");
+      }
+
+      if (buffer.byteLength > MAX_CLIP_UPLOAD_BYTES) {
+        throw new Error(
+          `Trimmed clip (${formatFileSize(buffer.byteLength)}) exceeds the 250 MB per-upload limit. Shorten this rally segment.`
+        );
+      }
+
+      return new File([buffer], outputFilename, { type: "video/mp4" });
     };
 
-    await conversion.execute();
-
-    const buffer = target.buffer;
-    if (!buffer || buffer.byteLength === 0) {
-      throw new Error("Trimming produced an empty video file.");
+    try {
+      return await runConversion(!hasAudio);
+    } catch (err) {
+      if (hasAudio) {
+        const msg = err instanceof Error ? err.message.toLowerCase() : "";
+        const looksLikeAudioCodecError =
+          msg.includes("audio") || msg.includes("aac") || msg.includes("opus") || msg.includes("encode") || msg.includes("decode");
+        if (looksLikeAudioCodecError) {
+          return await runConversion(true);
+        }
+      }
+      throw err;
     }
-
-    if (buffer.byteLength > MAX_CLIP_UPLOAD_BYTES) {
-      throw new Error(
-        `Trimmed clip (${formatFileSize(buffer.byteLength)}) exceeds the 250 MB per-upload limit. Shorten this rally segment.`
-      );
-    }
-
-    return new File([buffer], outputFilename, { type: "video/mp4" });
   } finally {
     input.dispose();
   }
