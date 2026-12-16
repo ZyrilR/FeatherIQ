@@ -13,7 +13,7 @@ from collections import deque
 import math
 import os
 from pathlib import Path
-from typing import Deque, Dict, List, Optional, Tuple
+from typing import Callable, Deque, Dict, List, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -401,6 +401,7 @@ class TrackNetV3ShuttleTracker:
         airspace_polygon: Optional[np.ndarray] = None,
         max_floor_y_px: Optional[int] = None,
         min_conf: float = 0.16,
+        progress_callback: Optional[Callable[[float], None]] = None,
     ) -> List[List[Tuple[float, float, float]]]:
         """
         Return top shuttlecock candidates per frame after masking out-of-court pixels
@@ -422,6 +423,7 @@ class TrackNetV3ShuttleTracker:
         if not cap.isOpened():
             raise RuntimeError(f"Could not open video for TrackNetV3: {video_path}")
 
+        total_frames_est = max(1, int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 0)
         stride = max(1, self.seq_len - 2)
         batch_chunks_max = 8 if self.device.type == "cuda" else 4
         heatmaps_u8: List[np.ndarray] = []
@@ -461,6 +463,8 @@ class TrackNetV3ShuttleTracker:
                 ).astype(np.uint8)
                 heatmaps_u8.append(hm_u8)
                 next_finalize_f += 1
+            if progress_callback is not None and total_frames_est > 0:
+                progress_callback(min(0.92, 0.92 * float(frames_read) / float(total_frames_est)))
 
         def enqueue_chunk(frames_rgb: List[np.ndarray], start_f: int, real_len: int) -> None:
             arr = self._build_chunk_array(frames_rgb, median_rgb, median_chw)
@@ -525,6 +529,8 @@ class TrackNetV3ShuttleTracker:
                 cands = [c for c in cands if _in_airspace(c[0], c[1], airspace_bbox)]
             all_candidates.append(cands)
 
+        if progress_callback is not None:
+            progress_callback(1.0)
         return all_candidates
 
     def track_video(
@@ -603,10 +609,12 @@ class MotionShuttleTracker:
         airspace_bbox: Optional[Tuple[int, int, int, int]] = None,
         airspace_polygon: Optional[np.ndarray] = None,
         max_floor_y_px: Optional[int] = None,
+        progress_callback: Optional[Callable[[float], None]] = None,
     ) -> List[List[Tuple[float, float, float]]]:
         cap = cv2.VideoCapture(str(video_path))
         if not cap.isOpened():
             raise RuntimeError(f"Could not open video for MotionShuttleTracker: {video_path}")
+        total_frames_est = max(1, int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 0)
         all_cands: List[List[Tuple[float, float, float]]] = []
         while True:
             ret, frame = cap.read()
@@ -620,7 +628,11 @@ class MotionShuttleTracker:
                     max_floor_y_px=max_floor_y_px,
                 )
             )
+            if progress_callback is not None and len(all_cands) % 15 == 0:
+                progress_callback(min(0.99, float(len(all_cands)) / float(total_frames_est)))
         cap.release()
+        if progress_callback is not None:
+            progress_callback(1.0)
         return all_cands
 
     def track_video(
@@ -731,11 +743,13 @@ class YoloBallDetector:
         max_floor_y_px: Optional[int] = None,
         conf: float = 0.16,
         imgsz: int = 960,
+        progress_callback: Optional[Callable[[float], None]] = None,
     ) -> List[List[Tuple[float, float, float]]]:
         cap = cv2.VideoCapture(str(video_path))
         if not cap.isOpened():
             raise RuntimeError(f"Could not open video for YoloBallDetector: {video_path}")
 
+        total_frames_est = max(1, int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 0)
         orig_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
         orig_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
         poly_f32 = (
@@ -770,6 +784,8 @@ class YoloBallDetector:
                     )
                 )
             batch_frames.clear()
+            if progress_callback is not None:
+                progress_callback(min(0.99, float(len(all_candidates)) / float(total_frames_est)))
 
         while True:
             ret, frame = cap.read()
@@ -781,6 +797,8 @@ class YoloBallDetector:
 
         _flush_batch()
         cap.release()
+        if progress_callback is not None:
+            progress_callback(1.0)
         return all_candidates
 
 

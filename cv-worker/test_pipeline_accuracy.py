@@ -1875,6 +1875,7 @@ class R6AudioPreservationTests(unittest.TestCase):
             self.assertTrue(has_audio_track(av_in))
             self.assertFalse(has_audio_track(sil_in))
 
+            progress_events = []
             with patch("pipeline.YOLO", return_value=_DummyPoseModel()):
                 analyze_video(
                     input_path=av_in,
@@ -1883,6 +1884,7 @@ class R6AudioPreservationTests(unittest.TestCase):
                     match_format="doubles",
                     calibration_preset="full_doubles",
                     use_tracknet=False,
+                    progress_callback=lambda pct, stage: progress_events.append((pct, stage)),
                 )
                 analyze_video(
                     input_path=sil_in,
@@ -1892,6 +1894,13 @@ class R6AudioPreservationTests(unittest.TestCase):
                     calibration_preset="full_doubles",
                     use_tracknet=False,
                 )
+
+            self.assertGreaterEqual(len(progress_events), 5)
+            pcts = [p for p, _ in progress_events]
+            self.assertEqual(pcts[0], 10)
+            self.assertEqual(pcts[-1], 85)
+            self.assertEqual(pcts, sorted(pcts))
+            self.assertTrue(all(isinstance(s, str) and len(s) > 0 for _, s in progress_events))
 
             av_streams = self._probe_streams(av_out)
             self.assertTrue(any(s.get("codec_type") == "video" for s in av_streams))

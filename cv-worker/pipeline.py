@@ -24,7 +24,7 @@ import math
 import subprocess
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -2146,6 +2146,7 @@ def track_court_players_two_zone(
     fps: float,
     width: int,
     height: int,
+    progress_callback: Optional[Callable[[float], None]] = None,
 ) -> Tuple[List[Dict[str, Dict]], Dict[str, float]]:
     """
     Track all on-court players by separating Near foreground players (P1, P2)
@@ -2178,6 +2179,7 @@ def track_court_players_two_zone(
     far_dets_all: List[List[Dict]] = []
 
     cap = cv2.VideoCapture(str(video_path))
+    total_frames_est = max(1, int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 0)
     last_near_grounded_y = net_floor_y + 0.02 * height
 
     while True:
@@ -2400,8 +2402,12 @@ def track_court_players_two_zone(
                     )
 
         far_dets_all.append(far_frame)
+        if progress_callback is not None and len(near_dets_all) % 10 == 0:
+            progress_callback(min(0.99, float(len(near_dets_all)) / float(total_frames_est)))
 
     cap.release()
+    if progress_callback is not None:
+        progress_callback(1.0)
     n_frames = len(near_dets_all)
 
     near_slots = ["P1"] if match_format == "singles" else ["P1", "P2"]
@@ -3857,8 +3863,14 @@ def analyze_video(
     calibration_preset: str = "full_doubles",
     model_weights: Optional[str] = None,
     use_tracknet: bool = True,
+    progress_callback: Optional[Callable[[int, str], None]] = None,
 ) -> Dict:
     """Run the full 2-pass Vision AI pipeline and return structured metrics + shots."""
+    def _report(pct: int, stage: str) -> None:
+        if progress_callback is not None:
+            progress_callback(max(0, min(100, int(pct))), stage)
+
+    _report(10, "Initializing court calibration & AI models")
     cap = cv2.VideoCapture(str(input_path))
     if not cap.isOpened():
         raise RuntimeError(f"Could not open video: {input_path}")
@@ -3920,33 +3932,52 @@ def analyze_video(
         shuttle_tracker = MotionShuttleTracker()
 
     print(f"[FeatherIQ] Pass 1a: Running {shuttle_engine_name} shuttle tracker (court-masked)...")
+    ball_weights = ensure_ball_weights() if use_tracknet else None
+    shuttle_end_pct = 26 if ball_weights is not None else 34
     frame_candidates = shuttle_tracker.track_video_candidates(  # type: ignore[attr-defined]
         input_path,
         airspace_polygon=airspace_poly,
         max_floor_y_px=max_floor_y_px,
+        progress_callback=lambda frac: _report(
+            12 + int(round((shuttle_end_pct - 12) * frac)),
+            f"Tracking shuttlecock ({shuttle_engine_name})",
+        ),
     )
 
-    if use_tracknet:
-        ball_weights = ensure_ball_weights()
-        if ball_weights is not None:
-            try:
-                yolo_ball = YoloBallDetector(ball_weights)
-                yolo_cands = yolo_ball.track_video_candidates(
-                    input_path,
-                    airspace_polygon=airspace_poly,
-                    max_floor_y_px=max_floor_y_px,
-                )
-                frame_candidates = fuse_shuttle_candidates(
-                    frame_candidates, yolo_cands, width, max_per_frame=6
-                )
-                shuttle_engine_name = f"{shuttle_engine_name}+YOLO11sBall"
-            except Exception as exc:
-                print(f"[FeatherIQ] YoloBallDetector skipped ({exc}); using {shuttle_engine_name} only.")
+    if use_tracknet and ball_weights is not None:
+        try:
+            yolo_ball = YoloBallDetector(ball_weights)
+            yolo_cands = yolo_ball.track_video_candidates(
+                input_path,
+                airspace_polygon=airspace_poly,
+                max_floor_y_px=max_floor_y_px,
+                progress_callback=lambda frac: _report(
+                    26 + int(round(8 * frac)),
+                    "Detecting shuttlecock (YOLO11s-Ball)",
+                ),
+            )
+            frame_candidates = fuse_shuttle_candidates(
+                frame_candidates, yolo_cands, width, max_per_frame=6
+            )
+            shuttle_engine_name = f"{shuttle_engine_name}+YOLO11sBall"
+        except Exception as exc:
+            print(f"[FeatherIQ] YoloBallDetector skipped ({exc}); using {shuttle_engine_name} only.")
 
     # Pass 1b: 2-zone Near + zoomed Far player tracking (recognizes all 4 court players)
     print("[FeatherIQ] Pass 1b: Running 2-zone (Near + zoomed Far) YOLO11n-pose player tracking...")
     frame_players, distances_m = track_court_players_two_zone(
-        input_path, pose_model, H, H_inv, match_format, fps, width, height
+        input_path,
+        pose_model,
+        H,
+        H_inv,
+        match_format,
+        fps,
+        width,
+        height,
+        progress_callback=lambda frac: _report(
+            34 + int(round(24 * frac)),
+            "Tracking players & footwork",
+        ),
     )
     total_frames = len(frame_players)
 
@@ -3955,6 +3986,7 @@ def analyze_video(
     elif len(frame_candidates) > total_frames:
         frame_candidates = frame_candidates[:total_frames]
 
+    _report(58, "Solving ballistic shuttle arcs")
     ballistic_pts, arc_ids, flight_arcs = build_ballistic_arcs(
         frame_candidates, fps, width, height, net_tape_y=net_tape_y
     )
@@ -3977,6 +4009,7 @@ def analyze_video(
         sum(1 for p in ballistic_pts if p is not None) / max(1, total_frames), 3
     )
 
+    _report(61, "Segmenting rallies & classifying shots")
     rally_hits_full, active_intervals = segment_rally_hits_state_machine(
         flight_arcs,
         ballistic_pts,
@@ -4037,6 +4070,7 @@ def analyze_video(
     dead_time_sec = round(max(0.0, (total_frames / max(fps, 1.0)) - rally_active_sec), 1)
 
     # Pass 2: Render glassmorphic HUD overlays and encode H.264 MP4
+    _report(64, "Rendering analytics HUD overlay")
     print(
         f"[FeatherIQ] Pass 2: Rendering HUD ({len(shots)} shots, players={players_tracked})..."
     )
@@ -4124,9 +4158,15 @@ def analyze_video(
         )
         writer.write(annotated)
         frame_idx += 1
+        if total_frames > 0 and frame_idx % 15 == 0:
+            _report(
+                64 + int(round(16 * min(1.0, float(frame_idx) / float(total_frames)))),
+                "Rendering analytics HUD overlay",
+            )
 
     cap.release()
     writer.release()
+    _report(80, "Encoding annotated MP4 video")
 
     def _run_video_only_ffmpeg() -> None:
         vid_proc = subprocess.run(
@@ -4173,6 +4213,7 @@ def analyze_video(
         _run_video_only_ffmpeg()
 
     raw_out.unlink(missing_ok=True)
+    _report(85, "Video analysis complete")
 
     summary = {
         "fps": round(fps, 2),

@@ -35,6 +35,103 @@ load_dotenv(override=False)
 DATABASE_URL = os.environ["DATABASE_URL"]
 R2_BUCKET = os.environ["R2_BUCKET_NAME"]
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
+_PROGRESS_SCHEMA_READY = False
+
+
+def ensure_progress_columns(conn: psycopg2.extensions.connection) -> None:
+    """Idempotently ensure progress_pct and progress_stage exist on matches."""
+    global _PROGRESS_SCHEMA_READY
+    if _PROGRESS_SCHEMA_READY:
+        return
+    with conn.cursor() as cur:
+        cur.execute(
+            "ALTER TABLE matches ADD COLUMN IF NOT EXISTS progress_pct INTEGER NOT NULL DEFAULT 0"
+        )
+        cur.execute(
+            "ALTER TABLE matches ADD COLUMN IF NOT EXISTS progress_stage TEXT"
+        )
+    conn.commit()
+    _PROGRESS_SCHEMA_READY = True
+
+
+class ProgressReporter:
+    """Throttled progress writer for matches.progress_pct and matches.progress_stage."""
+
+    def __init__(self, match_id: str) -> None:
+        self.match_id = match_id
+        self._last_pct = -1
+        self._last_stage = ""
+        self._last_write_ts = 0.0
+        self._conn: psycopg2.extensions.connection | None = None
+
+    def _get_conn(self) -> psycopg2.extensions.connection:
+        if self._conn is None or self._conn.closed:
+            self._conn = psycopg2.connect(DATABASE_URL)
+            self._conn.autocommit = True
+        return self._conn
+
+    def report(self, pct: int, stage: str, force: bool = False) -> None:
+        clamped = max(0, min(100, int(pct)))
+        now = time.monotonic()
+        stage_changed = stage != self._last_stage
+        pct_delta = clamped - self._last_pct
+        if not force and not stage_changed:
+            if pct_delta <= 0:
+                return
+            if pct_delta < 2 and (now - self._last_write_ts) < 1.5:
+                return
+
+        try:
+            conn = self._get_conn()
+            with conn.cursor() as cur:
+                cur.execute(
+                    "UPDATE matches SET progress_pct = %s, progress_stage = %s WHERE id = %s",
+                    (clamped, stage, self.match_id),
+                )
+            self._last_pct = clamped
+            self._last_stage = stage
+            self._last_write_ts = now
+        except Exception as exc:
+            print(f"[FeatherIQ] Warning: progress update skipped ({exc})")
+            if self._conn is not None:
+                try:
+                    self._conn.close()
+                except Exception:
+                    pass
+                self._conn = None
+
+    def close(self) -> None:
+        if self._conn is not None:
+            try:
+                self._conn.close()
+            except Exception:
+                pass
+            self._conn = None
+
+
+class _TransferProgressCallback:
+    """Boto3 transfer callback mapping byte counts to a [start_pct, end_pct] range."""
+
+    def __init__(
+        self,
+        reporter: ProgressReporter,
+        total_bytes: int,
+        start_pct: int,
+        end_pct: int,
+        stage: str,
+    ) -> None:
+        self.reporter = reporter
+        self.total_bytes = max(1, int(total_bytes))
+        self.start_pct = start_pct
+        self.end_pct = end_pct
+        self.stage = stage
+        self.seen_bytes = 0
+
+    def __call__(self, bytes_amount: int) -> None:
+        self.seen_bytes += int(bytes_amount)
+        frac = min(1.0, float(self.seen_bytes) / float(self.total_bytes))
+        pct = self.start_pct + int(round((self.end_pct - self.start_pct) * frac))
+        self.reporter.report(pct, self.stage)
 
 s3 = boto3.client(
     "s3",
@@ -130,6 +227,7 @@ def process_next_job() -> bool:
     conn = psycopg2.connect(DATABASE_URL)
     conn.autocommit = False
     try:
+        ensure_progress_columns(conn)
         with conn.cursor() as cur:
             cur.execute(
                 """
@@ -163,8 +261,8 @@ def process_next_job() -> bool:
                 (job_id,),
             )
             cur.execute(
-                "UPDATE matches SET status = 'processing' WHERE id = %s",
-                (match_id,),
+                "UPDATE matches SET status = 'processing', progress_pct = 2, progress_stage = %s WHERE id = %s",
+                ("Downloading raw video", match_id),
             )
             conn.commit()
     except Exception:
@@ -173,6 +271,7 @@ def process_next_job() -> bool:
     finally:
         conn.close()
 
+    reporter = ProgressReporter(str(match_id))
     with tempfile.TemporaryDirectory() as tmpdir:
         tmp = Path(tmpdir)
         raw_path = tmp / "input.mp4"
@@ -181,7 +280,23 @@ def process_next_job() -> bool:
 
         try:
             print(f"[FeatherIQ] Downloading {raw_key}...")
-            s3.download_file(R2_BUCKET, raw_key, str(raw_path))
+            reporter.report(2, "Downloading raw video", force=True)
+            try:
+                head = s3.head_object(Bucket=R2_BUCKET, Key=raw_key)
+                raw_size = int(head.get("ContentLength", 0) or 0)
+            except Exception:
+                raw_size = 0
+            if raw_size > 0:
+                s3.download_file(
+                    R2_BUCKET,
+                    raw_key,
+                    str(raw_path),
+                    Callback=_TransferProgressCallback(
+                        reporter, raw_size, 2, 10, "Downloading raw video"
+                    ),
+                )
+            else:
+                s3.download_file(R2_BUCKET, raw_key, str(raw_path))
 
             print(f"[FeatherIQ] Running Vision AI on match {match_id}...")
             result = analyze_video(
@@ -190,22 +305,38 @@ def process_next_job() -> bool:
                 corners,
                 match_format=match_format,
                 calibration_preset=calibration_preset,
+                progress_callback=reporter.report,
             )
 
             print("[FeatherIQ] Generating Gemini coaching insights...")
+            reporter.report(86, "Generating Gemini AI coaching feedback", force=True)
             coaching = generate_coaching_feedback(
                 target_player, result["summary"], result["shots"]
             )
 
             print(f"[FeatherIQ] Uploading annotated video to {annotated_key}...")
-            s3.upload_file(
-                str(out_path),
-                R2_BUCKET,
-                annotated_key,
-                ExtraArgs={"ContentType": "video/mp4"},
-            )
+            reporter.report(92, "Uploading annotated video", force=True)
+            out_size = out_path.stat().st_size if out_path.exists() else 0
+            if out_size > 0:
+                s3.upload_file(
+                    str(out_path),
+                    R2_BUCKET,
+                    annotated_key,
+                    ExtraArgs={"ContentType": "video/mp4"},
+                    Callback=_TransferProgressCallback(
+                        reporter, out_size, 92, 98, "Uploading annotated video"
+                    ),
+                )
+            else:
+                s3.upload_file(
+                    str(out_path),
+                    R2_BUCKET,
+                    annotated_key,
+                    ExtraArgs={"ContentType": "video/mp4"},
+                )
 
             # Auto-delete raw gigabyte upload to protect free 10 GB R2 tier
+            reporter.report(98, "Saving match telemetry", force=True)
             s3.delete_object(Bucket=R2_BUCKET, Key=raw_key)
 
             conn = psycopg2.connect(DATABASE_URL)
@@ -231,6 +362,8 @@ def process_next_job() -> bool:
                         """
                         UPDATE matches
                         SET status = 'completed',
+                            progress_pct = 100,
+                            progress_stage = 'Completed',
                             annotated_video_key = %s,
                             fps = %s,
                             speed_confidence = %s,
@@ -259,7 +392,7 @@ def process_next_job() -> bool:
             with conn:
                 with conn.cursor() as cur:
                     cur.execute(
-                        "UPDATE matches SET status = 'failed', error_message = %s WHERE id = %s",
+                        "UPDATE matches SET status = 'failed', progress_stage = 'Failed', error_message = %s WHERE id = %s",
                         (str(exc), match_id),
                     )
                     cur.execute(
@@ -268,6 +401,8 @@ def process_next_job() -> bool:
                     )
             conn.close()
             print(f"[FeatherIQ] Failed match {match_id}: {exc}")
+        finally:
+            reporter.close()
 
     return True
 
