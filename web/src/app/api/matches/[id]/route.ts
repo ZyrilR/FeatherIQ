@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { getDb } from "@/lib/db";
+import { ensureMatchProgressSchema, getDb } from "@/lib/db";
 import { createDownloadPresignedUrl, deleteObjectIfExists } from "@/lib/r2";
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -18,6 +18,7 @@ export async function GET(
       return NextResponse.json({ error: "Invalid match ID" }, { status: 400 });
     }
 
+    await ensureMatchProgressSchema();
     const sql = getDb();
     const matches = await sql`SELECT * FROM matches WHERE id = ${id} LIMIT 1`;
     if (matches.length === 0) {

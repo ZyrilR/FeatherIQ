@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { getDb } from "@/lib/db";
+import { ensureMatchProgressSchema, getDb } from "@/lib/db";
 import {
   CALIBRATION_PRESETS,
   COURT_LENGTH_M,
@@ -69,10 +69,11 @@ function isValidCourtCorners(
 
 export async function GET() {
   try {
+    await ensureMatchProgressSchema();
     const sql = getDb();
     const rows = await sql`
       SELECT id, title, match_format, target_player_label, calibration_preset,
-             status, fps, speed_confidence, summary_stats, created_at
+             status, progress_pct, progress_stage, fps, speed_confidence, summary_stats, created_at
       FROM matches
       ORDER BY created_at DESC
       LIMIT 25
@@ -110,10 +111,11 @@ export async function POST(req: Request) {
       );
     }
 
+    await ensureMatchProgressSchema();
     const sql = getDb();
     const inserted = await sql`
       INSERT INTO matches (
-        title, match_format, target_player_label, raw_video_key, court_corners, calibration_preset, status
+        title, match_format, target_player_label, raw_video_key, court_corners, calibration_preset, status, progress_pct, progress_stage
       ) VALUES (
         ${title || "Untitled Rally"},
         ${matchFormat === "singles" ? "singles" : "doubles"},
@@ -121,7 +123,9 @@ export async function POST(req: Request) {
         ${rawVideoKey},
         ${JSON.stringify(courtCorners)}::jsonb,
         ${calibrationPreset},
-        'queued'
+        'queued',
+        0,
+        'Waiting in queue for Vision AI worker'
       )
       RETURNING id
     `;
