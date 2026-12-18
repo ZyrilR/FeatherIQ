@@ -21,10 +21,19 @@ import {
   COURT_WIREFRAME_SEGMENTS,
   buildCourtAirspacePreviewPolygon,
   getCourtPointsSpread,
+  projectPoint,
   projectPointInFront,
   validateHomography,
 } from "@/lib/courtPresets";
 import { autoDetectCourtCorners, snapCornersToLines } from "@/lib/courtAutoDetect";
+import {
+  DetectedPlayerAnchor,
+  PLAYER_BADGE_COLORS,
+  PlayerSlotLabel,
+  SerializedPlayerAnchors,
+  detectPlayersOnCalibrationFrame,
+  serializePlayerAnchors,
+} from "@/lib/playerPreviewDetect";
 
 interface CourtCalibratorProps {
   videoFile: File;
@@ -37,6 +46,7 @@ interface CourtCalibratorProps {
   onCustomIntersectionIdsChange?: (ids: string[]) => void;
   targetPlayer: string;
   onTargetPlayerChange: (label: string) => void;
+  onPlayerAnchorsChange?: (anchors: SerializedPlayerAnchors | null) => void;
   initialSeekSec?: number;
 }
 
@@ -238,11 +248,23 @@ export default function CourtCalibrator({
   onCustomIntersectionIdsChange,
   targetPlayer,
   onTargetPlayerChange,
+  onPlayerAnchorsChange,
   initialSeekSec,
 }: CourtCalibratorProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const draggingIndexRef = useRef<number | null>(null);
+  const draggingPlayerRef = useRef<{
+    label: PlayerSlotLabel;
+    startCoords: [number, number];
+    moved: boolean;
+  } | null>(null);
+  const pillRectsRef = useRef<
+    Array<{ label: PlayerSlotLabel; x0: number; y0: number; x1: number; y1: number }>
+  >([]);
+  const detectSeqRef = useRef<number>(0);
+  const onPlayerAnchorsChangeRef = useRef(onPlayerAnchorsChange);
+  onPlayerAnchorsChangeRef.current = onPlayerAnchorsChange;
   const initialSeekRef = useRef<number>(initialSeekSec ?? 0.2);
   initialSeekRef.current = initialSeekSec ?? 0.2;
 
@@ -253,6 +275,12 @@ export default function CourtCalibrator({
     tone: "success" | "info" | "warning";
     text: string;
   } | null>(null);
+  const [detectedPlayers, setDetectedPlayers] = useState<DetectedPlayerAnchor[]>([]);
+  const detectedPlayersRef = useRef<DetectedPlayerAnchor[]>([]);
+  detectedPlayersRef.current = detectedPlayers;
+  const [detectingPlayers, setDetectingPlayers] = useState<boolean>(false);
+  const [playerDetectNote, setPlayerDetectNote] = useState<string | null>(null);
+  const [redetectNonce, setRedetectNonce] = useState<number>(0);
 
   const preset = CALIBRATION_PRESETS[calibrationPreset];
   const isCustomMode = calibrationPreset === "custom";
@@ -329,6 +357,72 @@ export default function CourtCalibrator({
       videoRef.current.currentTime = nextTime;
     }
   };
+
+  useEffect(() => {
+    const ready =
+      Boolean(frameImage) &&
+      corners.length >= 4 &&
+      corners.length === activeDstMeters.length &&
+      Boolean(validation?.valid && validation.H_courtToImg && validation.H_imgToCourt);
+
+    if (!ready || !frameImage || !validation?.H_courtToImg || !validation?.H_imgToCourt) {
+      detectSeqRef.current += 1;
+      setDetectedPlayers([]);
+      setDetectingPlayers(false);
+      setPlayerDetectNote(null);
+      onPlayerAnchorsChangeRef.current?.(null);
+      return;
+    }
+
+    const seq = ++detectSeqRef.current;
+    const hC2I = validation.H_courtToImg;
+    const hI2C = validation.H_imgToCourt;
+    let cancelled = false;
+
+    const timer = setTimeout(() => {
+      if (cancelled || seq !== detectSeqRef.current) return;
+      setDetectingPlayers(true);
+      void detectPlayersOnCalibrationFrame({
+        frameImage,
+        matchFormat,
+        H_courtToImg: hC2I,
+        H_imgToCourt: hI2C,
+      })
+        .then((res) => {
+          if (cancelled || seq !== detectSeqRef.current) return;
+          setDetectedPlayers(res.anchors);
+          setPlayerDetectNote(
+            res.warning ??
+              (res.detectedCount > 0
+                ? `Detected ${res.detectedCount}/${res.anchors.length} players — click a P1–P4 badge above a head or drag any badge to adjust.`
+                : "No players clearly visible on this frame — scrub Calibration Frame or drag P1–P4 badges onto players.")
+          );
+          onPlayerAnchorsChangeRef.current?.(
+            res.detectedCount > 0 ? serializePlayerAnchors(seekSec, res.anchors) : null
+          );
+        })
+        .finally(() => {
+          if (!cancelled && seq === detectSeqRef.current) {
+            setDetectingPlayers(false);
+          }
+        });
+    }, 220);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [
+    frameImage,
+    matchFormat,
+    corners,
+    activeDstMeters.length,
+    validation?.valid,
+    validation?.H_courtToImg,
+    validation?.H_imgToCourt,
+    seekSec,
+    redetectNonce,
+  ]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -437,7 +531,87 @@ export default function CourtCalibrator({
         ctx.fillText(`${idx + 1}`, x + radius + 4, y - radius + 4);
       });
     }
-  }, [frameImage, corners, activeDstMeters, validation]);
+
+    // Draw minimal P1..P4 badges directly on top of player heads when calibration is valid
+    const nextPillRects: Array<{
+      label: PlayerSlotLabel;
+      x0: number;
+      y0: number;
+      x1: number;
+      y1: number;
+    }> = [];
+    if (validation?.valid && detectedPlayers.length > 0) {
+      const refDim = Math.min(canvas.width, canvas.height);
+      const fontSize = Math.max(13, Math.round(refDim / 48));
+      const padX = Math.max(7, Math.round(fontSize * 0.45));
+      const padY = Math.max(4, Math.round(fontSize * 0.28));
+      ctx.font = `700 ${fontSize}px system-ui, -apple-system, sans-serif`;
+      ctx.textBaseline = "middle";
+
+      const placedBoxes: Array<{ x0: number; y0: number; x1: number; y1: number }> = [];
+      for (const p of detectedPlayers) {
+        const color = PLAYER_BADGE_COLORS[p.label];
+        const isSelected = targetPlayer === p.label;
+        const textW = ctx.measureText(p.label).width;
+        const pillW = textW + padX * 2;
+        const pillH = fontSize + padY * 2;
+
+        const hx = p.headNorm[0] * canvas.width;
+        const hy = p.headNorm[1] * canvas.height;
+        const bx0 = Math.max(6, Math.min(canvas.width - pillW - 6, hx - pillW / 2));
+        let by0 = Math.max(6, Math.min(canvas.height - pillH - 6, hy - pillH - Math.max(6, fontSize * 0.4)));
+
+        for (const prev of placedBoxes) {
+          if (
+            !(
+              bx0 + pillW + 4 < prev.x0 ||
+              bx0 > prev.x1 + 4 ||
+              by0 + pillH + 2 < prev.y0 ||
+              by0 > prev.y1 + 2
+            )
+          ) {
+            by0 = Math.max(6, prev.y0 - pillH - 4);
+          }
+        }
+        const bx1 = bx0 + pillW;
+        const by1 = by0 + pillH;
+        placedBoxes.push({ x0: bx0, y0: by0, x1: bx1, y1: by1 });
+
+        ctx.save();
+        ctx.globalAlpha = p.detected ? 1 : 0.72;
+        if (isSelected) {
+          ctx.shadowColor = color;
+          ctx.shadowBlur = 12;
+        }
+        ctx.fillStyle = "rgba(15, 23, 42, 0.84)";
+        ctx.beginPath();
+        ctx.roundRect(bx0, by0, pillW, pillH, Math.max(6, Math.round(pillH * 0.35)));
+        ctx.fill();
+
+        ctx.strokeStyle = isSelected ? "#ffffff" : color;
+        ctx.lineWidth = isSelected ? Math.max(2.2, refDim / 360) : Math.max(1.4, refDim / 520);
+        if (!p.detected) {
+          ctx.setLineDash([4, 3]);
+        }
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.shadowBlur = 0;
+
+        ctx.fillStyle = color;
+        ctx.fillText(p.label, bx0 + padX, by0 + pillH / 2 + 0.5);
+        ctx.restore();
+
+        nextPillRects.push({
+          label: p.label,
+          x0: bx0 / canvas.width,
+          y0: by0 / canvas.height,
+          x1: bx1 / canvas.width,
+          y1: by1 / canvas.height,
+        });
+      }
+    }
+    pillRectsRef.current = nextPillRects;
+  }, [frameImage, corners, activeDstMeters, validation, detectedPlayers, targetPlayer]);
 
   const getNormalizedCoords = (e: React.PointerEvent<HTMLCanvasElement>): [number, number] | null => {
     const canvas = canvasRef.current;
@@ -549,6 +723,27 @@ export default function CourtCalibrator({
       return;
     }
 
+    // Check if clicking or dragging a P1..P4 head badge
+    if (validation?.valid && pillRectsRef.current.length > 0) {
+      const hitPill = pillRectsRef.current.find(
+        (p) =>
+          coords[0] >= p.x0 - 0.015 &&
+          coords[0] <= p.x1 + 0.015 &&
+          coords[1] >= p.y0 - 0.015 &&
+          coords[1] <= p.y1 + 0.015
+      );
+      if (hitPill) {
+        onTargetPlayerChange(hitPill.label);
+        draggingPlayerRef.current = {
+          label: hitPill.label,
+          startCoords: coords,
+          moved: false,
+        };
+        canvas.setPointerCapture(e.pointerId);
+        return;
+      }
+    }
+
     const maxPlaceable = isCustomMode ? activeDstMeters.length : 4;
     if (corners.length < maxPlaceable) {
       setDetectStatus(null);
@@ -558,18 +753,66 @@ export default function CourtCalibrator({
 
   const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const dragIdx = draggingIndexRef.current;
-    if (dragIdx === null) return;
-    const coords = getNormalizedCoords(e);
-    if (!coords) return;
-    const updated = corners.map((pt, i) => (i === dragIdx ? coords : pt));
-    onCornersChange(updated);
+    if (dragIdx !== null) {
+      const coords = getNormalizedCoords(e);
+      if (!coords) return;
+      const updated = corners.map((pt, i) => (i === dragIdx ? coords : pt));
+      onCornersChange(updated);
+      return;
+    }
+
+    const dragPlayer = draggingPlayerRef.current;
+    if (dragPlayer) {
+      const coords = getNormalizedCoords(e);
+      if (!coords) return;
+      if (
+        !dragPlayer.moved &&
+        Math.hypot(coords[0] - dragPlayer.startCoords[0], coords[1] - dragPlayer.startCoords[1]) < 0.008
+      ) {
+        return;
+      }
+      dragPlayer.moved = true;
+      setDetectedPlayers((prev) => {
+        const next: DetectedPlayerAnchor[] = prev.map((item): DetectedPlayerAnchor => {
+          if (item.label !== dragPlayer.label) return item;
+          const bhNorm = Math.max(0.04, item.footNorm[1] - item.headNorm[1]);
+          const nextFootX = coords[0];
+          const nextFootY = Math.min(1, coords[1] + bhNorm);
+          const mapped = validation?.H_imgToCourt
+            ? projectPoint(validation.H_imgToCourt, nextFootX, nextFootY)
+            : null;
+          const nextCourtM: [number, number] = mapped
+            ? [
+                Number(Math.max(0.05, Math.min(COURT_WIDTH_M - 0.05, mapped[0])).toFixed(2)),
+                Number(Math.max(0.05, Math.min(COURT_LENGTH_M - 0.05, mapped[1])).toFixed(2)),
+              ]
+            : item.courtM;
+          return {
+            ...item,
+            headNorm: coords,
+            footNorm: [Number(nextFootX.toFixed(4)), Number(nextFootY.toFixed(4))],
+            courtM: nextCourtM,
+            detected: true,
+          };
+        });
+        detectedPlayersRef.current = next;
+        return next;
+      });
+    }
   };
 
   const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (draggingIndexRef.current !== null && canvasRef.current?.hasPointerCapture(e.pointerId)) {
+    if (
+      (draggingIndexRef.current !== null || draggingPlayerRef.current !== null) &&
+      canvasRef.current?.hasPointerCapture(e.pointerId)
+    ) {
       canvasRef.current.releasePointerCapture(e.pointerId);
     }
+    if (draggingPlayerRef.current?.moved && detectedPlayersRef.current.length > 0) {
+      onPlayerAnchorsChangeRef.current?.(serializePlayerAnchors(seekSec, detectedPlayersRef.current));
+    }
     draggingIndexRef.current = null;
+    draggingPlayerRef.current = null;
   };
 
   const playerOptions =
@@ -784,27 +1027,50 @@ export default function CourtCalibrator({
       )}
 
       <div className="space-y-2">
-        <label className="block text-sm font-medium text-slate-200">
-          Which player are you?{" "}
-          <span className="text-xs font-normal text-slate-400">
-            (used only to personalize Gemini AI coaching)
-          </span>
-        </label>
-        <div className="flex flex-wrap gap-2">
-          {playerOptions.map((p) => (
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <label className="block text-sm font-medium text-slate-200">
+            Which player are you?{" "}
+            <span className="text-xs font-normal text-slate-400">
+              (click a P1–P4 badge above a player&apos;s head or select below · used for AI coaching)
+            </span>
+          </label>
+          {validation?.valid && (
             <button
-              key={p.id}
               type="button"
-              onClick={() => onTargetPlayerChange(p.id)}
-              className={`rounded-lg px-4 py-2 text-sm font-semibold transition ${
-                targetPlayer === p.id
-                  ? "bg-sky-500 text-slate-950"
-                  : "border border-slate-700 bg-slate-900 text-slate-300 hover:bg-slate-800"
-              }`}
+              disabled={detectingPlayers}
+              onClick={() => setRedetectNonce((n) => n + 1)}
+              className="rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1 text-[11px] font-medium text-slate-300 hover:bg-slate-800 disabled:opacity-50"
             >
-              {p.label}
+              {detectingPlayers ? "Detecting players..." : "Re-detect Players"}
             </button>
-          ))}
+          )}
+        </div>
+        {playerDetectNote && (
+          <p className="text-xs text-sky-300/90">{playerDetectNote}</p>
+        )}
+        <div className="flex flex-wrap gap-2">
+          {playerOptions.map((p) => {
+            const badgeColor = PLAYER_BADGE_COLORS[p.id as PlayerSlotLabel] ?? "#38bdf8";
+            const isSelected = targetPlayer === p.id;
+            return (
+              <button
+                key={p.id}
+                type="button"
+                onClick={() => onTargetPlayerChange(p.id)}
+                className={`inline-flex items-center gap-2 rounded-lg px-4 py-2 text-sm font-semibold transition ${
+                  isSelected
+                    ? "bg-sky-500 text-slate-950 ring-2 ring-white/80"
+                    : "border border-slate-700 bg-slate-900 text-slate-300 hover:bg-slate-800"
+                }`}
+              >
+                <span
+                  className="inline-block h-2.5 w-2.5 rounded-full"
+                  style={{ backgroundColor: badgeColor }}
+                />
+                {p.label}
+              </button>
+            );
+          })}
         </div>
       </div>
     </div>

@@ -20,6 +20,7 @@ import {
   prepareVideoClip,
   probeVideoFile,
 } from "@/lib/videoTrimmer";
+import type { SerializedPlayerAnchors } from "@/lib/playerPreviewDetect";
 
 interface MatchSummaryItem {
   id: string;
@@ -76,6 +77,7 @@ export default function HomePage() {
   const [corners, setCorners] = useState<[number, number][]>([]);
   const [customIntersectionIds, setCustomIntersectionIds] = useState<string[]>([]);
   const [targetPlayer, setTargetPlayer] = useState("P1");
+  const [playerAnchors, setPlayerAnchors] = useState<SerializedPlayerAnchors | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [progressStatus, setProgressStatus] = useState<{
     stage: "optimizing" | "trimming" | "uploading" | "queuing";
@@ -249,6 +251,7 @@ export default function HomePage() {
           rawVideoKey: key,
           courtCorners: serializedCourtCorners,
           calibrationPreset,
+          ...(playerAnchors ? { playerAnchors } : {}),
         }),
       });
       if (!matchRes.ok) {
@@ -353,6 +356,7 @@ export default function HomePage() {
       setRallyClips([]);
       setCorners([]);
       setCustomIntersectionIds([]);
+      setPlayerAnchors(null);
       setCalibrationPreset("full_doubles");
       setTitle("");
       await loadMatches();
@@ -453,11 +457,18 @@ export default function HomePage() {
                   <label className="mb-1.5 block text-xs font-medium text-slate-300">
                     Format
                   </label>
-                  <select
-                    value={matchFormat}
-                    onChange={(e) => setMatchFormat(e.target.value as "singles" | "doubles")}
-                    className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2.5 text-sm text-white focus:border-sky-500 focus:outline-none"
-                  >
+                    <select
+                      value={matchFormat}
+                      onChange={(e) => {
+                        const fmt = e.target.value as "singles" | "doubles";
+                        setMatchFormat(fmt);
+                        setPlayerAnchors(null);
+                        if (fmt === "singles" && targetPlayer !== "P1" && targetPlayer !== "P2") {
+                          setTargetPlayer("P1");
+                        }
+                      }}
+                      className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2.5 text-sm text-white focus:border-sky-500 focus:outline-none"
+                    >
                     <option value="doubles">Doubles (4 Players)</option>
                     <option value="singles">Singles (2 Players)</option>
                   </select>
@@ -484,6 +495,7 @@ export default function HomePage() {
                       setRallyClips([]);
                       setCorners([]);
                       setCustomIntersectionIds([]);
+                      setPlayerAnchors(null);
                       setError(null);
                       setEditorMode("full");
                     }}
@@ -521,6 +533,7 @@ export default function HomePage() {
                     onCustomIntersectionIdsChange={setCustomIntersectionIds}
                     targetPlayer={targetPlayer}
                     onTargetPlayerChange={setTargetPlayer}
+                    onPlayerAnchorsChange={setPlayerAnchors}
                     initialSeekSec={rallyClips[0]?.startSec}
                   />
                 </>
