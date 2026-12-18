@@ -50,6 +50,9 @@ def ensure_progress_columns(conn: psycopg2.extensions.connection) -> None:
         cur.execute(
             "ALTER TABLE matches ADD COLUMN IF NOT EXISTS progress_stage TEXT"
         )
+        cur.execute(
+            "ALTER TABLE matches ADD COLUMN IF NOT EXISTS player_anchors JSONB"
+        )
     conn.commit()
     _PROGRESS_SCHEMA_READY = True
 
@@ -233,7 +236,8 @@ def process_next_job() -> bool:
                 """
                 SELECT j.id, j.match_id, m.raw_video_key, m.court_corners,
                        m.match_format, m.target_player_label,
-                       COALESCE(m.calibration_preset, 'full_doubles')
+                       COALESCE(m.calibration_preset, 'full_doubles'),
+                       m.player_anchors
                 FROM analysis_jobs j
                 JOIN matches m ON m.id = j.match_id
                 WHERE j.status = 'pending'
@@ -255,6 +259,7 @@ def process_next_job() -> bool:
                 match_format,
                 target_player,
                 calibration_preset,
+                player_anchors,
             ) = row
             cur.execute(
                 "UPDATE analysis_jobs SET status = 'claimed', updated_at = NOW() WHERE id = %s",
@@ -309,6 +314,7 @@ def process_next_job() -> bool:
                 match_format=match_format,
                 calibration_preset=calibration_preset,
                 progress_callback=reporter.report,
+                player_anchors=player_anchors,
             )
 
             print("[FeatherIQ] Generating Gemini coaching insights...")

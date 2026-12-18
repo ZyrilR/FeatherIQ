@@ -24,6 +24,7 @@ import math
 import os
 import subprocess
 import tempfile
+import threading
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
@@ -124,6 +125,8 @@ PLAYER_COLORS = {
 }
 
 COCO_NOSE = 0
+COCO_LEFT_EYE = 1
+COCO_RIGHT_EYE = 2
 COCO_LEFT_SHOULDER = 5
 COCO_RIGHT_SHOULDER = 6
 COCO_LEFT_ELBOW = 7
@@ -476,24 +479,35 @@ def project_to_image(
 def calibrate_camera_pinhole(H_inv: np.ndarray, frame_w: int) -> Tuple[float, float]:
     """
     Estimate horizontal focal length f_px and camera distance to far baseline Z_far (m)
-    from projected far-baseline width vs net-line width. Prevents near-baseline click flare
-    from distorting shuttle speed conversion.
+    from projected court widths across multiple depth pairs. Prevents near-baseline
+    click flare and supports both portrait (9:16) and landscape (16:9) focal scales.
     """
-    fl = project_to_image(H_inv, 0.0, 0.0)
-    fr = project_to_image(H_inv, COURT_WIDTH_M, 0.0)
-    nl = project_to_image(H_inv, 0.0, NET_Y_M)
-    nr = project_to_image(H_inv, COURT_WIDTH_M, NET_Y_M)
+    depth_pairs = ((0.0, 6.7), (0.0, 4.72), (4.72, 8.68), (0.0, 8.68))
+    estimates: List[Tuple[float, float]] = []
+    for y_a, y_b in depth_pairs:
+        al = project_to_image(H_inv, 0.0, y_a)
+        ar = project_to_image(H_inv, COURT_WIDTH_M, y_a)
+        bl = project_to_image(H_inv, 0.0, y_b)
+        br = project_to_image(H_inv, COURT_WIDTH_M, y_b)
+        if not (al and ar and bl and br):
+            continue
+        w_a = math.hypot(ar[0] - al[0], ar[1] - al[1])
+        w_b = math.hypot(br[0] - bl[0], br[1] - bl[1])
+        if w_a <= 32.0 or w_b <= w_a * 1.04:
+            continue
+        inv_diff = (1.0 / w_a) - (1.0 / w_b)
+        if inv_diff <= 1e-8:
+            continue
+        f_est = (y_b - y_a) / (COURT_WIDTH_M * inv_diff)
+        f_est = max(0.45 * frame_w, min(2.2 * frame_w, f_est))
+        z_a = (f_est * COURT_WIDTH_M) / w_a
+        z_far_est = max(13.8, min(30.0, z_a + y_a))
+        estimates.append((f_est, z_far_est))
 
-    if fl and fr and nl and nr:
-        w_far = math.hypot(fr[0] - fl[0], fr[1] - fl[1])
-        w_net = math.hypot(nr[0] - nl[0], nr[1] - nl[1])
-        if w_far > 40.0 and w_net > w_far * 1.06:
-            inv_diff = (1.0 / w_far) - (1.0 / w_net)
-            f_px = NET_Y_M / (COURT_WIDTH_M * inv_diff)
-            f_px = max(0.55 * frame_w, min(1.65 * frame_w, f_px))
-            z_far = (f_px * COURT_WIDTH_M) / w_far
-            z_far = max(14.5, min(28.0, z_far))
-            return f_px, z_far
+    if estimates:
+        f_px = float(np.median([e[0] for e in estimates]))
+        z_far = float(np.median([e[1] for e in estimates]))
+        return f_px, z_far
 
     return 0.85 * frame_w, 18.0
 
@@ -679,8 +693,12 @@ def build_player_crop_bbox(
     else:
         max_near_y = max(near_l[1], near_r[1])
 
-    y0 = max(0, int(math.floor(min(far_l[1], far_r[1]) - 0.58 * frame_h)))
-    y1 = min(frame_h, int(math.ceil(max_near_y + 0.12 * frame_h)))
+    f_px_c, z_far_c = calibrate_camera_pinhole(H_inv, frame_w)
+    h_net_c = 1.65 * pinhole_ppm_at_y(f_px_c, z_far_c, NET_Y_M)
+    top_pad = max(2.6 * h_net_c, 0.22 * frame_h)
+    bot_pad = max(0.9 * h_net_c, 0.08 * frame_h)
+    y0 = max(0, int(math.floor(min(far_l[1], far_r[1]) - top_pad)))
+    y1 = min(frame_h, int(math.ceil(max_near_y + bot_pad)))
 
     if x1 - x0 < 64 or y1 - y0 < 64:
         return (0, 0, frame_w, frame_h)
@@ -748,6 +766,39 @@ def _extract_player_geometry(
 
     racket_box = (x1 - 0.22 * bw, y1 - 0.30 * bh, x2 + 0.22 * bw, y1 + 0.68 * bh)
     return foot_x, foot_y, racket_pts, racket_box
+
+
+def _extract_head_point(
+    box: np.ndarray,
+    kpts_xy: Optional[np.ndarray],
+    kpts_conf: Optional[np.ndarray],
+) -> Tuple[float, float]:
+    """Return top-of-head anchor (head_x, head_y) for placing minimal head labels."""
+    x1, y1, x2, y2 = float(box[0]), float(box[1]), float(box[2]), float(box[3])
+    bw = max(1.0, x2 - x1)
+    bh = max(1.0, y2 - y1)
+    head_x = 0.5 * (x1 + x2)
+    head_y = y1
+
+    if kpts_xy is not None and kpts_conf is not None and len(kpts_xy) > COCO_RIGHT_EYE:
+        face_xs = [
+            float(kpts_xy[idx][0])
+            for idx in (COCO_NOSE, COCO_LEFT_EYE, COCO_RIGHT_EYE)
+            if float(kpts_conf[idx]) >= 0.28
+            and (x1 - 0.05 * bw) <= float(kpts_xy[idx][0]) <= (x2 + 0.05 * bw)
+        ]
+        if face_xs:
+            head_x = max(x1 + 0.12 * bw, min(x2 - 0.12 * bw, float(np.median(face_xs))))
+        face_ys = [
+            float(kpts_xy[idx][1])
+            for idx in (COCO_NOSE, COCO_LEFT_EYE, COCO_RIGHT_EYE)
+            if float(kpts_conf[idx]) >= 0.28
+            and (y1 - 0.05 * bh) <= float(kpts_xy[idx][1]) <= (y1 + 0.30 * bh)
+        ]
+        if face_ys:
+            head_y = min(y1 + 0.04 * bh, max(y1 - 0.04 * bh, float(np.min(face_ys)) - 0.08 * bh))
+
+    return head_x, head_y
 
 
 def _extract_pose_landmarks(
@@ -828,8 +879,8 @@ def _extract_torso_descriptor(
     bw = max(1.0, x2 - x1)
     bh = max(1.0, y2 - y1)
 
-    rx0, ry0 = x1 + 0.22 * bw, y1 + 0.18 * bh
-    rx1, ry1 = x2 - 0.22 * bw, y1 + 0.52 * bh
+    rx0, ry0 = x1 + 0.26 * bw, y1 + 0.20 * bh
+    rx1, ry1 = x2 - 0.26 * bw, y1 + 0.48 * bh
 
     if kpts_xy is not None and kpts_conf is not None and len(kpts_xy) > COCO_RIGHT_HIP:
         torso_pts = [
@@ -1743,6 +1794,44 @@ def stitch_court_tracklets(
     return stitched
 
 
+def _parse_slot_anchors(
+    player_anchors: Optional[Dict[str, Dict]],
+    slot_names: List[str],
+    eff_fps: float,
+    n_frames: int,
+) -> Tuple[int, Dict[str, Dict]]:
+    """Extract normalized anchor dict keyed by slot_name and anchor frame index."""
+    if not player_anchors or not isinstance(player_anchors, dict):
+        return 0, {}
+    raw_players = player_anchors.get("players") if "players" in player_anchors else player_anchors
+    if not isinstance(raw_players, dict):
+        return 0, {}
+    seek_sec = player_anchors.get("seek_sec", player_anchors.get("seekSec", 0.0))
+    try:
+        anchor_f = max(0, min(max(0, n_frames - 1), int(round(float(seek_sec) * eff_fps))))
+    except Exception:
+        anchor_f = 0
+
+    parsed: Dict[str, Dict] = {}
+    for sname in slot_names:
+        entry = raw_players.get(sname)
+        if not isinstance(entry, dict):
+            continue
+        cm = entry.get("court_m", entry.get("courtM"))
+        fn = entry.get("foot_norm", entry.get("footNorm"))
+        tl = entry.get("torso_lab", entry.get("torsoLab"))
+        item: Dict = {}
+        if isinstance(cm, (list, tuple)) and len(cm) >= 2:
+            item["court_m"] = (float(cm[0]), float(cm[1]))
+        if isinstance(fn, (list, tuple)) and len(fn) >= 2:
+            item["foot_norm"] = (float(fn[0]), float(fn[1]))
+        if isinstance(tl, (list, tuple)) and len(tl) >= 3:
+            item["torso_lab"] = np.array([float(tl[0]), float(tl[1]), float(tl[2])], dtype=np.float32)
+        if item:
+            parsed[sname] = item
+    return anchor_f, parsed
+
+
 def _assign_zone_slots(
     tracklets: List[List[Tuple[int, Dict]]],
     slot_names: List[str],
@@ -1753,12 +1842,13 @@ def _assign_zone_slots(
     max_interp_gap: int,
     min_std_px: Optional[float] = None,
     fps: float = 30.0,
+    player_anchors: Optional[Dict[str, Dict]] = None,
 ) -> Tuple[List[Dict[str, Dict]], Dict[str, float]]:
     """
     Filter out out-of-court stationary spectators while retaining stationary in-court
     players, assign active players to dedicated slots using 2D spatial prediction +
-    CIELAB jersey cues, reject single-frame court-space spikes, and smooth contiguous
-    observed runs with an odd centered rolling mean.
+    CIELAB jersey cues (seeded bidirectionally from user-confirmed player anchors when
+    provided), reject single-frame court-space spikes, and smooth contiguous runs.
     """
     k_slots = len(slot_names)
     if not tracklets or k_slots == 0:
@@ -1833,41 +1923,131 @@ def _assign_zone_slots(
         for f, d in trk:
             valid_per_frame[f].append(d)
 
-    # Initialize 2D slot anchors, velocities, and jersey templates from earliest multi-player frame
+    # Initialize 2D slot anchors, velocities, and jersey templates (user anchors or earliest clear frame)
     slot_last_xy: Dict[str, Tuple[float, float]] = {}
     slot_vel: Dict[str, Tuple[float, float]] = {s: (0.0, 0.0) for s in slot_names}
     slot_last_seen: Dict[str, int] = {s: -1 for s in slot_names}
     slot_hist: Dict[str, Optional[np.ndarray]] = {s: None for s in slot_names}
 
+    anchor_f, parsed_anchors = _parse_slot_anchors(player_anchors, slot_names, eff_fps, n_frames)
+    init_frame_idx = 0
     init_done = False
-    for f_idx, f_dets in enumerate(valid_per_frame):
-        if not f_dets:
-            continue
-        sorted_c = sorted(f_dets, key=lambda d: d["conf"], reverse=True)
-        if k_slots == 1:
-            d0 = sorted_c[0]
-            slot_last_xy[slot_names[0]] = d0["foot_xy"]
-            slot_last_seen[slot_names[0]] = f_idx
-            slot_hist[slot_names[0]] = d0.get("torso_hist")
-            init_done = True
-            break
-        if len(sorted_c) >= 2:
-            chosen_pair: Optional[Tuple[Dict, Dict]] = None
-            for i in range(len(sorted_c)):
-                for j in range(i + 1, len(sorted_c)):
-                    if _detections_distinct(sorted_c[i], sorted_c[j]):
-                        chosen_pair = (sorted_c[i], sorted_c[j])
-                        break
-                if chosen_pair is not None:
-                    break
-            if chosen_pair is not None:
-                ordered = sorted(chosen_pair, key=lambda d: d["foot_xy"][0])
-                for sname, det in zip(slot_names, ordered):
-                    slot_last_xy[sname] = det["foot_xy"]
-                    slot_last_seen[sname] = f_idx
-                    slot_hist[sname] = det.get("torso_hist")
+
+    if parsed_anchors:
+        max_probe = int(round(1.5 * eff_fps))
+        probe_order: List[int] = []
+        for delta in range(0, max_probe + 1):
+            if 0 <= anchor_f + delta < n_frames:
+                probe_order.append(anchor_f + delta)
+            if delta > 0 and 0 <= anchor_f - delta < n_frames:
+                probe_order.append(anchor_f - delta)
+
+        def _anchor_det_cost(sname: str, det: Dict) -> float:
+            anc = parsed_anchors.get(sname)
+            if not anc:
+                return 0.5
+            cost = 0.0
+            if "court_m" in anc:
+                dm = det.get("raw_court_m", det["court_m"])
+                cost += math.hypot(dm[0] - anc["court_m"][0], dm[1] - anc["court_m"][1])
+            elif "foot_norm" in anc:
+                p_img = project_to_image(H_inv, det["court_m"][0], det["court_m"][1])
+                if p_img is not None:
+                    cost += math.hypot(det["foot_xy"][0] - p_img[0], det["foot_xy"][1] - p_img[1]) / max(40.0, float(det["box_h"]))
+            if "torso_lab" in anc and det.get("torso_hist") is not None:
+                cost += 2.2 * _appearance_distance(det.get("torso_hist"), anc["torso_lab"])
+            return cost
+
+        for f_idx in probe_order:
+            f_dets = valid_per_frame[f_idx]
+            if not f_dets:
+                continue
+            sorted_c = sorted(f_dets, key=lambda d: d["conf"], reverse=True)
+            if k_slots == 1:
+                best_d = min(sorted_c, key=lambda d: _anchor_det_cost(slot_names[0], d))
+                s0 = slot_names[0]
+                slot_last_xy[s0] = best_d["foot_xy"]
+                slot_last_seen[s0] = f_idx
+                slot_hist[s0] = best_d.get("torso_hist") if best_d.get("torso_hist") is not None else parsed_anchors.get(s0, {}).get("torso_lab")
+                init_frame_idx = f_idx
                 init_done = True
                 break
+            elif len(sorted_c) >= 2:
+                best_pair: Optional[Tuple[Dict, Dict]] = None
+                best_cost = float("inf")
+                s0, s1 = slot_names[0], slot_names[1]
+                for i in range(len(sorted_c)):
+                    for j in range(i + 1, len(sorted_c)):
+                        da, db = sorted_c[i], sorted_c[j]
+                        if not _detections_distinct(da, db):
+                            continue
+                        c_dir = _anchor_det_cost(s0, da) + _anchor_det_cost(s1, db)
+                        c_swp = _anchor_det_cost(s0, db) + _anchor_det_cost(s1, da)
+                        if c_dir <= c_swp and c_dir < best_cost:
+                            best_cost = c_dir
+                            best_pair = (da, db)
+                        elif c_swp < c_dir and c_swp < best_cost:
+                            best_cost = c_swp
+                            best_pair = (db, da)
+                if best_pair is not None:
+                    for sname, det in zip(slot_names, best_pair):
+                        slot_last_xy[sname] = det["foot_xy"]
+                        slot_last_seen[sname] = f_idx
+                        slot_hist[sname] = det.get("torso_hist") if det.get("torso_hist") is not None else parsed_anchors.get(sname, {}).get("torso_lab")
+                    init_frame_idx = f_idx
+                    init_done = True
+                    break
+
+        if not init_done:
+            # Project user-supplied court_m anchors directly as starting positions
+            for sname in slot_names:
+                anc = parsed_anchors.get(sname)
+                if anc and "court_m" in anc:
+                    p_img = project_to_image(H_inv, anc["court_m"][0], anc["court_m"][1])
+                    if p_img is not None:
+                        slot_last_xy[sname] = p_img
+                        slot_last_seen[sname] = anchor_f
+                        slot_hist[sname] = anc.get("torso_lab")
+                        init_done = True
+            if init_done:
+                init_frame_idx = anchor_f
+                for sname in slot_names:
+                    if sname not in slot_last_xy:
+                        def_m = default_positions_m[sname]
+                        p_img = project_to_image(H_inv, def_m[0], def_m[1])
+                        slot_last_xy[sname] = p_img if p_img else (960.0, 540.0)
+
+    if not init_done:
+        for f_idx, f_dets in enumerate(valid_per_frame):
+            if not f_dets:
+                continue
+            sorted_c = sorted(f_dets, key=lambda d: d["conf"], reverse=True)
+            if k_slots == 1:
+                d0 = sorted_c[0]
+                slot_last_xy[slot_names[0]] = d0["foot_xy"]
+                slot_last_seen[slot_names[0]] = f_idx
+                slot_hist[slot_names[0]] = d0.get("torso_hist")
+                init_frame_idx = f_idx
+                init_done = True
+                break
+            if len(sorted_c) >= 2:
+                chosen_pair: Optional[Tuple[Dict, Dict]] = None
+                for i in range(len(sorted_c)):
+                    for j in range(i + 1, len(sorted_c)):
+                        if _detections_distinct(sorted_c[i], sorted_c[j]):
+                            chosen_pair = (sorted_c[i], sorted_c[j])
+                            break
+                    if chosen_pair is not None:
+                        break
+                if chosen_pair is not None:
+                    ordered = sorted(chosen_pair, key=lambda d: d["foot_xy"][0])
+                    for sname, det in zip(slot_names, ordered):
+                        slot_last_xy[sname] = det["foot_xy"]
+                        slot_last_seen[sname] = f_idx
+                        slot_hist[sname] = det.get("torso_hist")
+                    init_frame_idx = f_idx
+                    init_done = True
+                    break
 
     if not init_done:
         all_xs = sorted(d["foot_xy"][0] for f_dets in valid_per_frame for d in f_dets)
@@ -1883,9 +2063,16 @@ def _assign_zone_slots(
                 p_img = project_to_image(H_inv, def_m[0], def_m[1])
                 slot_last_xy[sname] = p_img if p_img else (960.0, 540.0)
 
+    init_xy_snap = dict(slot_last_xy)
+    init_seen_snap = dict(slot_last_seen)
+    init_hist_snap = {
+        s: (h.copy() if h is not None else None) for s, h in slot_hist.items()
+    }
+
     def _slot_cost(sname: str, det: Dict, frame_idx: int) -> float:
         last_f = slot_last_seen[sname]
-        dt_s = max(1, frame_idx - last_f) if last_f >= 0 else 1
+        dt_s = abs(frame_idx - last_f) if last_f >= 0 else 1
+        dt_s = max(1, dt_s)
         vx, vy = slot_vel[sname]
         pred_x = slot_last_xy[sname][0] + vx * min(dt_s, 6)
         pred_y = slot_last_xy[sname][1] + vy * min(dt_s, 6)
@@ -1901,8 +2088,8 @@ def _assign_zone_slots(
         prev_xy = slot_last_xy[sname]
         prev_f = slot_last_seen[sname]
         new_xy = det["foot_xy"]
-        if prev_f >= 0 and frame_idx > prev_f:
-            dt = float(frame_idx - prev_f)
+        if prev_f >= 0 and frame_idx != prev_f:
+            dt = float(abs(frame_idx - prev_f))
             if dt <= 8.0:
                 inst_vx = (new_xy[0] - prev_xy[0]) / dt
                 inst_vy = (new_xy[1] - prev_xy[1]) / dt
@@ -1915,11 +2102,10 @@ def _assign_zone_slots(
         if update_hist:
             _update_slot_hist(slot_hist, sname, det.get("torso_hist"))
 
-    raw_slot_frames: List[Dict[str, Dict]] = [{} for _ in range(n_frames)]
-    for f in range(n_frames):
+    def _step_frame(f: int) -> None:
         cands = sorted(valid_per_frame[f], key=lambda d: d["conf"], reverse=True)[: k_slots + 2]
         if not cands:
-            continue
+            return
         if k_slots == 1:
             best = min(cands, key=lambda d: _slot_cost(slot_names[0], d, f))
             _record_match(slot_names[0], best, f, update_hist=True)
@@ -1970,6 +2156,19 @@ def _assign_zone_slots(
                 _record_match(s0, d_s0, f, update_hist=well_separated)
                 _record_match(s1, d_s1, f, update_hist=well_separated)
 
+    raw_slot_frames: List[Dict[str, Dict]] = [{} for _ in range(n_frames)]
+    for f in range(init_frame_idx, n_frames):
+        _step_frame(f)
+    if init_frame_idx > 0:
+        slot_last_xy = dict(init_xy_snap)
+        slot_vel = {s: (0.0, 0.0) for s in slot_names}
+        slot_last_seen = dict(init_seen_snap)
+        slot_hist = {
+            s: (h.copy() if h is not None else None) for s, h in init_hist_snap.items()
+        }
+        for f in range(init_frame_idx - 1, -1, -1):
+            _step_frame(f)
+
     # Reject spikes, smooth contiguous observed runs with odd centered rolling mean, and fill short gaps
     out_frames: List[Dict[str, Dict]] = [{} for _ in range(n_frames)]
     distances_m: Dict[str, float] = {}
@@ -1989,6 +2188,10 @@ def _assign_zone_slots(
             d_copy = dict(raw_slot_frames[f][sname])
             raw_m = d_copy.get("raw_court_m", d_copy["court_m"])
             d_copy["raw_court_m"] = (float(raw_m[0]), float(raw_m[1]))
+            if "head_xy" not in d_copy:
+                fx_0, fy_0 = d_copy["foot_xy"]
+                d_copy["head_xy"] = (float(fx_0), float(fy_0) - float(d_copy.get("box_h", 120.0)))
+            d_copy["head_px"] = (int(round(d_copy["head_xy"][0])), int(round(d_copy["head_xy"][1])))
             d_copy["observed"] = True
             obs_entries[f] = d_copy
 
@@ -2028,6 +2231,8 @@ def _assign_zone_slots(
             rmy = np.array([obs_entries[f]["raw_court_m"][1] for f in run], dtype=np.float64)
             rfx = np.array([obs_entries[f]["foot_xy"][0] for f in run], dtype=np.float64)
             rfy = np.array([obs_entries[f]["foot_xy"][1] for f in run], dtype=np.float64)
+            rhx = np.array([obs_entries[f]["head_xy"][0] for f in run], dtype=np.float64)
+            rhy = np.array([obs_entries[f]["head_xy"][1] for f in run], dtype=np.float64)
             for idx_r, f in enumerate(run):
                 lo = max(0, idx_r - half_w)
                 hi = min(r_len, idx_r + half_w + 1)
@@ -2035,6 +2240,8 @@ def _assign_zone_slots(
                 sm_my = float(np.mean(rmy[lo:hi]))
                 sm_fx = float(np.mean(rfx[lo:hi]))
                 sm_fy = float(np.mean(rfy[lo:hi]))
+                sm_hx = float(np.mean(rhx[lo:hi]))
+                sm_hy = float(np.mean(rhy[lo:hi]))
                 d_out = dict(obs_entries[f])
                 d_out["raw_court_m"] = (sm_mx, sm_my)
                 d_out["court_m"] = (
@@ -2043,6 +2250,8 @@ def _assign_zone_slots(
                 )
                 d_out["foot_xy"] = (sm_fx, sm_fy)
                 d_out["foot_px"] = (int(round(sm_fx)), int(round(sm_fy)))
+                d_out["head_xy"] = (sm_hx, sm_hy)
+                d_out["head_px"] = (int(round(sm_hx)), int(round(sm_hy)))
                 d_out["observed"] = True
                 filled[f] = d_out
 
@@ -2071,6 +2280,8 @@ def _assign_zone_slots(
                     u = (fk - f0) / float(f1 - f0)
                     fx = d0["foot_xy"][0] + u * (d1["foot_xy"][0] - d0["foot_xy"][0])
                     fy = d0["foot_xy"][1] + u * (d1["foot_xy"][1] - d0["foot_xy"][1])
+                    hx = d0["head_xy"][0] + u * (d1["head_xy"][0] - d0["head_xy"][0])
+                    hy = d0["head_xy"][1] + u * (d1["head_xy"][1] - d0["head_xy"][1])
                     mx = d0["court_m"][0] + u * (d1["court_m"][0] - d0["court_m"][0])
                     my = d0["court_m"][1] + u * (d1["court_m"][1] - d0["court_m"][1])
                     bh = d0["box_h"] + u * (d1["box_h"] - d0["box_h"])
@@ -2078,6 +2289,8 @@ def _assign_zone_slots(
                     interp_entry = {
                         "foot_px": (int(round(fx)), int(round(fy))),
                         "foot_xy": (fx, fy),
+                        "head_px": (int(round(hx)), int(round(hy))),
+                        "head_xy": (hx, hy),
                         "court_m": (
                             max(0.05, min(COURT_WIDTH_M - 0.05, mx)),
                             max(0.05, min(COURT_LENGTH_M - 0.05, my)),
@@ -2120,9 +2333,13 @@ def _is_valid_far_court_detection(
     """
     Validate a far-court player detection via homography projection and pinhole height,
     rejecting players on adjacent background courts behind the far baseline while keeping
-    diagonal far-court players near the net.
+    diagonal far-court players near the net (scale-calibrated for portrait & landscape).
     """
-    if foot_y < far_floor_y - 0.010 * frame_h or foot_y > net_floor_y + 0.025 * frame_h:
+    h_at_far = 1.65 * pinhole_ppm_at_y(f_px, z_far_m, 0.0)
+    h_at_net = 1.65 * pinhole_ppm_at_y(f_px, z_far_m, NET_Y_M)
+    top_tol = max(10.0, 0.22 * h_at_far)
+    bot_tol = max(14.0, 0.25 * h_at_net)
+    if foot_y < far_floor_y - top_tol or foot_y > net_floor_y + bot_tol:
         return None
     mapped = project_to_court_safe(H, foot_x, foot_y)
     if mapped is None:
@@ -2132,8 +2349,8 @@ def _is_valid_far_court_detection(
         return None
     cy_m = max(0.0, min(NET_Y_M, my))
     exp_bh = 1.65 * pinhole_ppm_at_y(f_px, z_far_m, cy_m)
-    min_bh = max(0.055 * frame_h, 0.55 * exp_bh)
-    max_bh = min(0.22 * frame_h, 1.40 * exp_bh)
+    min_bh = max(20.0, 0.44 * exp_bh)
+    max_bh = max(min_bh + 24.0, 1.50 * exp_bh)
     if not (min_bh <= box_h <= max_bh):
         return None
     return (mx, my)
@@ -2149,11 +2366,13 @@ def track_court_players_two_zone(
     width: int,
     height: int,
     progress_callback: Optional[Callable[[float], None]] = None,
+    player_anchors: Optional[Dict[str, Dict]] = None,
 ) -> Tuple[List[Dict[str, Dict]], Dict[str, float]]:
     """
     Track all on-court players by separating Near foreground players (P1, P2)
     from zoomed Far-court players behind the net (P3, P4 in doubles; P2 in singles),
-    using pinhole scale gating, near-court boundary guards, and jersey appearance cues.
+    using pinhole scale gating, near-court boundary guards, jersey appearance cues,
+    and optional user-confirmed calibration-frame anchors.
     """
     near_crop = build_player_crop_bbox(H_inv, width, height)
     nx0, ny0, nx1, ny1 = near_crop
@@ -2168,13 +2387,14 @@ def track_court_players_two_zone(
     mid_w = max(80.0, net_r[0] - net_l[0])
 
     f_px, z_far_m = calibrate_camera_pinhole(H_inv, width)
+    h_at_far = 1.65 * pinhole_ppm_at_y(f_px, z_far_m, 0.0)
     h_at_net = 1.65 * pinhole_ppm_at_y(f_px, z_far_m, NET_Y_M)
 
-    # High-zoom crop around the far court behind the net
+    # High-zoom crop around the far court behind the net (scaled by pinhole player height)
     fx0 = max(0, int(math.floor(min(far_l[0], net_l[0]) - 0.04 * mid_w)))
     fx1 = min(width, int(math.ceil(max(far_r[0], net_r[0]) + 0.04 * mid_w)))
-    fy0 = max(0, int(math.floor(far_floor_y - 0.21 * height)))
-    fy1 = min(height, int(math.ceil(net_floor_y + 0.03 * height)))
+    fy0 = max(0, int(math.floor(far_floor_y - max(1.65 * h_at_net, 0.10 * height))))
+    fy1 = min(height, int(math.ceil(net_floor_y + max(0.28 * h_at_net, 0.02 * height))))
     use_far_zoom = (fx1 - fx0 >= 80) and (fy1 - fy0 >= 64)
 
     near_dets_all: List[List[Dict]] = []
@@ -2182,7 +2402,7 @@ def track_court_players_two_zone(
 
     cap = cv2.VideoCapture(str(video_path))
     total_frames_est = max(1, int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 0)
-    last_near_grounded_y = net_floor_y + 0.02 * height
+    last_near_grounded_y = net_floor_y + max(12.0, 0.18 * h_at_net)
 
     while True:
         ret, frame = cap.read()
@@ -2192,7 +2412,7 @@ def track_court_players_two_zone(
         # 1) Near-court foreground detection
         ncrop = frame[ny0:ny1, nx0:nx1]
         res_near = pose_model.predict(
-            ncrop, classes=[0], conf=0.22, imgsz=800, verbose=False
+            ncrop, classes=[0], conf=0.20, imgsz=960, verbose=False
         )
         near_frame: List[Dict] = []
         near_fg_boxes: List[Tuple[float, float, float, float]] = []
@@ -2211,8 +2431,9 @@ def track_court_players_two_zone(
                 else None
             )
 
-            min_near_bh = max(0.18 * height, 0.90 * h_at_net)
-            min_jump_bh = max(0.24 * height, 1.08 * h_at_net)
+            min_near_bh = max(36.0, 0.72 * h_at_net)
+            min_jump_bh = max(48.0, 0.92 * h_at_net)
+            near_top_margin = max(10.0, 0.16 * h_at_net)
 
             for i, (b_loc, c_val) in enumerate(zip(boxes, confs)):
                 box = b_loc.copy()
@@ -2234,15 +2455,16 @@ def track_court_players_two_zone(
                 foot_x, foot_y, racket_pts, racket_box = _extract_player_geometry(
                     box, k_xy, k_cf
                 )
+                head_x, head_y = _extract_head_point(box, k_xy, k_cf)
 
                 # Collect foreground near-sized boxes before sideline filtering so wide/jumping players mask far detections
-                if foot_y >= net_floor_y - 0.50 * bh:
+                if foot_y >= net_floor_y - 0.52 * bh:
                     near_fg_boxes.append((float(box[0]), float(box[1]), float(box[2]), float(box[3])))
 
                 # Strict near-court gate: prevent near slots from ever jumping across the net
                 mapped_raw = project_to_court_safe(H, foot_x, foot_y)
                 is_grounded_near = (
-                    foot_y >= net_floor_y - 0.015 * height
+                    foot_y >= net_floor_y - near_top_margin
                     and mapped_raw is not None
                     and mapped_raw[1] >= NET_Y_M - 0.35
                 )
@@ -2258,7 +2480,7 @@ def track_court_players_two_zone(
                 if foot_y < net_floor_y:
                     eff_foot_y = max(
                         last_near_grounded_y,
-                        min(float(height), max(foot_y + 0.25 * bh, net_floor_y + 0.02 * height)),
+                        min(float(height), max(foot_y + 0.25 * bh, net_floor_y + 0.12 * h_at_net)),
                     )
                 mapped = project_to_court_safe(H, foot_x, eff_foot_y)
                 if mapped is None:
@@ -2286,6 +2508,8 @@ def track_court_players_two_zone(
                     {
                         "foot_px": (int(round(foot_x)), int(round(eff_foot_y))),
                         "foot_xy": (foot_x, eff_foot_y),
+                        "head_px": (int(round(head_x)), int(round(head_y))),
+                        "head_xy": (head_x, head_y),
                         "raw_court_m": (float(cx_m), float(cy_m)),
                         "court_m": (max(0.05, min(COURT_WIDTH_M - 0.05, cx_m)), cy_m),
                         "box_h": bh,
@@ -2305,7 +2529,7 @@ def track_court_players_two_zone(
         if use_far_zoom:
             fcrop = frame[fy0:fy1, fx0:fx1]
             res_far = pose_model.predict(
-                fcrop, classes=[0], conf=0.12, imgsz=640, verbose=False
+                fcrop, classes=[0], conf=0.10, imgsz=640, verbose=False
             )
             if res_far and res_far[0].boxes is not None:
                 fboxes = res_far[0].boxes.xyxy.cpu().numpy()
@@ -2339,6 +2563,7 @@ def track_court_players_two_zone(
                     foot_x, foot_y, racket_pts, racket_box = _extract_player_geometry(
                         fbox, fk_xy, fk_cf
                     )
+                    head_x, head_y = _extract_head_point(fbox, fk_xy, fk_cf)
 
                     mapped_far = _is_valid_far_court_detection(
                         foot_x,
@@ -2355,7 +2580,7 @@ def track_court_players_two_zone(
                         continue
 
                     # Secondary bottom-edge truncation guard for foreground torso slices
-                    if fy1 < height and float(fbox[3]) >= fy1 - 2.0 and foot_y > net_floor_y + 0.018 * height:
+                    if fy1 < height and float(fbox[3]) >= fy1 - 2.0 and foot_y > net_floor_y + max(8.0, 0.14 * h_at_net):
                         continue
 
                     pose_lm = _extract_pose_landmarks(fbox, fk_xy, fk_cf)
@@ -2369,11 +2594,14 @@ def track_court_players_two_zone(
                     ):
                         continue
 
-                    # Fuse homography depth with floor-Y/height depth for stable far-court positioning
+                    # Fuse homography depth with floor-Y/pinhole-height depth for stable far-court positioning
                     mapped_cy = max(0.2, min(NET_Y_M - 0.2, mapped_far[1]))
                     y_span = max(8.0, net_floor_y - far_floor_y + 10.0)
                     y_ratio = max(0.0, min(1.0, (foot_y - (far_floor_y - 6.0)) / y_span))
-                    h_ratio = max(0.0, min(1.0, (fbh - 0.075 * height) / (0.105 * height)))
+                    h_ratio = max(
+                        0.0,
+                        min(1.0, (fbh - 0.85 * h_at_far) / max(12.0, h_at_net - 0.85 * h_at_far)),
+                    )
                     est_cy = 0.9 + (0.45 * y_ratio + 0.55 * h_ratio) * 5.0
                     cy_m = max(0.2, min(NET_Y_M - 0.2, 0.55 * mapped_cy + 0.45 * est_cy))
 
@@ -2391,6 +2619,8 @@ def track_court_players_two_zone(
                         {
                             "foot_px": (int(round(foot_x)), int(round(foot_y))),
                             "foot_xy": (foot_x, foot_y),
+                            "head_px": (int(round(head_x)), int(round(head_y))),
+                            "head_xy": (head_x, head_y),
                             "raw_court_m": (float(raw_cx_m), float(cy_m)),
                             "court_m": (cx_m, cy_m),
                             "box_h": fbh,
@@ -2441,6 +2671,7 @@ def track_court_players_two_zone(
         max_interp_gap=max(10, int(round(fps * 0.8))),
         min_std_px=0.0085 * width,
         fps=fps,
+        player_anchors=player_anchors,
     )
     far_frames, far_dist = _assign_zone_slots(
         far_trks,
@@ -2452,6 +2683,7 @@ def track_court_players_two_zone(
         max_interp_gap=max(15, int(round(fps * 1.6))),
         min_std_px=0.0028 * width,
         fps=fps,
+        player_anchors=player_anchors,
     )
 
     merged_frames: List[Dict[str, Dict]] = []
@@ -2646,19 +2878,22 @@ def segment_rally_hits_state_machine(
         )
 
         has_swing_key = False
-        max_swing_px = 0.0
+        swing_confirmed = False
         if frame_players:
             for f_p in range(max(0, arc.start_f - 4), min(len(frame_players), arc.start_f + 5)):
                 for pdata in frame_players[f_p].values():
                     if "swing_px" in pdata:
                         has_swing_key = True
-                        max_swing_px = max(max_swing_px, float(pdata.get("swing_px", 0.0)))
+                        bh_p = max(40.0, float(pdata.get("box_h", 150.0)))
+                        swing_thresh = min(0.012 * frame_h, 0.08 * bh_p)
+                        if float(pdata.get("swing_px", 0.0)) >= swing_thresh:
+                            swing_confirmed = True
 
         vel_ok = arc.peak_px_per_sec >= 0.18 * frame_w
         len_ok = arc_frames >= 3 and (arc_span >= 0.045 * frame_w)
         if has_players:
             if has_swing_key:
-                swing_ok = (min_d <= 1.35) and (max_swing_px >= 0.012 * frame_h)
+                swing_ok = (min_d <= 1.35) and swing_confirmed
             else:
                 swing_ok = (min_d <= 1.25) and (arc_span >= 0.06 * frame_w)
         else:
@@ -2977,7 +3212,9 @@ def segment_rally_hits_state_machine(
             )
             for f_probe in range(max(0, mid_f - 4), min(len(frame_players), mid_f + 5)):
                 for plbl, pdata in frame_players[f_probe].items():
-                    if plbl in opp_labels and float(pdata.get("swing_px", 0.0)) >= 0.018 * frame_h:
+                    bh_p = max(40.0, float(pdata.get("box_h", 150.0)))
+                    opp_thresh = min(0.018 * frame_h, 0.11 * bh_p)
+                    if plbl in opp_labels and float(pdata.get("swing_px", 0.0)) >= opp_thresh:
                         opp_swing_ok = True
                         break
                 if opp_swing_ok:
@@ -3068,6 +3305,162 @@ def detect_hit_events(
     return [(hf, lbl) for (hf, lbl, _, _) in hits]
 
 
+SHUTTLE_DRAG_LEN_M = 4.65
+G_MPS2 = 9.81
+
+
+def _integrate_shuttle_ode(
+    v0x: float,
+    v0z: float,
+    dt_s: float,
+    z0_m: float,
+    n_steps: int = 18,
+) -> Tuple[float, float, float]:
+    """RK4 integrate 2D quadratic-drag shuttle trajectory; return (x_end, z_end, z_max)."""
+    h = dt_s / float(n_steps)
+    x = 0.0
+    z = z0_m
+    vx = v0x
+    vz = v0z
+    z_max = z0_m
+    inv_l = 1.0 / SHUTTLE_DRAG_LEN_M
+
+    def _deriv(cvx: float, cvz: float) -> Tuple[float, float, float, float]:
+        spd = math.hypot(cvx, cvz)
+        ax = -spd * cvx * inv_l
+        az = -G_MPS2 - spd * cvz * inv_l
+        return cvx, cvz, ax, az
+
+    for _ in range(n_steps):
+        dx1, dz1, ax1, az1 = _deriv(vx, vz)
+        dx2, dz2, ax2, az2 = _deriv(vx + 0.5 * h * ax1, vz + 0.5 * h * az1)
+        dx3, dz3, ax3, az3 = _deriv(vx + 0.5 * h * ax2, vz + 0.5 * h * az2)
+        dx4, dz4, ax4, az4 = _deriv(vx + h * ax3, vz + h * az3)
+        x += (h / 6.0) * (dx1 + 2.0 * dx2 + 2.0 * dx3 + dx4)
+        z += (h / 6.0) * (dz1 + 2.0 * dz2 + 2.0 * dz3 + dz4)
+        vx += (h / 6.0) * (ax1 + 2.0 * ax2 + 2.0 * ax3 + ax4)
+        vz += (h / 6.0) * (az1 + 2.0 * az2 + 2.0 * az3 + az4)
+        if z > z_max:
+            z_max = z
+
+    return x, z, z_max
+
+
+def solve_shuttle_launch_physics(
+    d_horiz_m: float,
+    dt_s: float,
+    z0_m: float,
+    z1_m: float,
+) -> Tuple[float, float, float]:
+    """
+    Solve the 2D quadratic-drag shuttlecock boundary-value problem for
+    (v0_mps, launch_angle_deg, z_apex_m) matching horizontal travel d_horiz_m
+    and endpoint heights z0_m -> z1_m in flight time dt_s.
+    """
+    if dt_s < 0.08 or d_horiz_m < 0.25:
+        v_fb = max(2.0, min(85.0, d_horiz_m / max(dt_s, 0.10)))
+        return v_fb, 0.0, max(z0_m, z1_m)
+
+    d_clamped = min(14.2, max(0.25, d_horiz_m))
+    v0x = (SHUTTLE_DRAG_LEN_M / max(dt_s, 0.10)) * (math.exp(min(d_clamped, 9.8) / SHUTTLE_DRAG_LEN_M) - 1.0)
+    v0x = max(1.5, min(90.0, v0x))
+    v0z = (z1_m - z0_m + 0.5 * G_MPS2 * dt_s * dt_s) / max(dt_s, 0.10)
+    if v0z > 0.0:
+        v0z *= 1.15
+    v0z = max(-45.0, min(65.0, v0z))
+
+    x_end, z_end, z_max = _integrate_shuttle_ode(v0x, v0z, dt_s, z0_m)
+    err = math.hypot(x_end - d_clamped, z_end - z1_m)
+    eps = 1e-3
+
+    for _ in range(8):
+        if err < 0.01:
+            break
+        rx = x_end - d_clamped
+        rz = z_end - z1_m
+        xx, zx, _ = _integrate_shuttle_ode(v0x + eps, v0z, dt_s, z0_m)
+        xz, zz, _ = _integrate_shuttle_ode(v0x, v0z + eps, dt_s, z0_m)
+        j11 = (xx - x_end) / eps
+        j21 = (zx - z_end) / eps
+        j12 = (xz - x_end) / eps
+        j22 = (zz - z_end) / eps
+        det = j11 * j22 - j12 * j21
+        if abs(det) < 1e-9:
+            break
+        dvx = (-j22 * rx + j12 * rz) / det
+        dvz = (j21 * rx - j11 * rz) / det
+        step_norm = math.hypot(dvx, dvz)
+        if step_norm > 12.0:
+            scale = 12.0 / step_norm
+            dvx *= scale
+            dvz *= scale
+
+        accepted = False
+        for alpha in (1.0, 0.5, 0.25):
+            cand_x = max(0.5, min(92.0, v0x + alpha * dvx))
+            cand_z = max(-55.0, min(70.0, v0z + alpha * dvz))
+            cx_e, cz_e, cz_m = _integrate_shuttle_ode(cand_x, cand_z, dt_s, z0_m)
+            cand_err = math.hypot(cx_e - d_clamped, cz_e - z1_m)
+            if cand_err < err:
+                v0x, v0z = cand_x, cand_z
+                x_end, z_end, z_max = cx_e, cz_e, cz_m
+                err = cand_err
+                accepted = True
+                break
+        if not accepted:
+            break
+
+    if err > 0.65:
+        v_cohen = (SHUTTLE_DRAG_LEN_M / max(dt_s, 0.14)) * (math.exp(min(d_clamped, 9.2) / SHUTTLE_DRAG_LEN_M) - 1.0)
+        v_avg = math.hypot(d_clamped, z1_m - z0_m) / max(dt_s, 0.14)
+        v_fb = max(v_avg * 1.1, min(88.0, v_cohen))
+        return v_fb, math.degrees(math.atan2(v0z, max(0.5, v0x))), max(z0_m, z1_m)
+
+    v0 = min(92.0, math.hypot(v0x, v0z))
+    angle_deg = math.degrees(math.atan2(v0z, max(1e-4, v0x)))
+    return v0, angle_deg, z_max
+
+
+def _posture_contact_height_m(posture: str) -> float:
+    if posture == "overhead":
+        return 2.40
+    if posture == "underhand":
+        return 0.78
+    if posture == "mid":
+        return 1.45
+    return 1.55
+
+
+def _infer_pose_contact_posture(
+    pdata: Optional[Dict],
+    p_ref: Optional[Tuple[float, float]] = None,
+) -> str:
+    if pdata is None or "pose_landmarks" not in pdata:
+        return "unknown"
+    lm = pdata["pose_landmarks"]
+    bh = max(40.0, float(lm.get("box_h", pdata.get("box_h", 150.0))))
+    shoulder_y = lm["shoulder_y"]
+    hip_y = lm["hip_y"]
+    min_wrist_y = lm["min_wrist_y"]
+    max_wrist_y = lm["max_wrist_y"]
+    foot_xy = pdata.get("foot_xy") or pdata.get("foot_px")
+    shuttle_near = (
+        p_ref is not None
+        and foot_xy is not None
+        and math.hypot(p_ref[0] - foot_xy[0], p_ref[1] - (foot_xy[1] - 0.5 * bh)) <= 1.3 * bh
+    )
+    if min_wrist_y < shoulder_y - 0.04 * bh or (
+        shuttle_near and p_ref is not None and p_ref[1] < shoulder_y - 0.02 * bh
+    ):
+        return "overhead"
+    if (
+        (shuttle_near and p_ref is not None and p_ref[1] >= hip_y - 0.06 * bh)
+        or (max_wrist_y >= hip_y - 0.05 * bh and min_wrist_y >= shoulder_y + 0.04 * bh)
+    ):
+        return "underhand"
+    return "mid"
+
+
 def build_shot_events(
     hits: List[Tuple[int, str]],
     cleaned_pts: List[Optional[Tuple[float, float]]],
@@ -3080,11 +3473,12 @@ def build_shot_events(
     arc_by_hit: Optional[Dict[int, Optional[FlightArc]]] = None,
     net_tape_y: Optional[float] = None,
 ) -> List[ShotEvent]:
-    """Compute distinct pinhole-calibrated km/h speeds, pose-gated shot types, and quality grades."""
+    """Compute 2D aerodynamic shuttle speeds, resolution-independent shot types, and quality grades."""
     shots: List[ShotEvent] = []
     n = len(cleaned_pts)
     f_px, z_far_m = calibrate_camera_pinhole(H_inv, frame_w)
     eff_net_tape_y = net_tape_y if net_tape_y is not None else frame_h * 0.58
+    ppm_net = pinhole_ppm_at_y(f_px, z_far_m, NET_Y_M)
 
     for idx, (t_i, hitter) in enumerate(hits):
         is_terminal = idx == len(hits) - 1
@@ -3124,12 +3518,14 @@ def build_shot_events(
             start_x = COURT_WIDTH_M / 2.0
             start_y = 3.0 if is_far_lbl else 10.5
 
-        # Receiver grounded end position
+        # Receiver grounded end position & pose
         end_pos: Optional[Tuple[float, float]] = None
+        receiver_pdata: Optional[Dict] = None
         if next_hitter is not None:
             for f_probe in (t_end, t_end - 1, t_end + 1, t_end - 2, t_end + 2):
                 if 0 <= f_probe < len(frame_players) and next_hitter in frame_players[f_probe]:
-                    end_pos = frame_players[f_probe][next_hitter]["court_m"]
+                    receiver_pdata = frame_players[f_probe][next_hitter]
+                    end_pos = receiver_pdata["court_m"]
                     break
 
         mapped_e = None
@@ -3149,7 +3545,7 @@ def build_shot_events(
         d_court = math.hypot(end_x - start_x, end_y - start_y)
         dt = max(0.10, (t_end - t_i) / max(fps, 1.0))
 
-        # Upward arc height in pixels and meters
+        # Upward arc height in pixels and calibrated meters
         max_rise_px = arc.arc_rise_px if arc is not None else 0.0
         p_start = cleaned_pts[t_i] if t_i < n else None
         p_end = cleaned_pts[min(n - 1, t_end)] if n > 0 else None
@@ -3168,32 +3564,8 @@ def build_shot_events(
         mid_ppm = pinhole_ppm_at_y(f_px, z_far_m, 0.5 * (start_y + end_y))
         h_arc_m = max_rise_px / mid_ppm
 
-        # Determine contact posture (overhead / underhand / mid) & court zone
-        contact_posture = "unknown"
-        if hitter_pdata is not None and "pose_landmarks" in hitter_pdata:
-            lm = hitter_pdata["pose_landmarks"]
-            bh = max(40.0, float(lm.get("box_h", hitter_pdata.get("box_h", 150.0))))
-            shoulder_y = lm["shoulder_y"]
-            hip_y = lm["hip_y"]
-            min_wrist_y = lm["min_wrist_y"]
-            max_wrist_y = lm["max_wrist_y"]
-            foot_xy = hitter_pdata.get("foot_xy") or hitter_pdata.get("foot_px")
-            shuttle_near = (
-                p_start is not None
-                and foot_xy is not None
-                and math.hypot(p_start[0] - foot_xy[0], p_start[1] - (foot_xy[1] - 0.5 * bh)) <= 1.3 * bh
-            )
-            if min_wrist_y < shoulder_y - 0.04 * bh or (
-                shuttle_near and p_start is not None and p_start[1] < shoulder_y - 0.02 * bh
-            ):
-                contact_posture = "overhead"
-            elif (
-                (shuttle_near and p_start is not None and p_start[1] >= hip_y - 0.06 * bh)
-                or (max_wrist_y >= hip_y - 0.05 * bh and min_wrist_y >= shoulder_y + 0.04 * bh)
-            ):
-                contact_posture = "underhand"
-            else:
-                contact_posture = "mid"
+        contact_posture = _infer_pose_contact_posture(hitter_pdata, p_start)
+        receiver_posture = _infer_pose_contact_posture(receiver_pdata, p_end) if receiver_grounded else "unknown"
 
         if abs(start_y - NET_Y_M) <= 2.5:
             court_zone = "front"
@@ -3206,6 +3578,7 @@ def build_shot_events(
 
         # 1) Peak off-the-strings 2D transverse launch velocity using pinhole depth scale
         ppm_hit = pinhole_ppm_at_y(f_px, z_far_m, start_y)
+        vy_start_mps = vy_start_pps / max(12.0, ppm_hit)
         max_trans_pps = 85.0 * ppm_hit  # ~306 km/h transverse upper bound
         peak_px_s = min(arc.peak_px_per_sec, max_trans_pps) if arc is not None else 0.0
         if peak_px_s <= 1.0 and t_i < n:
@@ -3258,28 +3631,32 @@ def build_shot_events(
         if arc is not None and ((arc.end_f - arc.start_f) < 3 or arc.mean_conf < 0.30):
             v_trans_mps = min(v_trans_mps, 40.0)
 
-        # 2) Longitudinal 3D court-to-court flight speed with smooth aerodynamic drag blend
+        # 2) 2D Aerodynamic Shuttlecock ODE launch speed from court endpoints & flight time
+        z0_m = _posture_contact_height_m(contact_posture)
+        z1_m = _posture_contact_height_m(receiver_posture) if receiver_grounded else 0.18
         v_long_mps = 0.0
+        z_apex_ode = max(z0_m, z1_m)
+        has_ode = False
         opposite_halves = (start_y >= NET_Y_M) != (end_y >= NET_Y_M)
         has_real_endpoint = receiver_grounded or (mapped_e is not None)
-        if has_real_endpoint and (opposite_halves or d_court >= 2.2) and dt >= 0.14:
-            d_3d = math.hypot(d_court, 1.30 * h_arc_m + 0.65)
-            v_avg_3d = d_3d / dt
+        if has_real_endpoint and (opposite_halves or d_court >= 1.8) and dt >= 0.14:
+            eff_dt = dt
+            if arc is not None and dt > 1.85:
+                arc_dur_s = max(0.14, (arc.end_f - arc.start_f) / max(fps, 1.0))
+                if arc_dur_s < dt * 0.6:
+                    eff_dt = max(arc_dur_s, min(dt, 1.65))
+            v_ode, _, z_apex_ode = solve_shuttle_launch_physics(d_court, eff_dt, z0_m, z1_m)
+            has_ode = True
             if arc is None:
-                v_long_mps = min(36.0, v_avg_3d * 1.15)
+                v_long_mps = min(42.0, v_ode * 0.92)
             else:
-                w_dt = max(0.0, min(1.0, (0.68 - dt) / (0.68 - 0.32)))
-                w_flat = max(0.0, min(1.0, (0.095 - arc_rise_norm) / (0.095 - 0.045)))
-                w_fast = w_dt * w_flat
-                v_cohen_raw = (4.6 / max(dt, 0.22)) * (math.exp(min(d_3d, 9.2) / 4.6) - 1.0)
-                v_cohen = min(v_cohen_raw, v_avg_3d * 1.75)
-                v_arc_drag = v_avg_3d * (1.0 + 0.42 * min(d_3d, 11.0) / 4.6)
-                v_long_mps = w_fast * v_cohen + (1.0 - w_fast) * v_arc_drag
+                v_long_mps = v_ode
                 if dt < 0.25 and d_court > 6.5 and (vy_start_pps < 0.0 and arc.peak_px_per_sec < 0.35 * frame_w):
+                    v_avg_3d = math.hypot(d_court, z1_m - z0_m) / max(dt, 0.14)
                     v_long_mps = min(v_long_mps, v_avg_3d * 1.25)
 
         if v_trans_mps > 0.0 and v_long_mps > 0.0:
-            v_launch_mps = max(v_long_mps, math.hypot(v_trans_mps * 0.75, v_long_mps * 0.82))
+            v_launch_mps = max(v_long_mps, min(v_trans_mps * 1.12, v_long_mps * 1.35))
         elif v_trans_mps > 0.0:
             v_launch_mps = v_trans_mps * 1.18
         else:
@@ -3290,7 +3667,7 @@ def build_shot_events(
         if contact_posture == "underhand":
             est_speed_kmh = min(est_speed_kmh, 138.0)
 
-        # Pose-gated shot classification (Serve, Clear, Lift, Drop, Drive, Smash, Net)
+        # Resolution-independent shot classification (Serve, Clear, Lift, Drop, Drive, Smash, Net)
         is_clip_start = idx == 0 and t_i <= int(round(fps * 0.25))
         if idx == 0:
             is_new_rally = True
@@ -3307,28 +3684,32 @@ def build_shot_events(
                     cur_absent = 0
             max_absent_sec = max_absent_f / max(fps, 1.0)
             is_new_rally = (t_i - prev_hit_f) > int(round(fps * 2.2)) and max_absent_sec >= 1.3
-        not_steep_downward = (arc is None) or (vy_start_pps <= 35.0)
+        not_steep_downward = (arc is None) or (vy_start_mps <= 1.8)
         serve_ok = (
             is_new_rally
             and not_steep_downward
             and contact_posture != "overhead"
-            and est_speed_kmh <= 115.0
-            and 2.6 <= start_y <= 11.4
+            and est_speed_kmh <= 125.0
+            and 2.4 <= start_y <= 11.4
         )
         if serve_ok and is_clip_start:
-            serve_ok = hitter_grounded and (arc is None or vy_start_pps <= 25.0)
+            serve_ok = hitter_grounded and (arc is None or vy_start_mps <= 1.3)
 
+        eff_apex_m = max(z_apex_ode if has_ode else 0.0, z0_m + h_arc_m)
+        net_clear_thresh_px = max(1.6 * ppm_net, 0.12 * frame_h)
         is_high_arc = (
-            arc_rise_norm >= 0.048
-            or (arc is not None and vy_start_pps < -110.0)
-            or (dt >= 0.85 and d_court >= 5.2)
-            or (arc_min_y is not None and arc_min_y < eff_net_tape_y - 0.14 * frame_h)
+            h_arc_m >= 1.35
+            or arc_rise_norm >= 0.055
+            or (arc is not None and vy_start_mps < -5.5)
+            or (dt >= 0.85 and d_court >= 5.2 and eff_apex_m >= 3.2)
+            or (arc_min_y is not None and arc_min_y < eff_net_tape_y - net_clear_thresh_px)
         )
         is_deep = (
             d_court >= 5.8
-            or (start_y >= NET_Y_M and end_y <= 3.6)
-            or (start_y < NET_Y_M and end_y >= COURT_LENGTH_M - 3.6)
+            or (start_y >= NET_Y_M and end_y <= 3.5)
+            or (start_y < NET_Y_M and end_y >= COURT_LENGTH_M - 3.5)
         )
+        is_short_landing = abs(end_y - NET_Y_M) <= 3.2
         is_front_to_front = (
             d_court <= 4.6
             and abs(start_y - NET_Y_M) <= 3.1
@@ -3339,25 +3720,34 @@ def build_shot_events(
             shot_type = "Serve"
         elif (
             arc is not None
-            and est_speed_kmh >= 150.0
-            and arc_rise_norm < 0.070
-            and d_court >= 3.4
+            and est_speed_kmh >= 155.0
+            and h_arc_m < 1.25
+            and arc_rise_norm < 0.068
+            and d_court >= 3.2
             and contact_posture != "underhand"
-            and vy_start_pps >= -35.0
+            and vy_start_mps >= -2.2
         ):
             shot_type = "Smash"
-        elif est_speed_kmh >= 105.0 and arc_rise_norm < 0.055 and d_court >= 3.0 and not is_high_arc:
+        elif (
+            est_speed_kmh >= 110.0
+            and h_arc_m < 1.15
+            and arc_rise_norm < 0.055
+            and d_court >= 3.0
+            and not is_high_arc
+        ):
             shot_type = "Drive"
         elif is_high_arc and (
             contact_posture == "underhand"
-            or (contact_posture == "mid" and abs(start_y - NET_Y_M) <= 3.4 and vy_start_pps < -80.0)
+            or (contact_posture == "mid" and abs(start_y - NET_Y_M) <= 3.4 and vy_start_mps < -3.5)
         ):
             shot_type = "Lift"
-        elif is_high_arc and (is_deep or arc_rise_norm >= 0.065 or vy_start_pps < -130.0):
+        elif is_high_arc and (is_deep or h_arc_m >= 1.9 or vy_start_mps < -7.0):
             shot_type = "Clear"
         elif is_front_to_front and est_speed_kmh < 105.0 and not is_high_arc:
             shot_type = "Net"
-        elif arc is not None and vy_start_pps < -95.0:
+        elif is_short_landing and not is_deep and est_speed_kmh < 155.0:
+            shot_type = "Drop"
+        elif arc is not None and vy_start_mps < -4.5 and is_deep:
             shot_type = "Lift" if contact_posture == "underhand" else "Clear"
         else:
             shot_type = "Drop"
@@ -3366,13 +3756,17 @@ def build_shot_events(
             if contact_posture == "underhand":
                 val_kmh = min(val_kmh, 138.0)
             if shot_type == "Serve":
-                val_kmh = min(val_kmh, 115.0)
+                val_kmh = min(val_kmh, 125.0)
             elif shot_type == "Net":
                 val_kmh = min(val_kmh, 95.0)
-            elif shot_type == "Clear":
-                val_kmh = min(val_kmh, 165.0)
-            elif shot_type == "Lift":
+            elif shot_type == "Drop":
                 val_kmh = min(val_kmh, 145.0)
+            elif shot_type == "Clear":
+                val_kmh = min(val_kmh, 185.0)
+            elif shot_type == "Lift":
+                val_kmh = min(val_kmh, 165.0)
+            elif shot_type == "Drive":
+                val_kmh = min(val_kmh, 220.0)
             return round(val_kmh, 1)
 
         est_speed_kmh = _cap_shot_speed(est_speed_kmh)
@@ -3504,36 +3898,24 @@ def compute_minimap_shuttle_positions(
     total_frames: int,
 ) -> List[Optional[Tuple[float, float]]]:
     """
-    Compute smooth real-time 2D court coordinates (sx_m, sy_m) for the white moving
-    shuttlecock dot on the court map, blending aerodynamic depth progress with live X pixels.
+    Compute straight-line 2D top-down court coordinates (sx_m, sy_m) along the
+    chord from (start_x_m, start_y_m) to (landing_x_m, landing_y_m) with smooth
+    aerodynamic drag deceleration (no noisy pixel-X jitter).
     """
     positions: List[Optional[Tuple[float, float]]] = [None] * total_frames
-    denom_drag = math.log1p(2.4)
 
     for s in shots:
         f0 = max(0, s.hit_frame)
         f1 = min(total_frames - 1, max(f0 + 1, s.end_frame))
         span = float(max(1, f1 - f0))
+        d_court = math.hypot(s.landing_x_m - s.start_x_m, s.landing_y_m - s.start_y_m)
+        drag_k = max(0.8, min(4.5, (d_court / SHUTTLE_DRAG_LEN_M) * 1.45 if d_court > 0.5 else 2.4))
+        denom_drag = math.log1p(drag_k)
         for f in range(f0, f1 + 1):
             tau = (f - f0) / span
-            # Fast initial departure decelerating smoothly under air drag
-            u = math.log1p(2.4 * tau) / denom_drag
+            u = math.log1p(drag_k * tau) / denom_drag
+            sx_m = s.start_x_m + u * (s.landing_x_m - s.start_x_m)
             sy_m = s.start_y_m + u * (s.landing_y_m - s.start_y_m)
-            chord_x = s.start_x_m + u * (s.landing_x_m - s.start_x_m)
-
-            b_pt = ballistic_pts[f] if f < len(ballistic_pts) else None
-            if b_pt is not None:
-                sl_l = project_to_image(H_inv, 0.0, sy_m)
-                sl_r = project_to_image(H_inv, COURT_WIDTH_M, sy_m)
-                if sl_l and sl_r and (sl_r[0] - sl_l[0]) > 35.0:
-                    live_x = COURT_WIDTH_M * (b_pt[0] - sl_l[0]) / (sl_r[0] - sl_l[0])
-                    live_x = max(-0.2, min(COURT_WIDTH_M + 0.2, live_x))
-                    sx_m = 0.65 * live_x + 0.35 * chord_x
-                else:
-                    sx_m = chord_x
-            else:
-                sx_m = chord_x
-
             positions[f] = (
                 max(0.05, min(COURT_WIDTH_M - 0.05, sx_m)),
                 max(0.05, min(COURT_LENGTH_M - 0.05, sy_m)),
@@ -3597,11 +3979,13 @@ def draw_hud(
     shot_count: int,
     speed_confidence: str,
     player_observed: Optional[Dict[str, bool]] = None,
+    player_heads_px: Optional[Dict[str, Tuple[int, int]]] = None,
 ) -> np.ndarray:
-    """Render sleek glassmorphic HUD cards, foot circles/labels, minimal shuttle arc, and 2D court map."""
+    """Render sleek glassmorphic HUD cards, foot circles, head labels, shuttle arc, and 2D court map."""
     h, w = frame.shape[:2]
-    s = max(0.85, min(1.5, h / 720.0))
-    m = int(round(22 * s))
+    is_portrait = h > w
+    s = max(0.72, min(1.12, w / 960.0)) if is_portrait else max(0.85, min(1.45, h / 720.0))
+    m = int(round(20 * s))
     rad = int(round(14 * s))
 
     # 1. Minimal, physics-true shuttlecock comet trail on main video (no bulky rings)
@@ -3624,7 +4008,7 @@ def draw_hud(
         head = (int(round(shuttle_trail[-1][0])), int(round(shuttle_trail[-1][1])))
         cv2.circle(frame, head, max(2, int(round(2.5 * s))), (255, 255, 255), -1, cv2.LINE_AA)
 
-    # 2. Perspective-scaled player foot circles & pill labels on the floor
+    # 2. Perspective-scaled player foot circles & minimal P1..P4 badges on top of player heads
     has_any_observed = any(
         (True if player_observed is None else player_observed.get(lbl, True))
         for lbl in player_positions_px.keys()
@@ -3639,39 +4023,50 @@ def draw_hud(
             color = PLAYER_COLORS.get(label, HUD_TEXT_WHITE)
             cy_m = player_positions_m.get(label, (3.0, 10.0))[1]
             is_far = cy_m < NET_Y_M
-            rx = int(round((19 if is_far else 34) * s))
-            ry = int(round((7 if is_far else 12) * s))
+            rx = int(round((16 if is_far else 28) * s))
+            ry = int(round((6 if is_far else 10) * s))
             cv2.ellipse(foot_glow, (px, py), (rx, ry), 0, 0, 360, color, -1, cv2.LINE_AA)
-        cv2.addWeighted(foot_glow, 0.22, frame, 0.78, 0, frame)
+        cv2.addWeighted(foot_glow, 0.20, frame, 0.80, 0, frame)
 
+    placed_pills: List[Tuple[int, int, int, int]] = []
     for label in sorted(player_positions_px.keys()):
         is_obs = True if player_observed is None else player_observed.get(label, True)
         px, py = player_positions_px[label]
         color = PLAYER_COLORS.get(label, HUD_TEXT_WHITE)
         cy_m = player_positions_m.get(label, (3.0, 10.0))[1]
         is_far = cy_m < NET_Y_M
-        rx = int(round((19 if is_far else 34) * s))
-        ry = int(round((7 if is_far else 12) * s))
+        rx = int(round((16 if is_far else 28) * s))
+        ry = int(round((6 if is_far else 10) * s))
 
-        f_scale = (0.38 if is_far else 0.46) * s
+        f_scale = (0.36 if is_far else 0.44) * s
         (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_DUPLEX, f_scale, 1)
-        pad_x, pad_y = int(6 * s), int(4 * s)
-        bx0 = px + rx + int(4 * s)
-        by0 = py - th // 2 - pad_y
-        if bx0 + tw + pad_x * 2 > w - 10:
-            bx0 = px - rx - tw - pad_x * 2 - int(4 * s)
+        pad_x, pad_y = int(5 * s), int(3 * s)
+        pill_w = tw + pad_x * 2
+        pill_h = th + pad_y * 2
+
+        if player_heads_px and label in player_heads_px:
+            hx, hy = player_heads_px[label]
+        else:
+            hx, hy = px, py - int(round(ry + 18 * s))
+
+        bx0 = max(8, min(w - pill_w - 8, int(round(hx - pill_w / 2.0))))
+        by0 = max(8, min(h - pill_h - 8, int(round(hy - pill_h - 6 * s))))
+        for ox0, oy0, ox1, oy1 in placed_pills:
+            if not (bx0 + pill_w + 4 < ox0 or bx0 > ox1 + 4 or by0 + pill_h + 2 < oy0 or by0 > oy1 + 2):
+                by0 = max(8, oy0 - pill_h - 4)
+        placed_pills.append((bx0, by0, bx0 + pill_w, by0 + pill_h))
 
         if is_obs:
-            cv2.ellipse(frame, (px, py), (rx, ry), 0, 0, 360, color, max(2, int(round(1.8 * s))), cv2.LINE_AA)
-            _draw_glass_card(frame, bx0, by0, bx0 + tw + pad_x * 2, by0 + th + pad_y * 2, alpha=0.68, radius=int(6 * s))
+            cv2.ellipse(frame, (px, py), (rx, ry), 0, 0, 360, color, max(2, int(round(1.6 * s))), cv2.LINE_AA)
+            _draw_glass_card(frame, bx0, by0, bx0 + pill_w, by0 + pill_h, alpha=0.68, radius=int(6 * s))
             cv2.putText(
                 frame, label, (bx0 + pad_x, by0 + th + pad_y - 1),
                 cv2.FONT_HERSHEY_DUPLEX, f_scale, color, 1, cv2.LINE_AA
             )
         else:
             faded = frame.copy()
-            cv2.ellipse(faded, (px, py), (rx, ry), 0, 0, 360, color, max(1, int(round(1.4 * s))), cv2.LINE_AA)
-            _draw_glass_card(faded, bx0, by0, bx0 + tw + pad_x * 2, by0 + th + pad_y * 2, alpha=0.45, radius=int(6 * s))
+            cv2.ellipse(faded, (px, py), (rx, ry), 0, 0, 360, color, max(1, int(round(1.2 * s))), cv2.LINE_AA)
+            _draw_glass_card(faded, bx0, by0, bx0 + pill_w, by0 + pill_h, alpha=0.45, radius=int(6 * s))
             cv2.putText(
                 faded, label, (bx0 + pad_x, by0 + th + pad_y - 1),
                 cv2.FONT_HERSHEY_DUPLEX, f_scale, color, 1, cv2.LINE_AA
@@ -3731,52 +4126,60 @@ def draw_hud(
         cv2.FONT_HERSHEY_DUPLEX, 1.08 * s, HUD_TEXT_WHITE, 2, cv2.LINE_AA
     )
 
-    # 5. Bottom-Left Card: SHOT TYPE (replaces Distance Covered in identical card aesthetic)
-    bl_w = int(round(316 * s))
-    bl_h = int(round(126 * s))
+    # Compute 2D Court Map geometry early so bottom-left card never collides on narrow portrait frames
+    court_aspect = COURT_WIDTH_M / COURT_LENGTH_M
+    if is_portrait:
+        map_h = max(180, min(int(round(h * 0.21)), int(round((w * 0.19) / court_aspect))))
+    else:
+        map_h = max(220, min(int(round(h * 0.34)), int(round((w * 0.16) / court_aspect))))
+    map_w = int(round(map_h * court_aspect))
+    pad_m = int(round(8 * s))
+    box_x0 = w - m - map_w - pad_m * 2
+    box_y0 = h - m - map_h - pad_m * 2
+
+    # 5. Bottom-Left Card: SHOT TYPE
+    max_bl_w = max(180, box_x0 - m - int(round(12 * s)))
+    bl_w = min(int(round(316 * s)), max_bl_w)
+    bl_s = min(s, bl_w / 316.0)
+    bl_h = int(round(126 * bl_s))
     bl_x0, bl_y0 = m, h - m - bl_h
     _draw_glass_card(frame, bl_x0, bl_y0, bl_x0 + bl_w, h - m, alpha=0.62, radius=rad)
     cv2.putText(
         frame, "SHOT TYPE",
-        (bl_x0 + int(16 * s), bl_y0 + int(25 * s)),
-        cv2.FONT_HERSHEY_DUPLEX, 0.44 * s, HUD_TEXT_MUTED, 1, cv2.LINE_AA
+        (bl_x0 + int(16 * bl_s), bl_y0 + int(25 * bl_s)),
+        cv2.FONT_HERSHEY_DUPLEX, 0.44 * bl_s, HUD_TEXT_MUTED, 1, cv2.LINE_AA
     )
     main_shot_str = active_shot.shot_type.upper() if active_shot else "--"
     cv2.putText(
         frame, main_shot_str,
-        (bl_x0 + int(16 * s), bl_y0 + int(60 * s)),
-        cv2.FONT_HERSHEY_DUPLEX, 0.88 * s, HUD_TEXT_WHITE, 2, cv2.LINE_AA
+        (bl_x0 + int(16 * bl_s), bl_y0 + int(60 * bl_s)),
+        cv2.FONT_HERSHEY_DUPLEX, 0.88 * bl_s, HUD_TEXT_WHITE, 2, cv2.LINE_AA
     )
     if active_shot:
         p_col = PLAYER_COLORS.get(active_shot.player_label, HUD_ACCENT_CYAN)
-        (ms_w, _), _ = cv2.getTextSize(main_shot_str, cv2.FONT_HERSHEY_DUPLEX, 0.88 * s, 2)
+        (ms_w, _), _ = cv2.getTextSize(main_shot_str, cv2.FONT_HERSHEY_DUPLEX, 0.88 * bl_s, 2)
         cv2.putText(
             frame, active_shot.player_label,
-            (bl_x0 + int(26 * s) + ms_w, bl_y0 + int(59 * s)),
-            cv2.FONT_HERSHEY_DUPLEX, 0.52 * s, p_col, 1, cv2.LINE_AA
+            (bl_x0 + int(26 * bl_s) + ms_w, bl_y0 + int(59 * bl_s)),
+            cv2.FONT_HERSHEY_DUPLEX, 0.52 * bl_s, p_col, 1, cv2.LINE_AA
         )
 
     # Compact 2-row all-player shot tally (4 columns: SRV CLR LFT DRP / DRV SMH NET)
     for idx_t, stype in enumerate(ALL_SHOT_TYPES):
         row = idx_t // 4
         col = idx_t % 4
-        tx = bl_x0 + int((16 + col * 74) * s)
-        ty = bl_y0 + int((88 + row * 22) * s)
+        tx = bl_x0 + int((16 + col * 74) * bl_s)
+        ty = bl_y0 + int((88 + row * 22) * bl_s)
         cnt = shot_type_counts.get(stype, 0)
         code = SHOT_SHORT_CODE[stype]
         t_col = HUD_TEXT_WHITE if cnt > 0 else HUD_TEXT_MUTED
         cv2.putText(
             frame, f"{code} {cnt}",
             (tx, ty),
-            cv2.FONT_HERSHEY_DUPLEX, 0.38 * s, t_col, 1, cv2.LINE_AA
+            cv2.FONT_HERSHEY_DUPLEX, 0.38 * bl_s, t_col, 1, cv2.LINE_AA
         )
 
-    # 6. Bottom-Right: Enlarged 2D Court Map (4 colored player dots + minimal white shuttle dot)
-    map_h = max(270, int(round(h * 0.35)))
-    map_w = int(round(map_h * (COURT_WIDTH_M / COURT_LENGTH_M)))
-    pad_m = int(round(10 * s))
-    box_x0 = w - m - map_w - pad_m * 2
-    box_y0 = h - m - map_h - pad_m * 2
+    # 6. Bottom-Right: Compact 2D Court Map (4 labeled player dots + straight-path white shuttle dot)
     _draw_glass_card(frame, box_x0, box_y0, w - m, h - m, alpha=0.62, radius=rad)
 
     mx0, my0 = box_x0 + pad_m, box_y0 + pad_m
@@ -3801,20 +4204,32 @@ def draw_hud(
         else:
             cv2.line(frame, p1, p2, HUD_COURT_LINE, 1, cv2.LINE_AA)
 
-    # 4 distinct colored player dots on the 2D court map
-    dot_r = max(6, int(round(5.8 * s)))
+    # 4 distinct colored & numbered player dots on the 2D court map
+    dot_r = max(7, int(round(6.8 * s)))
+    id_scale = max(0.28, 0.30 * s)
     for label in sorted(player_positions_m.keys()):
         is_obs = True if player_observed is None else player_observed.get(label, True)
         cx_m, cy_m = player_positions_m[label]
         p_dot = _to_map(cx_m, cy_m)
         col = PLAYER_COLORS.get(label, HUD_TEXT_WHITE)
+        p_digit = label[-1] if label else "?"
         if is_obs:
             cv2.circle(frame, p_dot, dot_r, col, -1, cv2.LINE_AA)
             cv2.circle(frame, p_dot, dot_r, (255, 255, 255), 1, cv2.LINE_AA)
+            (dw, dh), _ = cv2.getTextSize(p_digit, cv2.FONT_HERSHEY_DUPLEX, id_scale, 1)
+            cv2.putText(
+                frame, p_digit, (p_dot[0] - dw // 2, p_dot[1] + dh // 2),
+                cv2.FONT_HERSHEY_DUPLEX, id_scale, (15, 20, 24), 1, cv2.LINE_AA
+            )
         else:
             cv2.circle(frame, p_dot, dot_r, col, max(2, int(round(1.5 * s))), cv2.LINE_AA)
+            (dw, dh), _ = cv2.getTextSize(p_digit, cv2.FONT_HERSHEY_DUPLEX, id_scale, 1)
+            cv2.putText(
+                frame, p_digit, (p_dot[0] - dw // 2, p_dot[1] + dh // 2),
+                cv2.FONT_HERSHEY_DUPLEX, id_scale, col, 1, cv2.LINE_AA
+            )
 
-    # Minimal moving white shuttlecock dot + short fading white trail on the 2D court map
+    # Minimal moving white shuttlecock dot + short fading straight white trail on the 2D court map
     if minimap_shuttle_trail:
         mt_len = len(minimap_shuttle_trail)
         if mt_len >= 2:
@@ -3880,8 +4295,67 @@ def compute_normalized_dimensions(
     return (_to_even(disp_w), _to_even(disp_h), scaled)
 
 
+_STANDARD_CFR_RATES: Tuple[Tuple[float, str], ...] = (
+    (24000.0 / 1001.0, "24000/1001"),
+    (24.0, "24"),
+    (25.0, "25"),
+    (30000.0 / 1001.0, "30000/1001"),
+    (30.0, "30"),
+    (48.0, "48"),
+    (50.0, "50"),
+    (60000.0 / 1001.0, "60000/1001"),
+    (60.0, "60"),
+    (100.0, "100"),
+    (120000.0 / 1001.0, "120000/1001"),
+    (120.0, "120"),
+    (240.0, "240"),
+)
+
+
+def _parse_ffprobe_rate(rate_str: Optional[str]) -> float:
+    """Parse an ffprobe rational frame rate like '11079/200' or '60/1'."""
+    if not rate_str:
+        return 0.0
+    try:
+        if "/" in rate_str:
+            num_s, den_s = rate_str.split("/", 1)
+            num, den = float(num_s), float(den_s)
+            if den > 0.0 and num > 0.0:
+                val = num / den
+                return val if math.isfinite(val) else 0.0
+            return 0.0
+        val = float(rate_str)
+        return val if (math.isfinite(val) and val > 0.0) else 0.0
+    except Exception:
+        return 0.0
+
+
+def _is_standard_cfr_rate(fps_val: float) -> bool:
+    if fps_val <= 0.0 or not math.isfinite(fps_val):
+        return False
+    return any(abs(fps_val - std) / std <= 0.005 for std, _ in _STANDARD_CFR_RATES)
+
+
+def _select_cfr_fps(avg_fps: float, r_fps: float = 0.0) -> Tuple[float, str]:
+    """Choose a clean standard constant frame rate and FFmpeg -r string."""
+    ref = avg_fps if avg_fps > 0.0 else r_fps
+    if ref <= 0.0 or not math.isfinite(ref):
+        return (30.0, "30")
+    for std, std_str in _STANDARD_CFR_RATES:
+        if abs(ref - std) / std <= 0.005:
+            return (std, std_str)
+    if ref <= 36.0:
+        return (30.0, "30")
+    if ref <= 72.0:
+        return (60.0, "60")
+    if ref <= 144.0:
+        return (120.0, "120")
+    rounded = max(24, int(round(ref)))
+    return (float(rounded), str(rounded))
+
+
 def probe_video_stream(video_path: Path) -> Optional[Dict]:
-    """Probe container, codec, pixel format, HDR transfer, rotation, bitrate, and audio via ffprobe."""
+    """Probe container, codec, pixel format, HDR transfer, rotation, VFR, A/V offset, and bitrate via ffprobe."""
     try:
         proc = subprocess.run(
             [
@@ -3906,6 +4380,7 @@ def probe_video_stream(video_path: Path) -> Optional[Dict]:
         vstream = next((s for s in streams if s.get("codec_type") == "video"), None)
         if not vstream:
             return None
+        astream = next((s for s in streams if s.get("codec_type") == "audio"), None)
 
         coded_w = int(vstream.get("width") or 0)
         coded_h = int(vstream.get("height") or 0)
@@ -3938,6 +4413,76 @@ def probe_video_stream(video_path: Path) -> Optional[Dict]:
         if bit_rate <= 0 and duration > 0.0 and video_path.exists():
             bit_rate = int((video_path.stat().st_size * 8) / duration)
 
+        r_fps = _parse_ffprobe_rate(vstream.get("r_frame_rate"))
+        avg_fps = _parse_ffprobe_rate(vstream.get("avg_frame_rate"))
+        if avg_fps <= 0.0:
+            avg_fps = r_fps
+        if r_fps <= 0.0:
+            r_fps = avg_fps
+
+        try:
+            v_start_time = float(vstream.get("start_time") or 0.0)
+        except Exception:
+            v_start_time = 0.0
+        try:
+            a_start_time = float(astream.get("start_time") or 0.0) if astream else 0.0
+        except Exception:
+            a_start_time = 0.0
+
+        is_vfr = False
+        if r_fps > 0.0 and avg_fps > 0.0 and abs(r_fps - avg_fps) / max(avg_fps, 1.0) > 0.01:
+            is_vfr = True
+        elif avg_fps > 0.0 and not _is_standard_cfr_rate(avg_fps):
+            is_vfr = True
+        else:
+            # Lightweight PTS jitter check over first 3s when header rates appear standard
+            try:
+                pkt_proc = subprocess.run(
+                    [
+                        "ffprobe",
+                        "-v",
+                        "quiet",
+                        "-select_streams",
+                        "v:0",
+                        "-read_intervals",
+                        "%+3",
+                        "-show_entries",
+                        "packet=pts_time",
+                        "-of",
+                        "json",
+                        str(video_path),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=8,
+                )
+                if pkt_proc.returncode == 0 and pkt_proc.stdout:
+                    pkts = json.loads(pkt_proc.stdout).get("packets") or []
+                    pts_vals = sorted(
+                        float(p["pts_time"])
+                        for p in pkts
+                        if p.get("pts_time") is not None
+                    )
+                    if len(pts_vals) >= 12:
+                        deltas = np.diff(np.array(pts_vals, dtype=np.float64))
+                        deltas = deltas[deltas > 1e-4]
+                        if len(deltas) >= 8:
+                            med_dt = float(np.median(deltas))
+                            if med_dt > 0.0 and (float(np.std(deltas)) / med_dt) > 0.08:
+                                is_vfr = True
+            except Exception:
+                pass
+
+        has_audio = astream is not None
+        has_av_offset = bool(
+            has_audio
+            and (
+                abs(v_start_time - a_start_time) > 0.025
+                or abs(v_start_time) > 0.05
+                or abs(a_start_time) > 0.05
+            )
+        )
+
         return {
             "codec_name": (vstream.get("codec_name") or "").lower(),
             "pix_fmt": (vstream.get("pix_fmt") or "").lower(),
@@ -3949,14 +4494,20 @@ def probe_video_stream(video_path: Path) -> Optional[Dict]:
             "rotation": rot_deg,
             "duration": duration,
             "bit_rate": bit_rate,
-            "has_audio": any(s.get("codec_type") == "audio" for s in streams),
+            "has_audio": has_audio,
+            "r_fps": r_fps,
+            "avg_fps": avg_fps,
+            "is_vfr": is_vfr,
+            "v_start_time": v_start_time,
+            "a_start_time": a_start_time,
+            "has_av_offset": has_av_offset,
         }
     except Exception:
         return None
 
 
 def needs_worker_normalization(meta: Dict, file_suffix: str) -> Tuple[bool, List[str]]:
-    """Return (needs_norm, reasons) for skipping already-compact <=1080p 8-bit H.264 MP4 inputs."""
+    """Return (needs_norm, reasons) for skipping already-compact <=1080p 8-bit CFR H.264 MP4 inputs."""
     reasons: List[str] = []
     if file_suffix.lower() != ".mp4":
         reasons.append("container")
@@ -3968,6 +4519,10 @@ def needs_worker_normalization(meta: Dict, file_suffix: str) -> Tuple[bool, List
         reasons.append("hdr")
     if int(meta.get("rotation", 0) or 0) != 0:
         reasons.append("rotation")
+    if bool(meta.get("is_vfr", False)):
+        reasons.append("vfr")
+    if bool(meta.get("has_av_offset", False)):
+        reasons.append("av_offset")
 
     disp_w = int(meta.get("disp_w", 0) or 0)
     disp_h = int(meta.get("disp_h", 0) or 0)
@@ -3986,8 +4541,8 @@ def normalize_input_video_if_needed(
     progress_callback: Optional[Callable[[int, str], None]] = None,
 ) -> Tuple[Path, Optional[Path]]:
     """
-    Normalize non-MP4 / >1080p / non-H.264 / 10-bit HDR / rotated / high-bitrate videos
-    to max-1080p 8-bit yuv420p H.264 MP4 + AAC while preserving native FPS.
+    Normalize non-MP4 / >1080p / non-H.264 / 10-bit HDR / rotated / VFR / A-V offset /
+    high-bitrate videos to max-1080p 8-bit yuv420p CFR H.264 MP4 + synced AAC.
     Returns (path_to_use, temp_file_to_cleanup_or_None).
     """
     meta = probe_video_stream(input_path)
@@ -3999,11 +4554,15 @@ def normalize_input_video_if_needed(
         return (input_path, None)
 
     if progress_callback is not None:
-        progress_callback(10, "Normalizing & compressing input video")
+        progress_callback(10, "Normalizing & syncing video/audio")
 
     disp_w = int(meta.get("disp_w", 0) or 0)
     disp_h = int(meta.get("disp_h", 0) or 0)
     tw, th, scaled = compute_normalized_dimensions(disp_w, disp_h)
+    target_fps, target_fps_str = _select_cfr_fps(
+        float(meta.get("avg_fps", 0.0) or 0.0),
+        float(meta.get("r_fps", 0.0) or 0.0),
+    )
 
     work_dir.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix="feiq_norm_", suffix=".mp4", dir=str(work_dir))
@@ -4019,10 +4578,18 @@ def normalize_input_video_if_needed(
     base_cmd = [
         "ffmpeg",
         "-y",
+        "-fflags",
+        "+genpts",
         "-i",
         str(input_path),
         "-vf",
         vf_str,
+        "-fps_mode",
+        "cfr",
+        "-r",
+        target_fps_str,
+        "-avoid_negative_ts",
+        "make_zero",
         "-c:v",
         "libx264",
         "-preset",
@@ -4038,7 +4605,21 @@ def normalize_input_video_if_needed(
     try:
         if meta.get("has_audio"):
             proc = subprocess.run(
-                base_cmd + ["-map", "0:v:0", "-map", "0:a:0?", "-c:a", "aac", "-b:a", "160k", str(norm_path)],
+                base_cmd
+                + [
+                    "-map",
+                    "0:v:0",
+                    "-map",
+                    "0:a:0?",
+                    "-af",
+                    "aresample=async=1:first_pts=0",
+                    "-c:a",
+                    "aac",
+                    "-b:a",
+                    "160k",
+                    "-shortest",
+                    str(norm_path),
+                ],
                 capture_output=True,
                 text=True,
             )
@@ -4060,7 +4641,7 @@ def normalize_input_video_if_needed(
             out_mb = norm_path.stat().st_size / (1024 * 1024)
             print(
                 f"[FeatherIQ] Normalized input ({', '.join(reasons)}): "
-                f"{in_mb:.1f} MB -> {out_mb:.1f} MB ({tw}x{th})"
+                f"{in_mb:.1f} MB -> {out_mb:.1f} MB ({tw}x{th} @ {target_fps:.2f} fps CFR)"
             )
             return (norm_path, norm_path)
 
@@ -4085,6 +4666,7 @@ def analyze_video(
     model_weights: Optional[str] = None,
     use_tracknet: bool = True,
     progress_callback: Optional[Callable[[int, str], None]] = None,
+    player_anchors: Optional[Dict[str, Dict]] = None,
 ) -> Dict:
     """Run the full 2-pass Vision AI pipeline and return structured metrics + shots."""
     def _report(pct: int, stage: str) -> None:
@@ -4096,7 +4678,10 @@ def analyze_video(
     )
 
     try:
-        _report(14, "Initializing court calibration & AI models")
+        if temp_norm_path is None:
+            _report(10, "Initializing court calibration & AI models")
+        else:
+            _report(12, "Initializing court calibration & AI models")
         cap = cv2.VideoCapture(str(work_input_path))
         if not cap.isOpened():
             raise RuntimeError(f"Could not open video: {work_input_path}")
@@ -4105,6 +4690,14 @@ def analyze_video(
         width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
         height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
         cap.release()
+        work_meta = probe_video_stream(work_input_path)
+        if work_meta is not None:
+            _, out_fps_str = _select_cfr_fps(
+                float(work_meta.get("avg_fps", fps) or fps),
+                float(work_meta.get("r_fps", fps) or fps),
+            )
+        else:
+            _, out_fps_str = _select_cfr_fps(float(fps), float(fps))
 
         speed_confidence = classify_fps_confidence(fps)
         _, cal_dst = _resolve_calibration_points(
@@ -4165,7 +4758,7 @@ def analyze_video(
             airspace_polygon=airspace_poly,
             max_floor_y_px=max_floor_y_px,
             progress_callback=lambda frac: _report(
-                12 + int(round((shuttle_end_pct - 12) * frac)),
+                14 + int(round((shuttle_end_pct - 14) * frac)),
                 f"Tracking shuttlecock ({shuttle_engine_name})",
             ),
         )
@@ -4204,6 +4797,7 @@ def analyze_video(
                 34 + int(round(24 * frac)),
                 "Tracking players & footwork",
             ),
+            player_anchors=player_anchors,
         )
         total_frames = len(frame_players)
 
@@ -4295,150 +4889,211 @@ def analyze_video(
             rally_active_sec = 0.0
         dead_time_sec = round(max(0.0, (total_frames / max(fps, 1.0)) - rally_active_sec), 1)
 
-        # Pass 2: Render glassmorphic HUD overlays and encode H.264 MP4
-        _report(64, "Rendering analytics HUD overlay")
+        # Pass 2: Render glassmorphic HUD overlays directly into synced FFmpeg H.264/AAC pipe
+        _report(64, "Rendering analytics HUD overlay & encoding MP4")
         print(
             f"[FeatherIQ] Pass 2: Rendering HUD ({len(shots)} shots, players={players_tracked})..."
         )
         output_path.parent.mkdir(parents=True, exist_ok=True)
-        raw_out = output_path.with_suffix(".raw.mp4")
-        writer = cv2.VideoWriter(
-            str(raw_out), cv2.VideoWriter_fourcc(*"mp4v"), fps, (width, height)
-        )
+        src_has_audio = has_audio_track(work_input_path)
 
-        cap = cv2.VideoCapture(str(work_input_path))
-        trail: List[Tuple[float, float]] = []
-        trail_arc_id = 0
-        minimap_trail: List[Tuple[float, float]] = []
-        shot_ptr = 0
-        active_shot: Optional[ShotEvent] = None
-        active_shot_count = 0
-        running_type_counts: Dict[str, int] = {t: 0 for t in ALL_SHOT_TYPES}
-
-        max_trail_step = 0.11 * width
-        frame_idx = 0
-        while True:
-            ret, frame = cap.read()
-            if not ret:
-                break
-
-            hit_just_happened = False
-            while shot_ptr < len(shots) and shots[shot_ptr].hit_frame <= frame_idx:
-                active_shot = shots[shot_ptr]
-                active_shot_count = shot_ptr + 1
-                running_type_counts[active_shot.shot_type] = (
-                    running_type_counts.get(active_shot.shot_type, 0) + 1
+        def _render_pass_to_ffmpeg(with_audio: bool) -> Tuple[bool, str]:
+            cmd = [
+                "ffmpeg",
+                "-y",
+                "-loglevel",
+                "warning",
+                "-nostats",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "bgr24",
+                "-s",
+                f"{width}x{height}",
+                "-framerate",
+                out_fps_str,
+                "-i",
+                "pipe:0",
+            ]
+            if with_audio:
+                cmd.extend(["-i", str(work_input_path)])
+            cmd.extend(["-map", "0:v:0"])
+            if with_audio:
+                cmd.extend(["-map", "1:a:0?"])
+            cmd.extend(
+                [
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "fast",
+                    "-crf",
+                    "23",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-fps_mode",
+                    "cfr",
+                ]
+            )
+            if with_audio:
+                cmd.extend(
+                    [
+                        "-c:a",
+                        "aac",
+                        "-b:a",
+                        "160k",
+                        "-af",
+                        "aresample=async=1:first_pts=0",
+                        "-shortest",
+                    ]
                 )
-                shot_ptr += 1
-                hit_just_happened = True
-
-            # Reset trail across gaps, arc changes, or hits so it NEVER draws false lines/hooks
-            s_pt = ballistic_pts[frame_idx] if frame_idx < len(ballistic_pts) else None
-            cur_arc_id = arc_ids[frame_idx] if frame_idx < len(arc_ids) else 0
-            if s_pt is None or cur_arc_id == 0:
-                trail.clear()
-                trail_arc_id = 0
             else:
-                if (
-                    hit_just_happened
-                    or cur_arc_id != trail_arc_id
-                    or (
-                        trail
-                        and math.hypot(s_pt[0] - trail[-1][0], s_pt[1] - trail[-1][1]) > max_trail_step
+                cmd.extend(["-an"])
+            cmd.extend(["-movflags", "+faststart", str(output_path)])
+
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+            )
+            stderr_chunks: List[bytes] = []
+
+            def _drain_stderr() -> None:
+                if proc.stderr is None:
+                    return
+                try:
+                    while True:
+                        chunk = proc.stderr.read(4096)
+                        if not chunk:
+                            break
+                        stderr_chunks.append(chunk)
+                except Exception:
+                    pass
+
+            err_thread = threading.Thread(target=_drain_stderr, daemon=True)
+            err_thread.start()
+
+            cap_p2 = cv2.VideoCapture(str(work_input_path))
+            trail: List[Tuple[float, float]] = []
+            trail_arc_id = 0
+            minimap_trail: List[Tuple[float, float]] = []
+            shot_ptr = 0
+            active_shot: Optional[ShotEvent] = None
+            active_shot_count = 0
+            running_type_counts: Dict[str, int] = {t: 0 for t in ALL_SHOT_TYPES}
+
+            max_trail_step = 0.11 * width
+            frame_idx = 0
+            pipe_broken = False
+            try:
+                while True:
+                    ret, frame = cap_p2.read()
+                    if not ret:
+                        break
+
+                    hit_just_happened = False
+                    while shot_ptr < len(shots) and shots[shot_ptr].hit_frame <= frame_idx:
+                        active_shot = shots[shot_ptr]
+                        active_shot_count = shot_ptr + 1
+                        running_type_counts[active_shot.shot_type] = (
+                            running_type_counts.get(active_shot.shot_type, 0) + 1
+                        )
+                        shot_ptr += 1
+                        hit_just_happened = True
+
+                    # Reset trail across gaps, arc changes, or hits so it NEVER draws false lines/hooks
+                    s_pt = ballistic_pts[frame_idx] if frame_idx < len(ballistic_pts) else None
+                    cur_arc_id = arc_ids[frame_idx] if frame_idx < len(arc_ids) else 0
+                    if s_pt is None or cur_arc_id == 0:
+                        trail.clear()
+                        trail_arc_id = 0
+                    else:
+                        if (
+                            hit_just_happened
+                            or cur_arc_id != trail_arc_id
+                            or (
+                                trail
+                                and math.hypot(s_pt[0] - trail[-1][0], s_pt[1] - trail[-1][1]) > max_trail_step
+                            )
+                        ):
+                            trail.clear()
+                            trail_arc_id = cur_arc_id
+                        trail.append(s_pt)
+                        if len(trail) > 7:
+                            trail.pop(0)
+
+                    m_pt = minimap_shuttle_pts[frame_idx] if frame_idx < len(minimap_shuttle_pts) else None
+                    if m_pt is None:
+                        minimap_trail.clear()
+                    else:
+                        if hit_just_happened:
+                            minimap_trail = [m_pt]
+                        else:
+                            minimap_trail.append(m_pt)
+                            if len(minimap_trail) > 6:
+                                minimap_trail.pop(0)
+
+                    p_data = frame_players[frame_idx] if frame_idx < len(frame_players) else {}
+                    p_px = {lbl: d["foot_px"] for lbl, d in p_data.items()}
+                    p_m = {lbl: d["court_m"] for lbl, d in p_data.items()}
+                    p_obs = {lbl: bool(d.get("observed", True)) for lbl, d in p_data.items()}
+                    p_heads = {lbl: d["head_px"] for lbl, d in p_data.items() if "head_px" in d}
+
+                    annotated = draw_hud(
+                        frame,
+                        H_inv,
+                        p_px,
+                        p_m,
+                        running_type_counts,
+                        trail,
+                        minimap_trail,
+                        active_shot,
+                        active_shot_count,
+                        speed_confidence,
+                        player_observed=p_obs,
+                        player_heads_px=p_heads,
                     )
-                ):
-                    trail.clear()
-                    trail_arc_id = cur_arc_id
-                trail.append(s_pt)
-                if len(trail) > 7:
-                    trail.pop(0)
+                    if proc.stdin is not None:
+                        try:
+                            proc.stdin.write(annotated.tobytes())
+                        except BrokenPipeError:
+                            pipe_broken = True
+                            break
+                    frame_idx += 1
+                    if total_frames > 0 and frame_idx % 15 == 0:
+                        _report(
+                            64 + int(round(19 * min(1.0, float(frame_idx) / float(total_frames)))),
+                            "Rendering analytics HUD overlay & encoding MP4",
+                        )
+            finally:
+                cap_p2.release()
+                if proc.stdin is not None:
+                    try:
+                        proc.stdin.close()
+                    except Exception:
+                        pass
 
-            m_pt = minimap_shuttle_pts[frame_idx] if frame_idx < len(minimap_shuttle_pts) else None
-            if m_pt is None:
-                minimap_trail.clear()
-            else:
-                if hit_just_happened:
-                    minimap_trail = [m_pt]
-                else:
-                    minimap_trail.append(m_pt)
-                    if len(minimap_trail) > 6:
-                        minimap_trail.pop(0)
+            proc.wait()
+            err_thread.join(timeout=2.0)
+            if proc.stderr is not None:
+                try:
+                    proc.stderr.close()
+                except Exception:
+                    pass
+            stderr_txt = b"".join(stderr_chunks).decode("utf-8", errors="replace")
+            ok = (not pipe_broken) and proc.returncode == 0 and output_path.exists() and output_path.stat().st_size > 0
+            return ok, stderr_txt
 
-            p_data = frame_players[frame_idx] if frame_idx < len(frame_players) else {}
-            p_px = {lbl: d["foot_px"] for lbl, d in p_data.items()}
-            p_m = {lbl: d["court_m"] for lbl, d in p_data.items()}
-            p_obs = {lbl: bool(d.get("observed", True)) for lbl, d in p_data.items()}
-
-            annotated = draw_hud(
-                frame,
-                H_inv,
-                p_px,
-                p_m,
-                running_type_counts,
-                trail,
-                minimap_trail,
-                active_shot,
-                active_shot_count,
-                speed_confidence,
-                player_observed=p_obs,
+        ok_render, err_txt = _render_pass_to_ffmpeg(src_has_audio)
+        if not ok_render and src_has_audio:
+            print(
+                "[FeatherIQ] Audio muxing failed; falling back to video-only export: "
+                + err_txt[-500:]
             )
-            writer.write(annotated)
-            frame_idx += 1
-            if total_frames > 0 and frame_idx % 15 == 0:
-                _report(
-                    64 + int(round(16 * min(1.0, float(frame_idx) / float(total_frames)))),
-                    "Rendering analytics HUD overlay",
-                )
+            ok_render, err_txt = _render_pass_to_ffmpeg(False)
+        if not ok_render:
+            raise RuntimeError(f"FFmpeg video export failed: {err_txt[-500:]}")
 
-        cap.release()
-        writer.release()
-        _report(80, "Encoding annotated MP4 video")
-
-        def _run_video_only_ffmpeg() -> None:
-            vid_proc = subprocess.run(
-                [
-                    "ffmpeg", "-y", "-i", str(raw_out),
-                    "-map", "0:v:0", "-an",
-                    "-c:v", "libx264", "-preset", "fast", "-crf", "23",
-                    "-pix_fmt", "yuv420p", "-movflags", "+faststart",
-                    str(output_path),
-                ],
-                capture_output=True,
-                text=True,
-            )
-            if vid_proc.returncode != 0:
-                raise RuntimeError(
-                    f"FFmpeg video export failed: {(vid_proc.stderr or '')[-500:]}"
-                )
-
-        if has_audio_track(work_input_path):
-            mux_proc = subprocess.run(
-                [
-                    "ffmpeg", "-y",
-                    "-i", str(raw_out),
-                    "-i", str(work_input_path),
-                    "-map", "0:v:0",
-                    "-map", "1:a:0?",
-                    "-c:v", "libx264", "-preset", "fast", "-crf", "23",
-                    "-pix_fmt", "yuv420p",
-                    "-c:a", "aac", "-b:a", "160k",
-                    "-shortest",
-                    "-movflags", "+faststart",
-                    str(output_path),
-                ],
-                capture_output=True,
-                text=True,
-            )
-            if mux_proc.returncode != 0:
-                print(
-                    "[FeatherIQ] Audio muxing failed; falling back to video-only export: "
-                    + (mux_proc.stderr or "")[-500:]
-                )
-                _run_video_only_ffmpeg()
-        else:
-            _run_video_only_ffmpeg()
-
-        raw_out.unlink(missing_ok=True)
         _report(85, "Video analysis complete")
 
         summary = {

@@ -38,6 +38,7 @@ from pipeline import (
     _is_valid_far_court_detection,
     _detect_corridor_motion_peak,
     _resolve_calibration_points,
+    _select_cfr_fps,
     analyze_video,
     build_ballistic_arcs,
     build_court_airspace_polygon,
@@ -46,14 +47,19 @@ from pipeline import (
     build_shot_events,
     calibrate_camera_pinhole,
     compute_doubles_formation_stats,
+    compute_minimap_shuttle_positions,
     detect_rally_hits,
     draw_hud,
     has_audio_track,
     invert_homography,
+    needs_worker_normalization,
+    normalize_input_video_if_needed,
     pinhole_ppm_at_y,
+    probe_video_stream,
     project_to_image,
     rescue_blurred_shuttle_candidates,
     segment_rally_hits_state_machine,
+    solve_shuttle_launch_physics,
     stitch_court_tracklets,
     validate_homography,
 )
@@ -1912,6 +1918,289 @@ class R6AudioPreservationTests(unittest.TestCase):
             sil_streams = self._probe_streams(sil_out)
             self.assertTrue(any(s.get("codec_type") == "video" for s in sil_streams))
             self.assertFalse(any(s.get("codec_type") == "audio" for s in sil_streams))
+
+    def test_vfr_detection_cfr_normalization_and_audio_sync(self) -> None:
+        self.assertEqual(_select_cfr_fps(55.395, 55.395), (60.0, "60"))
+        self.assertEqual(_select_cfr_fps(29.97, 29.97)[1], "30000/1001")
+        needs_norm, reasons = needs_worker_normalization(
+            {
+                "codec_name": "h264",
+                "pix_fmt": "yuv420p",
+                "color_transfer": "",
+                "rotation": 0,
+                "disp_w": 1080,
+                "disp_h": 1920,
+                "bit_rate": 5_000_000,
+                "is_vfr": True,
+                "has_av_offset": True,
+            },
+            ".mp4",
+        )
+        self.assertTrue(needs_norm)
+        self.assertIn("vfr", reasons)
+        self.assertIn("av_offset", reasons)
+
+        class _DummyPoseModel:
+            def predict(self, *args, **kwargs):
+                return []
+
+        corners = [[0.20, 0.55], [0.80, 0.55], [0.95, 0.92], [0.05, 0.92]]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            vfr_in = tmp / "vfr_input.mp4"
+            cfr_out = tmp / "cfr_synced_output.mp4"
+
+            subprocess.run(
+                [
+                    "ffmpeg", "-y",
+                    "-f", "lavfi", "-i", "testsrc=duration=1.0:size=360x640:rate=11079/200",
+                    "-f", "lavfi", "-i", "sine=frequency=523:duration=1.0",
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                    "-c:a", "aac", "-shortest",
+                    str(vfr_in),
+                ],
+                capture_output=True,
+                check=True,
+            )
+
+            meta_in = probe_video_stream(vfr_in)
+            self.assertIsNotNone(meta_in)
+            assert meta_in is not None
+            self.assertTrue(meta_in["is_vfr"])
+
+            with patch("pipeline.YOLO", return_value=_DummyPoseModel()):
+                analyze_video(
+                    input_path=vfr_in,
+                    output_path=cfr_out,
+                    court_corners=corners,
+                    match_format="doubles",
+                    calibration_preset="full_doubles",
+                    use_tracknet=False,
+                )
+
+            meta_out = probe_video_stream(cfr_out)
+            self.assertIsNotNone(meta_out)
+            assert meta_out is not None
+            self.assertFalse(meta_out["is_vfr"])
+            self.assertAlmostEqual(meta_out["avg_fps"], 60.0, delta=0.5)
+
+            streams = self._probe_streams(cfr_out)
+            v_s = next(s for s in streams if s.get("codec_type") == "video")
+            a_s = next(s for s in streams if s.get("codec_type") == "audio")
+            v_dur = float(v_s["duration"])
+            a_dur = float(a_s["duration"])
+            self.assertLess(abs(v_dur - a_dur), 0.08)
+
+
+class PortraitAnchorsPhysicsAndMinimapTests(unittest.TestCase):
+    def _portrait_homography(self) -> Tuple[np.ndarray, np.ndarray]:
+        corners = [[0.32, 0.56], [0.68, 0.56], [0.95, 0.90], [0.05, 0.90]]
+        H = build_homography(corners, 1080, 1920, calibration_preset="full_doubles")
+        H_inv = invert_homography(H, calibration_preset="full_doubles")
+        return H, H_inv
+
+    def test_portrait_1080x1920_near_and_far_player_gates(self) -> None:
+        H, H_inv = self._portrait_homography()
+        f_px, z_far_m = calibrate_camera_pinhole(H_inv, 1080)
+        self.assertGreater(f_px, 450.0)
+        self.assertGreaterEqual(z_far_m, 13.8)
+
+        nx0, ny0, nx1, ny1 = build_player_crop_bbox(H_inv, 1080, 1920)
+        self.assertGreater(ny0, int(0.18 * 1920))
+        self.assertGreater(nx1 - nx0, 400)
+
+        far_l = project_to_image(H_inv, 0.0, 0.0) or (345.0, 1075.0)
+        far_r = project_to_image(H_inv, 6.1, 0.0) or (735.0, 1075.0)
+        net_l = project_to_image(H_inv, 0.0, 6.7) or (260.0, 1210.0)
+        net_r = project_to_image(H_inv, 6.1, 6.7) or (820.0, 1210.0)
+        far_floor_y = 0.5 * (far_l[1] + far_r[1])
+        net_floor_y = 0.5 * (net_l[1] + net_r[1])
+
+        # Far player foot projected at (2.8, 2.2) with portrait height ~0.048 * 1920 = 92 px
+        p_far = project_to_image(H_inv, 2.8, 2.2)
+        self.assertIsNotNone(p_far)
+        assert p_far is not None
+        res_far = _is_valid_far_court_detection(
+            p_far[0],
+            p_far[1],
+            0.048 * 1920,
+            H,
+            f_px,
+            z_far_m,
+            far_floor_y,
+            net_floor_y,
+            1920,
+        )
+        self.assertIsNotNone(res_far)
+
+    def test_bidirectional_player_anchors_identity_lock(self) -> None:
+        H, H_inv = self._portrait_homography()
+        n_frames = 40
+        p1_lab = np.array([50.0, 10.0, -30.0], dtype=np.float32)
+        p2_lab = np.array([85.0, 0.0, 5.0], dtype=np.float32)
+
+        def _mk(fx: float, fy: float, mx: float, my: float, lab: np.ndarray) -> Dict:
+            return {
+                "foot_px": (int(round(fx)), int(round(fy))),
+                "foot_xy": (fx, fy),
+                "head_px": (int(round(fx)), int(round(fy - 180.0))),
+                "head_xy": (fx, fy - 180.0),
+                "raw_court_m": (mx, my),
+                "court_m": (mx, my),
+                "box_h": 180.0,
+                "box_xyxy": (fx - 35.0, fy - 180.0, fx + 35.0, fy),
+                "conf": 0.9,
+                "racket_pts_px": [(fx, fy - 110.0)],
+                "racket_box_px": (fx - 40.0, fy - 180.0, fx + 40.0, fy),
+                "torso_hist": lab,
+            }
+
+        # Notice at frame 0, P1 is on the RIGHT (4.5m) and P2 is on the LEFT (1.5m),
+        # while at anchor frame 30 (1.0s @ 30fps) P1 is on the LEFT (1.6m) and P2 is on the RIGHT (4.5m).
+        trk_p1 = []
+        trk_p2 = []
+        for f in range(n_frames):
+            u = f / float(n_frames - 1)
+            mx1 = 4.5 - 2.9 * u
+            mx2 = 1.5 + 3.0 * u
+            fx1 = 800.0 - 520.0 * u
+            fx2 = 280.0 + 520.0 * u
+            trk_p1.append((f, _mk(fx1, 1450.0, mx1, 10.2, p1_lab)))
+            trk_p2.append((f, _mk(fx2, 1460.0, mx2, 10.3, p2_lab)))
+
+        anchors = {
+            "seekSec": 30.0 / 30.0,
+            "players": {
+                "P1": {"courtM": [1.6, 10.2], "torsoLab": p1_lab.tolist()},
+                "P2": {"courtM": [4.5, 10.3], "torsoLab": p2_lab.tolist()},
+            },
+        }
+        frames, _ = _assign_zone_slots(
+            [trk_p1, trk_p2],
+            ["P1", "P2"],
+            n_frames,
+            min_travel_px=20.0,
+            default_positions_m={"P1": (1.6, 10.4), "P2": (4.5, 10.4)},
+            H_inv=H_inv,
+            max_interp_gap=10,
+            min_std_px=5.0,
+            fps=30.0,
+            player_anchors=anchors,
+        )
+        # Forward at frame 30 and backward at frame 0 must preserve P1=blue-jersey tracklet
+        self.assertGreater(frames[0]["P1"]["court_m"][0], 3.5)
+        self.assertLess(frames[0]["P2"]["court_m"][0], 2.5)
+        self.assertLess(frames[30]["P1"]["court_m"][0], 2.8)
+        self.assertGreater(frames[30]["P2"]["court_m"][0], 3.3)
+        self.assertIn("head_px", frames[0]["P1"])
+
+    def test_aerodynamic_shuttle_speed_and_portrait_shot_taxonomy(self) -> None:
+        v_smash, _, _ = solve_shuttle_launch_physics(7.5, 0.22, 2.40, 0.80)
+        v_clear, _, z_apex_clear = solve_shuttle_launch_physics(10.5, 1.25, 2.40, 2.30)
+        v_drop, _, _ = solve_shuttle_launch_physics(6.5, 0.82, 2.40, 0.80)
+        v_net, _, _ = solve_shuttle_launch_physics(2.2, 0.55, 0.90, 0.90)
+
+        self.assertGreater(v_smash * 3.6, 175.0)
+        self.assertLess(v_smash * 3.6, 325.0)
+        self.assertGreater(v_clear * 3.6, 120.0)
+        self.assertGreater(z_apex_clear, 3.8)
+        self.assertGreater(v_drop * 3.6, 50.0)
+        self.assertLess(v_drop * 3.6, 125.0)
+        self.assertGreater(v_net * 3.6, 15.0)
+        self.assertLess(v_net * 3.6, 65.0)
+
+        H, H_inv = self._portrait_homography()
+        fps = 60.0
+
+        def _portrait_shot(
+            start_m: Tuple[float, float],
+            end_m: Tuple[float, float],
+            dt_frames: int,
+            arc: FlightArc,
+            posture: str,
+        ) -> str:
+            n_f = dt_frames + 20
+            pts = [arc.start_xy if f == 10 else (arc.end_xy if f == 10 + dt_frames else None) for f in range(n_f)]
+            lm = (
+                {"shoulder_y": 1220.0, "hip_y": 1310.0, "knee_y": 1380.0, "min_wrist_y": 1170.0, "max_wrist_y": 1230.0, "box_h": 240.0, "has_upper_kpts": 1.0}
+                if posture == "overhead"
+                else {"shoulder_y": 1220.0, "hip_y": 1310.0, "knee_y": 1380.0, "min_wrist_y": 1300.0, "max_wrist_y": 1350.0, "box_h": 240.0, "has_upper_kpts": 1.0}
+            )
+            players = [
+                {
+                    "P1": {"foot_px": (540, 1460), "foot_xy": (540.0, 1460.0), "court_m": start_m, "box_h": 240.0, "pose_landmarks": lm},
+                    "P3": {"foot_px": (540, 1130), "foot_xy": (540.0, 1130.0), "court_m": end_m, "box_h": 95.0},
+                }
+                for _ in range(n_f)
+            ]
+            ev = build_shot_events(
+                [(0, "P3"), (10, "P1"), (10 + dt_frames, "P3")],
+                pts,
+                players,
+                H,
+                H_inv,
+                fps=fps,
+                frame_h=1920,
+                frame_w=1080,
+                arc_by_hit={10: arc},
+            )
+            return ev[1].shot_type
+
+        # Portrait Drop & Net must not collapse into Clear/Lift
+        drop_arc = FlightArc(1, 10, 60, (540.0, 1280.0), (540.0, 1210.0), 0.0, -1.0, 0.0, 2.0, 190.0, 24.0, 0.9)
+        self.assertEqual(_portrait_shot((3.0, 11.5), (3.0, 5.1), 50, drop_arc, "overhead"), "Drop")
+
+        net_arc = FlightArc(2, 10, 42, (540.0, 1230.0), (540.0, 1190.0), 0.0, -1.2, 0.0, 1.0, 95.0, 16.0, 0.9)
+        self.assertEqual(_portrait_shot((3.0, 7.8), (3.0, 5.4), 32, net_arc, "underhand"), "Net")
+
+    def test_minimap_straight_chord_no_jitter_and_portrait_hud(self) -> None:
+        _, H_inv = self._portrait_homography()
+        shot = ShotEvent(
+            shot_number=1,
+            player_label="P1",
+            shot_type="Clear",
+            speed_kmh=142.0,
+            speed_mph=88.2,
+            quality_score=8.4,
+            landing_x_m=4.8,
+            landing_y_m=2.2,
+            timestamp_sec=0.5,
+            hit_frame=0,
+            end_frame=30,
+            start_x_m=1.2,
+            start_y_m=10.8,
+            speed_provenance="arc",
+        )
+        # Wildly jittering pixel-X detections must NOT bend the 2D minimap trajectory
+        noisy_pts = [(100.0 if f % 2 == 0 else 980.0, 1300.0 - f * 8.0) for f in range(31)]
+        m_pts = compute_minimap_shuttle_positions([shot], noisy_pts, H_inv, 31)
+        dx_tot = shot.landing_x_m - shot.start_x_m
+        dy_tot = shot.landing_y_m - shot.start_y_m
+        seg_len = math.hypot(dx_tot, dy_tot)
+        for pt in m_pts:
+            self.assertIsNotNone(pt)
+            assert pt is not None
+            cross = abs((pt[0] - shot.start_x_m) * dy_tot - (pt[1] - shot.start_y_m) * dx_tot)
+            perp_err = cross / seg_len
+            self.assertLess(perp_err, 1e-6)
+
+        portrait = np.zeros((1920, 1080, 3), dtype=np.uint8)
+        rendered = draw_hud(
+            portrait,
+            H_inv,
+            {"P1": (360, 1480), "P2": (720, 1470), "P3": (430, 1140), "P4": (650, 1145)},
+            {"P1": (1.6, 10.4), "P2": (4.5, 10.4), "P3": (1.8, 3.0), "P4": (4.4, 3.0)},
+            {"Clear": 1},
+            [(540.0, 1100.0), (560.0, 980.0)],
+            [(2.4, 7.6), (3.0, 6.2)],
+            shot,
+            1,
+            "medium",
+            player_observed={"P1": True, "P2": True, "P3": True, "P4": False},
+            player_heads_px={"P1": (360, 1210), "P2": (720, 1200), "P3": (430, 1045), "P4": (650, 1050)},
+        )
+        self.assertEqual(rendered.shape, (1920, 1080, 3))
+        self.assertGreater(int(np.sum(rendered)), 0)
 
 
 if __name__ == "__main__":
