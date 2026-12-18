@@ -16,7 +16,9 @@ import {
 } from "lucide-react";
 import {
   MAX_CLIP_UPLOAD_BYTES,
+  MAX_FULL_VIDEO_DURATION_SEC,
   RallyClip,
+  VideoProbeInfo,
   formatFileSize,
   formatTimestamp,
 } from "@/lib/videoTrimmer";
@@ -29,6 +31,9 @@ interface VideoRallyEditorProps {
   onModeChange: (mode: EditorMode) => void;
   clips: RallyClip[];
   onClipsChange: (clips: RallyClip[]) => void;
+  videoProbe?: VideoProbeInfo | null;
+  probing?: boolean;
+  onDurationDetected?: (durationSec: number) => void;
   disabled?: boolean;
 }
 
@@ -50,6 +55,9 @@ export default function VideoRallyEditor({
   onModeChange,
   clips,
   onClipsChange,
+  videoProbe = null,
+  probing = false,
+  onDurationDetected,
   disabled = false,
 }: VideoRallyEditorProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -61,7 +69,37 @@ export default function VideoRallyEditor({
   const [draftEnd, setDraftEnd] = useState<number | null>(null);
   const [previewClipId, setPreviewClipId] = useState<string | null>(null);
 
-  const canUseFullVideo = videoFile.size <= MAX_CLIP_UPLOAD_BYTES;
+  const effectiveDurationSec = durationSec > 0 ? durationSec : (videoProbe?.durationSec ?? 0);
+  const exceedsFullDuration = effectiveDurationSec > MAX_FULL_VIDEO_DURATION_SEC;
+  const canUseFullVideo = !exceedsFullDuration;
+
+  const sourceResLabel =
+    videoProbe && videoProbe.displayWidth > 0 && videoProbe.displayHeight > 0
+      ? Math.max(videoProbe.displayWidth, videoProbe.displayHeight) >= 3500
+        ? "4K"
+        : `${Math.min(videoProbe.displayWidth, videoProbe.displayHeight)}p`
+      : null;
+
+  const targetResLabel =
+    videoProbe && videoProbe.targetWidth > 0 && videoProbe.targetHeight > 0
+      ? `${Math.min(videoProbe.targetWidth, videoProbe.targetHeight)}p`
+      : "1080p";
+
+  const sourceSummary = videoProbe
+    ? [
+        sourceResLabel,
+        videoProbe.fps ? `${Math.round(videoProbe.fps)}fps` : null,
+        videoProbe.formatName,
+        formatFileSize(videoFile.size),
+      ]
+        .filter(Boolean)
+        .join(" · ")
+    : formatFileSize(videoFile.size);
+
+  const estimatedSizeText =
+    videoProbe?.estimatedOutputBytes && videoProbe.estimatedOutputBytes > 0
+      ? ` (~${formatFileSize(videoProbe.estimatedOutputBytes)})`
+      : "";
 
   useEffect(() => {
     const url = URL.createObjectURL(videoFile);
@@ -216,7 +254,7 @@ export default function VideoRallyEditor({
           </div>
           <p className="mt-1 text-xs text-slate-400">
             {videoFile.name} · {formatFileSize(videoFile.size)}
-            {durationSec > 0 ? ` · ${formatTimestamp(durationSec)} total` : ""}
+            {effectiveDurationSec > 0 ? ` · ${formatTimestamp(effectiveDurationSec)} total` : ""}
           </p>
         </div>
 
@@ -261,16 +299,60 @@ export default function VideoRallyEditor({
         </div>
       </div>
 
+      {probing && (
+        <p className="rounded-lg border border-slate-800 bg-slate-900/60 px-3 py-2 text-xs text-slate-300">
+          Inspecting video format &amp; resolution...
+        </p>
+      )}
+
+      {!probing && videoProbe?.needsOptimization && (
+        !videoProbe.canDecodeVideo ? (
+          videoFile.size > MAX_CLIP_UPLOAD_BYTES ? (
+            <p className="rounded-lg border border-rose-500/40 bg-rose-950/40 px-3 py-2 text-xs text-rose-200">
+              {sourceSummary} exceeds 250 MB and this browser cannot decode/convert its codec locally (common with iPhone 10-bit HDR HEVC .MOV on Windows). Upload directly from iPhone Safari, trim a shorter clip, or set iPhone Camera → Formats → Most Compatible.
+            </p>
+          ) : (
+            <p className="rounded-lg border border-amber-500/30 bg-amber-950/30 px-3 py-2 text-xs text-amber-200">
+              {sourceSummary} — browser WebCodecs cannot convert this codec locally, so Full Video mode will upload the original file directly for server-side FFmpeg processing.
+            </p>
+          )
+        ) : (
+          <p className="rounded-lg border border-sky-500/30 bg-sky-950/30 px-3 py-2 text-xs text-sky-200">
+            <span className="font-semibold text-sky-100">{sourceSummary}</span> → Auto-optimizing to{" "}
+            <span className="font-semibold text-emerald-300">
+              {mode === "full"
+                ? `${targetResLabel} MP4${estimatedSizeText}`
+                : `${targetResLabel} H.264 MP4 per rally`}
+            </span>{" "}
+            (native FPS &amp; audio preserved)
+          </p>
+        )
+      )}
+
+      {!probing && videoProbe && !videoProbe.needsOptimization && (
+        <p className="rounded-lg border border-emerald-500/30 bg-emerald-950/25 px-3 py-2 text-xs text-emerald-200">
+          Already optimized (
+          {sourceResLabel ? `${sourceResLabel} ` : ""}
+          {videoProbe.formatName} · {formatFileSize(videoFile.size)}) — uploads directly without re-encoding
+        </p>
+      )}
+
       {!canUseFullVideo && (
         <p className="rounded-lg border border-amber-500/30 bg-amber-950/30 px-3 py-2 text-xs text-amber-200">
-          This file is {formatFileSize(videoFile.size)} (over the 250 MB upload cap). Split it into individual 15–90s rally clips below — only the trimmed rallies will be exported and uploaded.
+          This video is {formatTimestamp(effectiveDurationSec)} (over the 2:00 full-video limit). Split it into individual 15–90s rally clips below — only the trimmed &amp; optimized rallies will be uploaded.
         </p>
       )}
 
       {mode === "full" ? (
         <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-800 bg-slate-900/60 px-3.5 py-2.5 text-xs text-slate-300">
           <span>
-            Uploading the full {formatFileSize(videoFile.size)} clip without trimming. Calibrate the 4 court corners below and click Analyze.
+            {videoProbe?.needsOptimization && videoProbe.canDecodeVideo
+              ? `Auto-optimizing ${formatFileSize(videoFile.size)} ${videoProbe.formatName} → ${targetResLabel} H.264 MP4${estimatedSizeText} locally on Analyze (native FPS & audio preserved). Calibrate the court below and click Analyze.`
+              : videoProbe?.needsOptimization &&
+                  !videoProbe.canDecodeVideo &&
+                  videoFile.size <= MAX_CLIP_UPLOAD_BYTES
+                ? `Uploading the original ${formatFileSize(videoFile.size)} file directly for server-side processing. Calibrate the court below and click Analyze.`
+                : `Uploading the full ${formatFileSize(videoFile.size)} clip without trimming. Calibrate the court below and click Analyze.`}
           </span>
           <button
             type="button"
@@ -293,7 +375,11 @@ export default function VideoRallyEditor({
                 playsInline
                 onLoadedMetadata={(e) => {
                   const dur = e.currentTarget.duration;
-                  setDurationSec(Number.isFinite(dur) ? dur : 0);
+                  const validDur = Number.isFinite(dur) ? dur : 0;
+                  setDurationSec(validDur);
+                  if (validDur > 0) {
+                    onDurationDetected?.(validDur);
+                  }
                 }}
                 onTimeUpdate={handleTimeUpdate}
                 onPlay={() => setIsPlaying(true)}
