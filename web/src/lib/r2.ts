@@ -9,7 +9,7 @@ import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 
 // 9.5 GiB hard cap leaves a ~500 MiB safety buffer under Cloudflare R2's 10 GB free tier.
 export const MAX_BUCKET_BYTES = Math.floor(9.5 * 1024 * 1024 * 1024);
-export const MAX_SINGLE_UPLOAD_BYTES = 250 * 1024 * 1024; // 250 MiB per clip
+export const MAX_SINGLE_UPLOAD_BYTES = 500 * 1024 * 1024; // 500 MiB per clip
 
 function getR2Client() {
   const accountId = process.env.R2_ACCOUNT_ID;

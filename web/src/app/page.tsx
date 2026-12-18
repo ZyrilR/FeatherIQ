@@ -14,8 +14,11 @@ import {
 } from "@/lib/courtPresets";
 import {
   MAX_CLIP_UPLOAD_BYTES,
+  MAX_FULL_VIDEO_DURATION_SEC,
   RallyClip,
-  trimVideoSegment,
+  VideoProbeInfo,
+  prepareVideoClip,
+  probeVideoFile,
 } from "@/lib/videoTrimmer";
 
 interface MatchSummaryItem {
@@ -65,6 +68,9 @@ export default function HomePage() {
   const [matchFormat, setMatchFormat] = useState<"singles" | "doubles">("doubles");
   const [calibrationPreset, setCalibrationPreset] = useState<CalibrationPresetId>("full_doubles");
   const [videoFile, setVideoFile] = useState<File | null>(null);
+  const [videoProbe, setVideoProbe] = useState<VideoProbeInfo | null>(null);
+  const [probingVideo, setProbingVideo] = useState(false);
+  const [detectedDurationSec, setDetectedDurationSec] = useState(0);
   const [editorMode, setEditorMode] = useState<EditorMode>("full");
   const [rallyClips, setRallyClips] = useState<RallyClip[]>([]);
   const [corners, setCorners] = useState<[number, number][]>([]);
@@ -72,7 +78,7 @@ export default function HomePage() {
   const [targetPlayer, setTargetPlayer] = useState("P1");
   const [submitting, setSubmitting] = useState(false);
   const [progressStatus, setProgressStatus] = useState<{
-    stage: "trimming" | "uploading" | "queuing";
+    stage: "optimizing" | "trimming" | "uploading" | "queuing";
     clipIndex: number;
     clipCount: number;
     clipLabel: string;
@@ -95,6 +101,37 @@ export default function HomePage() {
   useEffect(() => {
     loadMatches();
   }, [loadMatches]);
+
+  useEffect(() => {
+    if (!videoFile) {
+      setVideoProbe(null);
+      setProbingVideo(false);
+      setDetectedDurationSec(0);
+      return;
+    }
+
+    let cancelled = false;
+    setProbingVideo(true);
+
+    void probeVideoFile(videoFile)
+      .then((probe) => {
+        if (cancelled) return;
+        setVideoProbe(probe);
+        if (probe.durationSec > 0) {
+          setDetectedDurationSec(probe.durationSec);
+        }
+        setEditorMode(probe.durationSec > MAX_FULL_VIDEO_DURATION_SEC ? "split" : "full");
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setProbingVideo(false);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [videoFile]);
 
   useEffect(() => {
     const hasActiveJobs = matches.some(
@@ -135,8 +172,9 @@ export default function HomePage() {
     e.preventDefault();
     if (!videoFile || !hasValidCalibration) return;
 
-    if (editorMode === "full" && videoFile.size > MAX_CLIP_UPLOAD_BYTES) {
-      setError("Video exceeds 250 MB. Split it into individual rally clips before uploading.");
+    const effectiveDurationSec = detectedDurationSec || videoProbe?.durationSec || 0;
+    if (editorMode === "full" && effectiveDurationSec > MAX_FULL_VIDEO_DURATION_SEC) {
+      setError("Video exceeds the 2-minute full-video limit. Split it into individual rally clips before uploading.");
       return;
     }
     if (editorMode === "split" && rallyClips.length === 0) {
@@ -221,12 +259,47 @@ export default function HomePage() {
       return matchId as string;
     };
 
+    const safeBaseName = baseTitle.replace(/[^a-zA-Z0-9._-]/g, "_") || "rally";
+
     try {
       if (editorMode === "full") {
-        const matchId = await uploadAndQueue(videoFile, baseTitle, 1, 1, "Full Video");
+        const canUploadRawFallback =
+          Boolean(videoProbe && !videoProbe.canDecodeVideo) &&
+          videoFile.size <= MAX_CLIP_UPLOAD_BYTES;
+        const shouldOptimizeFull =
+          !canUploadRawFallback &&
+          (Boolean(videoProbe?.needsOptimization) ||
+            videoFile.size > MAX_CLIP_UPLOAD_BYTES ||
+            !videoFile.name.toLowerCase().endsWith(".mp4"));
+
+        let fileToUpload = videoFile;
+        if (shouldOptimizeFull) {
+          setProgressStatus({
+            stage: "optimizing",
+            clipIndex: 1,
+            clipCount: 1,
+            clipLabel: "Full Video",
+            pct: 0,
+          });
+          const prepared = await prepareVideoClip({
+            file: videoFile,
+            outputFilename: `${safeBaseName}.mp4`,
+            probe: videoProbe,
+            onProgress: (p) =>
+              setProgressStatus({
+                stage: "optimizing",
+                clipIndex: 1,
+                clipCount: 1,
+                clipLabel: "Full Video",
+                pct: Math.round(p * 100),
+              }),
+          });
+          fileToUpload = prepared.file;
+        }
+
+        const matchId = await uploadAndQueue(fileToUpload, baseTitle, 1, 1, "Full Video");
         createdMatchIds.push(matchId);
       } else {
-        const safeBaseName = baseTitle.replace(/[^a-zA-Z0-9._-]/g, "_") || "rally";
         for (let i = 0; i < rallyClips.length; i++) {
           const clip = rallyClips[i];
           const clipLabel = clip.label.trim() || `Rally ${i + 1}`;
@@ -243,11 +316,14 @@ export default function HomePage() {
             pct: 0,
           });
 
-          const trimmedFile = await trimVideoSegment({
+          const prepared = await prepareVideoClip({
             file: videoFile,
-            startSec: clip.startSec,
-            endSec: clip.endSec,
             outputFilename,
+            trim: {
+              startSec: clip.startSec,
+              endSec: clip.endSec,
+            },
+            probe: videoProbe,
             onProgress: (p) =>
               setProgressStatus({
                 stage: "trimming",
@@ -259,7 +335,7 @@ export default function HomePage() {
           });
 
           const matchId = await uploadAndQueue(
-            trimmedFile,
+            prepared.file,
             clipTitle,
             i + 1,
             rallyClips.length,
@@ -271,6 +347,8 @@ export default function HomePage() {
 
       setSelectedMatchId(createdMatchIds[0] ?? null);
       setVideoFile(null);
+      setVideoProbe(null);
+      setDetectedDurationSec(0);
       setEditorMode("full");
       setRallyClips([]);
       setCorners([]);
@@ -294,12 +372,24 @@ export default function HomePage() {
     }
   };
 
+  const effectiveDurationSec = detectedDurationSec || videoProbe?.durationSec || 0;
+  const blockedCodecTooLarge =
+    editorMode === "full" &&
+    Boolean(
+      videoProbe &&
+        !videoProbe.canDecodeVideo &&
+        videoFile &&
+        videoFile.size > MAX_CLIP_UPLOAD_BYTES
+    );
+
   const canSubmit =
     Boolean(videoFile) &&
     hasValidCalibration &&
     !submitting &&
+    !probingVideo &&
+    !blockedCodecTooLarge &&
     (editorMode === "full"
-      ? (videoFile?.size ?? 0) <= MAX_CLIP_UPLOAD_BYTES
+      ? effectiveDurationSec <= MAX_FULL_VIDEO_DURATION_SEC
       : rallyClips.length > 0);
 
   return (
@@ -380,7 +470,7 @@ export default function HomePage() {
                   <span className="text-sm font-medium text-slate-200">
                     {videoFile
                       ? videoFile.name
-                      : "Select .mp4 / .mov video (30/60/120+ fps · multi-GB files stay local until trimmed)"}
+                      : "Select .mov / .mp4 video (30/60/120+ fps · auto-converts 4K MOV to 1080p MP4 locally)"}
                   </span>
                   <input
                     type="file"
@@ -389,11 +479,13 @@ export default function HomePage() {
                     onChange={(e) => {
                       const f = e.target.files?.[0] || null;
                       setVideoFile(f);
+                      setVideoProbe(null);
+                      setDetectedDurationSec(0);
                       setRallyClips([]);
                       setCorners([]);
                       setCustomIntersectionIds([]);
                       setError(null);
-                      setEditorMode(f && f.size > MAX_CLIP_UPLOAD_BYTES ? "split" : "full");
+                      setEditorMode("full");
                     }}
                   />
                 </label>
@@ -407,6 +499,14 @@ export default function HomePage() {
                     onModeChange={setEditorMode}
                     clips={rallyClips}
                     onClipsChange={setRallyClips}
+                    videoProbe={videoProbe}
+                    probing={probingVideo}
+                    onDurationDetected={(dur) => {
+                      setDetectedDurationSec(dur);
+                      if (dur > MAX_FULL_VIDEO_DURATION_SEC) {
+                        setEditorMode("split");
+                      }
+                    }}
                     disabled={submitting}
                   />
 
@@ -440,11 +540,15 @@ export default function HomePage() {
                     className="flex items-center justify-between gap-3 text-xs font-medium text-sky-200"
                   >
                     <span>
-                      {progressStatus?.stage === "trimming"
-                        ? "Trimming locally in browser"
-                        : progressStatus?.stage === "uploading"
-                          ? "Uploading clip to Cloudflare R2"
-                          : "Queuing Vision AI analysis job"}
+                      {progressStatus?.stage === "optimizing"
+                        ? "Optimizing video locally (1080p MP4)"
+                        : progressStatus?.stage === "trimming"
+                          ? videoProbe?.needsOptimization
+                            ? "Trimming & optimizing rally locally (1080p MP4)"
+                            : "Trimming locally in browser"
+                          : progressStatus?.stage === "uploading"
+                            ? "Uploading clip to Cloudflare R2"
+                            : "Queuing Vision AI analysis job"}
                       {progressStatus
                         ? ` · Clip ${progressStatus.clipIndex} of ${progressStatus.clipCount} (${progressStatus.clipLabel})`
                         : ""}
@@ -468,11 +572,13 @@ export default function HomePage() {
                 >
                   {editorMode === "split"
                     ? rallyClips.length > 0
-                      ? `Trim & Analyze ${rallyClips.length} Rally ${
+                      ? `${videoProbe?.needsOptimization ? "Trim, Optimize & Analyze" : "Trim & Analyze"} ${rallyClips.length} Rally ${
                           rallyClips.length === 1 ? "Clip" : "Clips"
                         } with FeatherIQ`
                       : "Add at least 1 Rally Clip above to Analyze"
-                    : "Analyze Rally with FeatherIQ"}
+                    : videoProbe?.needsOptimization && videoProbe.canDecodeVideo
+                      ? "Optimize & Analyze Rally with FeatherIQ"
+                      : "Analyze Rally with FeatherIQ"}
                 </button>
               )}
             </form>

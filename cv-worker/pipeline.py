@@ -21,7 +21,9 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import subprocess
+import tempfile
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
@@ -3855,6 +3857,225 @@ def has_audio_track(video_path: Path) -> bool:
         return False
 
 
+def compute_normalized_dimensions(
+    disp_w: int,
+    disp_h: int,
+    max_long: int = 1920,
+    max_short: int = 1080,
+) -> Tuple[int, int, bool]:
+    """Return even (width, height, scaled) clamped to max_long x max_short without upscaling."""
+    if disp_w <= 0 or disp_h <= 0:
+        return (0, 0, False)
+
+    long_edge = max(disp_w, disp_h)
+    short_edge = min(disp_w, disp_h)
+    scale = min(1.0, float(max_long) / float(long_edge), float(max_short) / float(short_edge))
+    scaled = scale < 1.0
+
+    def _to_even(dim: int) -> int:
+        if scaled:
+            return max(2, int(round((dim * scale) / 2.0)) * 2)
+        return max(2, (dim // 2) * 2)
+
+    return (_to_even(disp_w), _to_even(disp_h), scaled)
+
+
+def probe_video_stream(video_path: Path) -> Optional[Dict]:
+    """Probe container, codec, pixel format, HDR transfer, rotation, bitrate, and audio via ffprobe."""
+    try:
+        proc = subprocess.run(
+            [
+                "ffprobe",
+                "-v",
+                "quiet",
+                "-print_format",
+                "json",
+                "-show_format",
+                "-show_streams",
+                str(video_path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        if proc.returncode != 0 or not proc.stdout:
+            return None
+        info = json.loads(proc.stdout)
+        streams = info.get("streams", [])
+        fmt = info.get("format", {})
+        vstream = next((s for s in streams if s.get("codec_type") == "video"), None)
+        if not vstream:
+            return None
+
+        coded_w = int(vstream.get("width") or 0)
+        coded_h = int(vstream.get("height") or 0)
+
+        raw_rot = (vstream.get("tags") or {}).get("rotate")
+        if raw_rot is None:
+            for sd in vstream.get("side_data_list") or []:
+                if "rotation" in sd:
+                    raw_rot = sd.get("rotation")
+                    break
+        try:
+            rot_deg = abs(int(round(float(raw_rot)))) % 360 if raw_rot is not None else 0
+        except Exception:
+            rot_deg = 0
+
+        if rot_deg in (90, 270):
+            disp_w, disp_h = coded_h, coded_w
+        else:
+            disp_w, disp_h = coded_w, coded_h
+
+        try:
+            duration = float(vstream.get("duration") or fmt.get("duration") or 0.0)
+        except Exception:
+            duration = 0.0
+
+        try:
+            bit_rate = int(float(vstream.get("bit_rate") or fmt.get("bit_rate") or 0))
+        except Exception:
+            bit_rate = 0
+        if bit_rate <= 0 and duration > 0.0 and video_path.exists():
+            bit_rate = int((video_path.stat().st_size * 8) / duration)
+
+        return {
+            "codec_name": (vstream.get("codec_name") or "").lower(),
+            "pix_fmt": (vstream.get("pix_fmt") or "").lower(),
+            "color_transfer": (vstream.get("color_transfer") or "").lower(),
+            "coded_w": coded_w,
+            "coded_h": coded_h,
+            "disp_w": disp_w,
+            "disp_h": disp_h,
+            "rotation": rot_deg,
+            "duration": duration,
+            "bit_rate": bit_rate,
+            "has_audio": any(s.get("codec_type") == "audio" for s in streams),
+        }
+    except Exception:
+        return None
+
+
+def needs_worker_normalization(meta: Dict, file_suffix: str) -> Tuple[bool, List[str]]:
+    """Return (needs_norm, reasons) for skipping already-compact <=1080p 8-bit H.264 MP4 inputs."""
+    reasons: List[str] = []
+    if file_suffix.lower() != ".mp4":
+        reasons.append("container")
+    if meta.get("codec_name") != "h264":
+        reasons.append("codec")
+    if meta.get("pix_fmt") not in ("yuv420p", "yuvj420p"):
+        reasons.append("pix_fmt")
+    if meta.get("color_transfer") in ("arib-std-b67", "smpte2084"):
+        reasons.append("hdr")
+    if int(meta.get("rotation", 0) or 0) != 0:
+        reasons.append("rotation")
+
+    disp_w = int(meta.get("disp_w", 0) or 0)
+    disp_h = int(meta.get("disp_h", 0) or 0)
+    _, _, scaled = compute_normalized_dimensions(disp_w, disp_h)
+    if scaled:
+        reasons.append("resolution")
+    if int(meta.get("bit_rate", 0) or 0) > 16_000_000:
+        reasons.append("bitrate")
+
+    return (len(reasons) > 0, reasons)
+
+
+def normalize_input_video_if_needed(
+    input_path: Path,
+    work_dir: Path,
+    progress_callback: Optional[Callable[[int, str], None]] = None,
+) -> Tuple[Path, Optional[Path]]:
+    """
+    Normalize non-MP4 / >1080p / non-H.264 / 10-bit HDR / rotated / high-bitrate videos
+    to max-1080p 8-bit yuv420p H.264 MP4 + AAC while preserving native FPS.
+    Returns (path_to_use, temp_file_to_cleanup_or_None).
+    """
+    meta = probe_video_stream(input_path)
+    if meta is None:
+        return (input_path, None)
+
+    needs_norm, reasons = needs_worker_normalization(meta, input_path.suffix)
+    if not needs_norm:
+        return (input_path, None)
+
+    if progress_callback is not None:
+        progress_callback(10, "Normalizing & compressing input video")
+
+    disp_w = int(meta.get("disp_w", 0) or 0)
+    disp_h = int(meta.get("disp_h", 0) or 0)
+    tw, th, scaled = compute_normalized_dimensions(disp_w, disp_h)
+
+    work_dir.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix="feiq_norm_", suffix=".mp4", dir=str(work_dir))
+    os.close(fd)
+    norm_path = Path(tmp_name)
+
+    vf_parts: List[str] = []
+    if tw > 0 and th > 0 and (scaled or tw != disp_w or th != disp_h):
+        vf_parts.append(f"scale={tw}:{th}:flags=lanczos")
+    vf_parts.append("format=yuv420p")
+    vf_str = ",".join(vf_parts)
+
+    base_cmd = [
+        "ffmpeg",
+        "-y",
+        "-i",
+        str(input_path),
+        "-vf",
+        vf_str,
+        "-c:v",
+        "libx264",
+        "-preset",
+        "veryfast",
+        "-crf",
+        "22",
+        "-pix_fmt",
+        "yuv420p",
+        "-movflags",
+        "+faststart",
+    ]
+
+    try:
+        if meta.get("has_audio"):
+            proc = subprocess.run(
+                base_cmd + ["-map", "0:v:0", "-map", "0:a:0?", "-c:a", "aac", "-b:a", "160k", str(norm_path)],
+                capture_output=True,
+                text=True,
+            )
+            if proc.returncode != 0:
+                proc = subprocess.run(
+                    base_cmd + ["-map", "0:v:0", "-an", str(norm_path)],
+                    capture_output=True,
+                    text=True,
+                )
+        else:
+            proc = subprocess.run(
+                base_cmd + ["-map", "0:v:0", "-an", str(norm_path)],
+                capture_output=True,
+                text=True,
+            )
+
+        if proc.returncode == 0 and norm_path.exists() and norm_path.stat().st_size > 0:
+            in_mb = input_path.stat().st_size / (1024 * 1024)
+            out_mb = norm_path.stat().st_size / (1024 * 1024)
+            print(
+                f"[FeatherIQ] Normalized input ({', '.join(reasons)}): "
+                f"{in_mb:.1f} MB -> {out_mb:.1f} MB ({tw}x{th})"
+            )
+            return (norm_path, norm_path)
+
+        print(
+            f"[FeatherIQ] Input normalization failed; using original file: "
+            f"{(proc.stderr or '')[-400:]}"
+        )
+        norm_path.unlink(missing_ok=True)
+        return (input_path, None)
+    except Exception as exc:
+        print(f"[FeatherIQ] Input normalization skipped ({exc}); using original file.")
+        norm_path.unlink(missing_ok=True)
+        return (input_path, None)
+
+
 def analyze_video(
     input_path: Path,
     output_path: Path,
@@ -3870,375 +4091,383 @@ def analyze_video(
         if progress_callback is not None:
             progress_callback(max(0, min(100, int(pct))), stage)
 
-    _report(10, "Initializing court calibration & AI models")
-    cap = cv2.VideoCapture(str(input_path))
-    if not cap.isOpened():
-        raise RuntimeError(f"Could not open video: {input_path}")
-
-    fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
-    width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-    height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-    cap.release()
-
-    speed_confidence = classify_fps_confidence(fps)
-    _, cal_dst = _resolve_calibration_points(
-        court_corners, width, height, calibration_preset=calibration_preset
+    work_input_path, temp_norm_path = normalize_input_video_if_needed(
+        input_path, output_path.parent, progress_callback=_report
     )
-    H = build_homography(court_corners, width, height, calibration_preset=calibration_preset)
-    H_inv = invert_homography(H, calibration_preset=calibration_preset, dst_coords=cal_dst)
-    airspace_poly = build_court_airspace_polygon(H_inv, width, height)
 
-    far_l = project_to_image(H_inv, 0.0, 0.0) or (width * 0.35, height * 0.75)
-    far_r = project_to_image(H_inv, COURT_WIDTH_M, 0.0) or (width * 0.65, height * 0.75)
-    near_l = project_to_image(H_inv, 0.0, COURT_LENGTH_M)
-    near_r = project_to_image(H_inv, COURT_WIDTH_M, COURT_LENGTH_M)
+    try:
+        _report(14, "Initializing court calibration & AI models")
+        cap = cv2.VideoCapture(str(work_input_path))
+        if not cap.isOpened():
+            raise RuntimeError(f"Could not open video: {work_input_path}")
 
-    far_floor_y = 0.5 * (far_l[1] + far_r[1])
-    f_px_cal, z_far_cal = calibrate_camera_pinhole(H_inv, width)
-    net_l = project_to_image(H_inv, 0.0, NET_Y_M)
-    net_r = project_to_image(H_inv, COURT_WIDTH_M, NET_Y_M)
-    if net_l is not None and net_r is not None:
-        net_floor_y = 0.5 * (net_l[1] + net_r[1])
-        net_tape_y = max(
-            0.05 * height,
-            min(
-                0.90 * height,
-                net_floor_y - 1.55 * pinhole_ppm_at_y(f_px_cal, z_far_cal, NET_Y_M),
-            ),
+        fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+        width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+        height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        cap.release()
+
+        speed_confidence = classify_fps_confidence(fps)
+        _, cal_dst = _resolve_calibration_points(
+            court_corners, width, height, calibration_preset=calibration_preset
         )
-    else:
-        net_floor_y = far_floor_y + 0.02 * height
-        net_tape_y = far_floor_y - 0.16 * height
+        H = build_homography(court_corners, width, height, calibration_preset=calibration_preset)
+        H_inv = invert_homography(H, calibration_preset=calibration_preset, dst_coords=cal_dst)
+        airspace_poly = build_court_airspace_polygon(H_inv, width, height)
 
-    if near_l is None or near_r is None or max(near_l[1], near_r[1]) >= height * 0.92:
-        max_floor_y_px = height
-    else:
-        max_floor_y_px = min(height, int(round(max(near_l[1], near_r[1]) + 0.02 * height)))
+        far_l = project_to_image(H_inv, 0.0, 0.0) or (width * 0.35, height * 0.75)
+        far_r = project_to_image(H_inv, COURT_WIDTH_M, 0.0) or (width * 0.65, height * 0.75)
+        near_l = project_to_image(H_inv, 0.0, COURT_LENGTH_M)
+        near_r = project_to_image(H_inv, COURT_WIDTH_M, COURT_LENGTH_M)
 
-    pose_weights = model_weights or str(Path(__file__).resolve().parent / "yolo11n-pose.pt")
-    pose_model = YOLO(pose_weights)
-
-    # Pass 1a: Court-masked shuttle candidate extraction + optional YOLO11s-ball fusion
-    shuttle_engine_name = "MotionFallback"
-    shuttle_tracker: object
-    if use_tracknet:
-        weights_file = ensure_tracknet_weights()
-        if weights_file is not None:
-            shuttle_tracker = TrackNetV3ShuttleTracker(weights_file)
-            shuttle_engine_name = "TrackNetV3"
-        else:
-            shuttle_tracker = MotionShuttleTracker()
-    else:
-        shuttle_tracker = MotionShuttleTracker()
-
-    print(f"[FeatherIQ] Pass 1a: Running {shuttle_engine_name} shuttle tracker (court-masked)...")
-    ball_weights = ensure_ball_weights() if use_tracknet else None
-    shuttle_end_pct = 26 if ball_weights is not None else 34
-    frame_candidates = shuttle_tracker.track_video_candidates(  # type: ignore[attr-defined]
-        input_path,
-        airspace_polygon=airspace_poly,
-        max_floor_y_px=max_floor_y_px,
-        progress_callback=lambda frac: _report(
-            12 + int(round((shuttle_end_pct - 12) * frac)),
-            f"Tracking shuttlecock ({shuttle_engine_name})",
-        ),
-    )
-
-    if use_tracknet and ball_weights is not None:
-        try:
-            yolo_ball = YoloBallDetector(ball_weights)
-            yolo_cands = yolo_ball.track_video_candidates(
-                input_path,
-                airspace_polygon=airspace_poly,
-                max_floor_y_px=max_floor_y_px,
-                progress_callback=lambda frac: _report(
-                    26 + int(round(8 * frac)),
-                    "Detecting shuttlecock (YOLO11s-Ball)",
+        far_floor_y = 0.5 * (far_l[1] + far_r[1])
+        f_px_cal, z_far_cal = calibrate_camera_pinhole(H_inv, width)
+        net_l = project_to_image(H_inv, 0.0, NET_Y_M)
+        net_r = project_to_image(H_inv, COURT_WIDTH_M, NET_Y_M)
+        if net_l is not None and net_r is not None:
+            net_floor_y = 0.5 * (net_l[1] + net_r[1])
+            net_tape_y = max(
+                0.05 * height,
+                min(
+                    0.90 * height,
+                    net_floor_y - 1.55 * pinhole_ppm_at_y(f_px_cal, z_far_cal, NET_Y_M),
                 ),
             )
-            frame_candidates = fuse_shuttle_candidates(
-                frame_candidates, yolo_cands, width, max_per_frame=6
-            )
-            shuttle_engine_name = f"{shuttle_engine_name}+YOLO11sBall"
-        except Exception as exc:
-            print(f"[FeatherIQ] YoloBallDetector skipped ({exc}); using {shuttle_engine_name} only.")
+        else:
+            net_floor_y = far_floor_y + 0.02 * height
+            net_tape_y = far_floor_y - 0.16 * height
 
-    # Pass 1b: 2-zone Near + zoomed Far player tracking (recognizes all 4 court players)
-    print("[FeatherIQ] Pass 1b: Running 2-zone (Near + zoomed Far) YOLO11n-pose player tracking...")
-    frame_players, distances_m = track_court_players_two_zone(
-        input_path,
-        pose_model,
-        H,
-        H_inv,
-        match_format,
-        fps,
-        width,
-        height,
-        progress_callback=lambda frac: _report(
-            34 + int(round(24 * frac)),
-            "Tracking players & footwork",
-        ),
-    )
-    total_frames = len(frame_players)
+        if near_l is None or near_r is None or max(near_l[1], near_r[1]) >= height * 0.92:
+            max_floor_y_px = height
+        else:
+            max_floor_y_px = min(height, int(round(max(near_l[1], near_r[1]) + 0.02 * height)))
 
-    if len(frame_candidates) < total_frames:
-        frame_candidates.extend([[]] * (total_frames - len(frame_candidates)))
-    elif len(frame_candidates) > total_frames:
-        frame_candidates = frame_candidates[:total_frames]
+        pose_weights = model_weights or str(Path(__file__).resolve().parent / "yolo11n-pose.pt")
+        pose_model = YOLO(pose_weights)
 
-    _report(58, "Solving ballistic shuttle arcs")
-    ballistic_pts, arc_ids, flight_arcs = build_ballistic_arcs(
-        frame_candidates, fps, width, height, net_tape_y=net_tape_y
-    )
-    frame_candidates, rescued_n = rescue_blurred_shuttle_candidates(
-        input_path,
-        frame_candidates,
-        flight_arcs,
-        fps,
-        width,
-        height,
-        airspace_polygon=airspace_poly,
-        max_floor_y_px=max_floor_y_px,
-    )
-    if rescued_n > 0:
-        print(f"[FeatherIQ] Rescued {rescued_n} blurred shuttle detections in ballistic corridors.")
+        # Pass 1a: Court-masked shuttle candidate extraction + optional YOLO11s-ball fusion
+        shuttle_engine_name = "MotionFallback"
+        shuttle_tracker: object
+        if use_tracknet:
+            weights_file = ensure_tracknet_weights()
+            if weights_file is not None:
+                shuttle_tracker = TrackNetV3ShuttleTracker(weights_file)
+                shuttle_engine_name = "TrackNetV3"
+            else:
+                shuttle_tracker = MotionShuttleTracker()
+        else:
+            shuttle_tracker = MotionShuttleTracker()
+
+        print(f"[FeatherIQ] Pass 1a: Running {shuttle_engine_name} shuttle tracker (court-masked)...")
+        ball_weights = ensure_ball_weights() if use_tracknet else None
+        shuttle_end_pct = 26 if ball_weights is not None else 34
+        frame_candidates = shuttle_tracker.track_video_candidates(  # type: ignore[attr-defined]
+            work_input_path,
+            airspace_polygon=airspace_poly,
+            max_floor_y_px=max_floor_y_px,
+            progress_callback=lambda frac: _report(
+                12 + int(round((shuttle_end_pct - 12) * frac)),
+                f"Tracking shuttlecock ({shuttle_engine_name})",
+            ),
+        )
+
+        if use_tracknet and ball_weights is not None:
+            try:
+                yolo_ball = YoloBallDetector(ball_weights)
+                yolo_cands = yolo_ball.track_video_candidates(
+                    work_input_path,
+                    airspace_polygon=airspace_poly,
+                    max_floor_y_px=max_floor_y_px,
+                    progress_callback=lambda frac: _report(
+                        26 + int(round(8 * frac)),
+                        "Detecting shuttlecock (YOLO11s-Ball)",
+                    ),
+                )
+                frame_candidates = fuse_shuttle_candidates(
+                    frame_candidates, yolo_cands, width, max_per_frame=6
+                )
+                shuttle_engine_name = f"{shuttle_engine_name}+YOLO11sBall"
+            except Exception as exc:
+                print(f"[FeatherIQ] YoloBallDetector skipped ({exc}); using {shuttle_engine_name} only.")
+
+        # Pass 1b: 2-zone Near + zoomed Far player tracking (recognizes all 4 court players)
+        print("[FeatherIQ] Pass 1b: Running 2-zone (Near + zoomed Far) YOLO11n-pose player tracking...")
+        frame_players, distances_m = track_court_players_two_zone(
+            work_input_path,
+            pose_model,
+            H,
+            H_inv,
+            match_format,
+            fps,
+            width,
+            height,
+            progress_callback=lambda frac: _report(
+                34 + int(round(24 * frac)),
+                "Tracking players & footwork",
+            ),
+        )
+        total_frames = len(frame_players)
+
+        if len(frame_candidates) < total_frames:
+            frame_candidates.extend([[]] * (total_frames - len(frame_candidates)))
+        elif len(frame_candidates) > total_frames:
+            frame_candidates = frame_candidates[:total_frames]
+
+        _report(58, "Solving ballistic shuttle arcs")
         ballistic_pts, arc_ids, flight_arcs = build_ballistic_arcs(
             frame_candidates, fps, width, height, net_tape_y=net_tape_y
         )
-    detection_rate = round(
-        sum(1 for p in ballistic_pts if p is not None) / max(1, total_frames), 3
-    )
-
-    _report(61, "Segmenting rallies & classifying shots")
-    rally_hits_full, active_intervals = segment_rally_hits_state_machine(
-        flight_arcs,
-        ballistic_pts,
-        frame_players,
-        fps,
-        width,
-        height,
-        match_format,
-        far_corridor_x=(far_l[0], far_r[0]),
-        airspace_polygon=airspace_poly,
-        net_tape_y=net_tape_y,
-        net_floor_y=net_floor_y,
-        H=H,
-    )
-    hits_simple = [(hf, lbl) for (hf, lbl, _, _) in rally_hits_full]
-    arc_by_hit = {hf: arc for (hf, _, _, arc) in rally_hits_full}
-
-    shots = build_shot_events(
-        hits_simple,
-        ballistic_pts,
-        frame_players,
-        H,
-        H_inv,
-        fps,
-        height,
-        frame_w=width,
-        arc_by_hit=arc_by_hit,
-        net_tape_y=net_tape_y,
-    )
-
-    minimap_shuttle_pts = compute_minimap_shuttle_positions(
-        shots, ballistic_pts, H_inv, total_frames
-    )
-
-    shot_type_counts: Dict[str, int] = {t: 0 for t in ALL_SHOT_TYPES}
-    for s in shots:
-        shot_type_counts[s.shot_type] = shot_type_counts.get(s.shot_type, 0) + 1
-    players_tracked = sorted(
-        {lbl for p_map in frame_players for lbl in p_map.keys()}
-    )
-    active_range = (shots[0].hit_frame, shots[-1].end_frame) if shots else None
-    doubles_formation = (
-        compute_doubles_formation_stats(frame_players, active_range)
-        if match_format == "doubles"
-        else None
-    )
-    if active_intervals:
-        rally_active_sec = round(
-            sum(max(1, e - s + 1) for s, e in active_intervals) / max(fps, 1.0),
-            1,
+        frame_candidates, rescued_n = rescue_blurred_shuttle_candidates(
+            work_input_path,
+            frame_candidates,
+            flight_arcs,
+            fps,
+            width,
+            height,
+            airspace_polygon=airspace_poly,
+            max_floor_y_px=max_floor_y_px,
         )
-    elif shots:
-        rally_active_sec = round(
-            (shots[-1].end_frame - shots[0].hit_frame) / max(fps, 1.0), 1
-        )
-    else:
-        rally_active_sec = 0.0
-    dead_time_sec = round(max(0.0, (total_frames / max(fps, 1.0)) - rally_active_sec), 1)
-
-    # Pass 2: Render glassmorphic HUD overlays and encode H.264 MP4
-    _report(64, "Rendering analytics HUD overlay")
-    print(
-        f"[FeatherIQ] Pass 2: Rendering HUD ({len(shots)} shots, players={players_tracked})..."
-    )
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    raw_out = output_path.with_suffix(".raw.mp4")
-    writer = cv2.VideoWriter(
-        str(raw_out), cv2.VideoWriter_fourcc(*"mp4v"), fps, (width, height)
-    )
-
-    cap = cv2.VideoCapture(str(input_path))
-    trail: List[Tuple[float, float]] = []
-    trail_arc_id = 0
-    minimap_trail: List[Tuple[float, float]] = []
-    shot_ptr = 0
-    active_shot: Optional[ShotEvent] = None
-    active_shot_count = 0
-    running_type_counts: Dict[str, int] = {t: 0 for t in ALL_SHOT_TYPES}
-
-    max_trail_step = 0.11 * width
-    frame_idx = 0
-    while True:
-        ret, frame = cap.read()
-        if not ret:
-            break
-
-        hit_just_happened = False
-        while shot_ptr < len(shots) and shots[shot_ptr].hit_frame <= frame_idx:
-            active_shot = shots[shot_ptr]
-            active_shot_count = shot_ptr + 1
-            running_type_counts[active_shot.shot_type] = (
-                running_type_counts.get(active_shot.shot_type, 0) + 1
+        if rescued_n > 0:
+            print(f"[FeatherIQ] Rescued {rescued_n} blurred shuttle detections in ballistic corridors.")
+            ballistic_pts, arc_ids, flight_arcs = build_ballistic_arcs(
+                frame_candidates, fps, width, height, net_tape_y=net_tape_y
             )
-            shot_ptr += 1
-            hit_just_happened = True
+        detection_rate = round(
+            sum(1 for p in ballistic_pts if p is not None) / max(1, total_frames), 3
+        )
 
-        # Reset trail across gaps, arc changes, or hits so it NEVER draws false lines/hooks
-        s_pt = ballistic_pts[frame_idx] if frame_idx < len(ballistic_pts) else None
-        cur_arc_id = arc_ids[frame_idx] if frame_idx < len(arc_ids) else 0
-        if s_pt is None or cur_arc_id == 0:
-            trail.clear()
-            trail_arc_id = 0
-        else:
-            if (
-                hit_just_happened
-                or cur_arc_id != trail_arc_id
-                or (
-                    trail
-                    and math.hypot(s_pt[0] - trail[-1][0], s_pt[1] - trail[-1][1]) > max_trail_step
-                )
-            ):
-                trail.clear()
-                trail_arc_id = cur_arc_id
-            trail.append(s_pt)
-            if len(trail) > 7:
-                trail.pop(0)
+        _report(61, "Segmenting rallies & classifying shots")
+        rally_hits_full, active_intervals = segment_rally_hits_state_machine(
+            flight_arcs,
+            ballistic_pts,
+            frame_players,
+            fps,
+            width,
+            height,
+            match_format,
+            far_corridor_x=(far_l[0], far_r[0]),
+            airspace_polygon=airspace_poly,
+            net_tape_y=net_tape_y,
+            net_floor_y=net_floor_y,
+            H=H,
+        )
+        hits_simple = [(hf, lbl) for (hf, lbl, _, _) in rally_hits_full]
+        arc_by_hit = {hf: arc for (hf, _, _, arc) in rally_hits_full}
 
-        m_pt = minimap_shuttle_pts[frame_idx] if frame_idx < len(minimap_shuttle_pts) else None
-        if m_pt is None:
-            minimap_trail.clear()
-        else:
-            if hit_just_happened:
-                minimap_trail = [m_pt]
-            else:
-                minimap_trail.append(m_pt)
-                if len(minimap_trail) > 6:
-                    minimap_trail.pop(0)
-
-        p_data = frame_players[frame_idx] if frame_idx < len(frame_players) else {}
-        p_px = {lbl: d["foot_px"] for lbl, d in p_data.items()}
-        p_m = {lbl: d["court_m"] for lbl, d in p_data.items()}
-        p_obs = {lbl: bool(d.get("observed", True)) for lbl, d in p_data.items()}
-
-        annotated = draw_hud(
-            frame,
+        shots = build_shot_events(
+            hits_simple,
+            ballistic_pts,
+            frame_players,
+            H,
             H_inv,
-            p_px,
-            p_m,
-            running_type_counts,
-            trail,
-            minimap_trail,
-            active_shot,
-            active_shot_count,
-            speed_confidence,
-            player_observed=p_obs,
+            fps,
+            height,
+            frame_w=width,
+            arc_by_hit=arc_by_hit,
+            net_tape_y=net_tape_y,
         )
-        writer.write(annotated)
-        frame_idx += 1
-        if total_frames > 0 and frame_idx % 15 == 0:
-            _report(
-                64 + int(round(16 * min(1.0, float(frame_idx) / float(total_frames)))),
-                "Rendering analytics HUD overlay",
-            )
 
-    cap.release()
-    writer.release()
-    _report(80, "Encoding annotated MP4 video")
-
-    def _run_video_only_ffmpeg() -> None:
-        vid_proc = subprocess.run(
-            [
-                "ffmpeg", "-y", "-i", str(raw_out),
-                "-map", "0:v:0", "-an",
-                "-c:v", "libx264", "-preset", "fast", "-crf", "23",
-                "-pix_fmt", "yuv420p", "-movflags", "+faststart",
-                str(output_path),
-            ],
-            capture_output=True,
-            text=True,
+        minimap_shuttle_pts = compute_minimap_shuttle_positions(
+            shots, ballistic_pts, H_inv, total_frames
         )
-        if vid_proc.returncode != 0:
-            raise RuntimeError(
-                f"FFmpeg video export failed: {(vid_proc.stderr or '')[-500:]}"
-            )
 
-    if has_audio_track(input_path):
-        mux_proc = subprocess.run(
-            [
-                "ffmpeg", "-y",
-                "-i", str(raw_out),
-                "-i", str(input_path),
-                "-map", "0:v:0",
-                "-map", "1:a:0?",
-                "-c:v", "libx264", "-preset", "fast", "-crf", "23",
-                "-pix_fmt", "yuv420p",
-                "-c:a", "aac", "-b:a", "160k",
-                "-shortest",
-                "-movflags", "+faststart",
-                str(output_path),
-            ],
-            capture_output=True,
-            text=True,
+        shot_type_counts: Dict[str, int] = {t: 0 for t in ALL_SHOT_TYPES}
+        for s in shots:
+            shot_type_counts[s.shot_type] = shot_type_counts.get(s.shot_type, 0) + 1
+        players_tracked = sorted(
+            {lbl for p_map in frame_players for lbl in p_map.keys()}
         )
-        if mux_proc.returncode != 0:
-            print(
-                "[FeatherIQ] Audio muxing failed; falling back to video-only export: "
-                + (mux_proc.stderr or "")[-500:]
+        active_range = (shots[0].hit_frame, shots[-1].end_frame) if shots else None
+        doubles_formation = (
+            compute_doubles_formation_stats(frame_players, active_range)
+            if match_format == "doubles"
+            else None
+        )
+        if active_intervals:
+            rally_active_sec = round(
+                sum(max(1, e - s + 1) for s, e in active_intervals) / max(fps, 1.0),
+                1,
             )
+        elif shots:
+            rally_active_sec = round(
+                (shots[-1].end_frame - shots[0].hit_frame) / max(fps, 1.0), 1
+            )
+        else:
+            rally_active_sec = 0.0
+        dead_time_sec = round(max(0.0, (total_frames / max(fps, 1.0)) - rally_active_sec), 1)
+
+        # Pass 2: Render glassmorphic HUD overlays and encode H.264 MP4
+        _report(64, "Rendering analytics HUD overlay")
+        print(
+            f"[FeatherIQ] Pass 2: Rendering HUD ({len(shots)} shots, players={players_tracked})..."
+        )
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        raw_out = output_path.with_suffix(".raw.mp4")
+        writer = cv2.VideoWriter(
+            str(raw_out), cv2.VideoWriter_fourcc(*"mp4v"), fps, (width, height)
+        )
+
+        cap = cv2.VideoCapture(str(work_input_path))
+        trail: List[Tuple[float, float]] = []
+        trail_arc_id = 0
+        minimap_trail: List[Tuple[float, float]] = []
+        shot_ptr = 0
+        active_shot: Optional[ShotEvent] = None
+        active_shot_count = 0
+        running_type_counts: Dict[str, int] = {t: 0 for t in ALL_SHOT_TYPES}
+
+        max_trail_step = 0.11 * width
+        frame_idx = 0
+        while True:
+            ret, frame = cap.read()
+            if not ret:
+                break
+
+            hit_just_happened = False
+            while shot_ptr < len(shots) and shots[shot_ptr].hit_frame <= frame_idx:
+                active_shot = shots[shot_ptr]
+                active_shot_count = shot_ptr + 1
+                running_type_counts[active_shot.shot_type] = (
+                    running_type_counts.get(active_shot.shot_type, 0) + 1
+                )
+                shot_ptr += 1
+                hit_just_happened = True
+
+            # Reset trail across gaps, arc changes, or hits so it NEVER draws false lines/hooks
+            s_pt = ballistic_pts[frame_idx] if frame_idx < len(ballistic_pts) else None
+            cur_arc_id = arc_ids[frame_idx] if frame_idx < len(arc_ids) else 0
+            if s_pt is None or cur_arc_id == 0:
+                trail.clear()
+                trail_arc_id = 0
+            else:
+                if (
+                    hit_just_happened
+                    or cur_arc_id != trail_arc_id
+                    or (
+                        trail
+                        and math.hypot(s_pt[0] - trail[-1][0], s_pt[1] - trail[-1][1]) > max_trail_step
+                    )
+                ):
+                    trail.clear()
+                    trail_arc_id = cur_arc_id
+                trail.append(s_pt)
+                if len(trail) > 7:
+                    trail.pop(0)
+
+            m_pt = minimap_shuttle_pts[frame_idx] if frame_idx < len(minimap_shuttle_pts) else None
+            if m_pt is None:
+                minimap_trail.clear()
+            else:
+                if hit_just_happened:
+                    minimap_trail = [m_pt]
+                else:
+                    minimap_trail.append(m_pt)
+                    if len(minimap_trail) > 6:
+                        minimap_trail.pop(0)
+
+            p_data = frame_players[frame_idx] if frame_idx < len(frame_players) else {}
+            p_px = {lbl: d["foot_px"] for lbl, d in p_data.items()}
+            p_m = {lbl: d["court_m"] for lbl, d in p_data.items()}
+            p_obs = {lbl: bool(d.get("observed", True)) for lbl, d in p_data.items()}
+
+            annotated = draw_hud(
+                frame,
+                H_inv,
+                p_px,
+                p_m,
+                running_type_counts,
+                trail,
+                minimap_trail,
+                active_shot,
+                active_shot_count,
+                speed_confidence,
+                player_observed=p_obs,
+            )
+            writer.write(annotated)
+            frame_idx += 1
+            if total_frames > 0 and frame_idx % 15 == 0:
+                _report(
+                    64 + int(round(16 * min(1.0, float(frame_idx) / float(total_frames)))),
+                    "Rendering analytics HUD overlay",
+                )
+
+        cap.release()
+        writer.release()
+        _report(80, "Encoding annotated MP4 video")
+
+        def _run_video_only_ffmpeg() -> None:
+            vid_proc = subprocess.run(
+                [
+                    "ffmpeg", "-y", "-i", str(raw_out),
+                    "-map", "0:v:0", "-an",
+                    "-c:v", "libx264", "-preset", "fast", "-crf", "23",
+                    "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+                    str(output_path),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            if vid_proc.returncode != 0:
+                raise RuntimeError(
+                    f"FFmpeg video export failed: {(vid_proc.stderr or '')[-500:]}"
+                )
+
+        if has_audio_track(work_input_path):
+            mux_proc = subprocess.run(
+                [
+                    "ffmpeg", "-y",
+                    "-i", str(raw_out),
+                    "-i", str(work_input_path),
+                    "-map", "0:v:0",
+                    "-map", "1:a:0?",
+                    "-c:v", "libx264", "-preset", "fast", "-crf", "23",
+                    "-pix_fmt", "yuv420p",
+                    "-c:a", "aac", "-b:a", "160k",
+                    "-shortest",
+                    "-movflags", "+faststart",
+                    str(output_path),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            if mux_proc.returncode != 0:
+                print(
+                    "[FeatherIQ] Audio muxing failed; falling back to video-only export: "
+                    + (mux_proc.stderr or "")[-500:]
+                )
+                _run_video_only_ffmpeg()
+        else:
             _run_video_only_ffmpeg()
-    else:
-        _run_video_only_ffmpeg()
 
-    raw_out.unlink(missing_ok=True)
-    _report(85, "Video analysis complete")
+        raw_out.unlink(missing_ok=True)
+        _report(85, "Video analysis complete")
 
-    summary = {
-        "fps": round(fps, 2),
-        "speed_confidence": speed_confidence,
-        "total_shots": len(shots),
-        "max_speed_kmh": max((s.speed_kmh for s in shots if s.speed_kmh is not None), default=None),
-        "avg_quality_score": round(
-            sum(s.quality_score for s in shots) / len(shots), 1
-        ) if shots else 0.0,
-        "distance_covered_ft": {k: round(v * 3.28084, 1) for k, v in distances_m.items()},
-        "shot_type_counts": shot_type_counts,
-        "players_tracked": players_tracked,
-        "shuttle_tracker": shuttle_engine_name,
-        "shuttle_detection_rate": detection_rate,
-        "calibration_preset": calibration_preset,
-        "total_frames": total_frames,
-        "rally_active_sec": rally_active_sec,
-        "dead_time_sec": dead_time_sec,
-        **({"doubles_formation_pct": doubles_formation} if doubles_formation is not None else {}),
-    }
+        summary = {
+            "fps": round(fps, 2),
+            "speed_confidence": speed_confidence,
+            "total_shots": len(shots),
+            "max_speed_kmh": max((s.speed_kmh for s in shots if s.speed_kmh is not None), default=None),
+            "avg_quality_score": round(
+                sum(s.quality_score for s in shots) / len(shots), 1
+            ) if shots else 0.0,
+            "distance_covered_ft": {k: round(v * 3.28084, 1) for k, v in distances_m.items()},
+            "shot_type_counts": shot_type_counts,
+            "players_tracked": players_tracked,
+            "shuttle_tracker": shuttle_engine_name,
+            "shuttle_detection_rate": detection_rate,
+            "calibration_preset": calibration_preset,
+            "total_frames": total_frames,
+            "rally_active_sec": rally_active_sec,
+            "dead_time_sec": dead_time_sec,
+            **({"doubles_formation_pct": doubles_formation} if doubles_formation is not None else {}),
+        }
 
-    return {
-        "summary": summary,
-        "shots": [asdict(s) for s in shots],
-    }
+        return {
+            "summary": summary,
+            "shots": [asdict(s) for s in shots],
+        }
+    finally:
+        if temp_norm_path is not None:
+            temp_norm_path.unlink(missing_ok=True)
 
 
 def _parse_corners_arg(raw: str) -> List[List[float]]:
