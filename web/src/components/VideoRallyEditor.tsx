@@ -309,11 +309,11 @@ export default function VideoRallyEditor({
         !videoProbe.canDecodeVideo ? (
           videoFile.size > MAX_CLIP_UPLOAD_BYTES ? (
             <p className="rounded-lg border border-rose-500/40 bg-rose-950/40 px-3 py-2 text-xs text-rose-200">
-              {sourceSummary} exceeds 250 MB and this browser cannot decode/convert its codec locally (common with iPhone 10-bit HDR HEVC .MOV on Windows). Upload directly from iPhone Safari, trim a shorter clip, or set iPhone Camera → Formats → Most Compatible.
+              {sourceSummary} exceeds 500 MB and this browser cannot decode/convert its codec locally (common with iPhone 10-bit HDR HEVC .MOV on Windows). Upload directly from iPhone Safari, trim a shorter clip, or set iPhone Camera → Formats → Most Compatible.
             </p>
           ) : (
             <p className="rounded-lg border border-amber-500/30 bg-amber-950/30 px-3 py-2 text-xs text-amber-200">
-              {sourceSummary} — browser WebCodecs cannot convert this codec locally, so Full Video mode will upload the original file directly for server-side FFmpeg processing.
+              {sourceSummary} — browser WebCodecs cannot convert this codec locally — Full Video mode will upload the original file directly and the Vision AI worker will normalize &amp; compress it to 1080p MP4 during analysis.
             </p>
           )
         ) : (
@@ -351,7 +351,7 @@ export default function VideoRallyEditor({
               : videoProbe?.needsOptimization &&
                   !videoProbe.canDecodeVideo &&
                   videoFile.size <= MAX_CLIP_UPLOAD_BYTES
-                ? `Uploading the original ${formatFileSize(videoFile.size)} file directly for server-side processing. Calibrate the court below and click Analyze.`
+                ? `Uploading the original ${formatFileSize(videoFile.size)} file directly — Vision AI worker will normalize & compress it to 1080p MP4 during analysis. Calibrate the court below and click Analyze.`
                 : `Uploading the full ${formatFileSize(videoFile.size)} clip without trimming. Calibrate the court below and click Analyze.`}
           </span>
           <button

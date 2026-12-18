@@ -263,10 +263,14 @@ export default function HomePage() {
 
     try {
       if (editorMode === "full") {
+        const canUploadRawFallback =
+          Boolean(videoProbe && !videoProbe.canDecodeVideo) &&
+          videoFile.size <= MAX_CLIP_UPLOAD_BYTES;
         const shouldOptimizeFull =
-          Boolean(videoProbe?.needsOptimization) ||
-          videoFile.size > MAX_CLIP_UPLOAD_BYTES ||
-          !videoFile.name.toLowerCase().endsWith(".mp4");
+          !canUploadRawFallback &&
+          (Boolean(videoProbe?.needsOptimization) ||
+            videoFile.size > MAX_CLIP_UPLOAD_BYTES ||
+            !videoFile.name.toLowerCase().endsWith(".mp4"));
 
         let fileToUpload = videoFile;
         if (shouldOptimizeFull) {

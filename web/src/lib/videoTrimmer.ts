@@ -1,4 +1,4 @@
-export const MAX_CLIP_UPLOAD_BYTES = 250 * 1024 * 1024; // Matches server MAX_SINGLE_UPLOAD_BYTES (250 MiB)
+export const MAX_CLIP_UPLOAD_BYTES = 500 * 1024 * 1024; // Matches server MAX_SINGLE_UPLOAD_BYTES (500 MiB)
 export const MAX_FULL_VIDEO_DURATION_SEC = 120; // 2 minutes max for 1-click full-video upload
 export const MAX_TARGET_LONG_EDGE = 1920;
 export const MAX_TARGET_SHORT_EDGE = 1080;
@@ -392,7 +392,7 @@ export async function probeVideoFile(file: File): Promise<VideoProbeInfo> {
 /**
  * Prepare a video clip for upload: trims (if requested) and automatically converts/compresses
  * .MOV / >1080p / non-H.264 / high-bitrate sources into a max-1080p H.264 MP4 preserving native FPS & audio.
- * Falls back to uploading the raw file if WebCodecs fails and the file is <= 250 MiB (Full Video mode).
+ * Falls back to uploading the raw file if WebCodecs fails and the file is <= 500 MiB (Full Video mode).
  */
 export async function prepareVideoClip({
   file,
@@ -565,7 +565,7 @@ export async function prepareVideoClip({
 
       if (buffer.byteLength > MAX_CLIP_UPLOAD_BYTES) {
         throw new Error(
-          `Processed clip (${formatFileSize(buffer.byteLength)}) exceeds the 250 MB per-upload limit. Shorten this rally segment.`
+          `Processed clip (${formatFileSize(buffer.byteLength)}) exceeds the 500 MB per-upload limit. Shorten this rally segment.`
         );
       }
 
@@ -611,7 +611,7 @@ export async function prepareVideoClip({
           "Browser could not convert this codec locally; uploading original file directly."
         );
       }
-      if (err instanceof Error && err.message.includes("250 MB")) {
+      if (err instanceof Error && err.message.includes("500 MB")) {
         throw err;
       }
       throw new Error(CODEC_UNSUPPORTED_ERROR);

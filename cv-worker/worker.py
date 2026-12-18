@@ -274,7 +274,10 @@ def process_next_job() -> bool:
     reporter = ProgressReporter(str(match_id))
     with tempfile.TemporaryDirectory() as tmpdir:
         tmp = Path(tmpdir)
-        raw_path = tmp / "input.mp4"
+        raw_ext = Path(raw_key).suffix.lower()
+        if not raw_ext or len(raw_ext) > 8 or not raw_ext[1:].isalnum():
+            raw_ext = ".mp4"
+        raw_path = tmp / f"input{raw_ext}"
         out_path = tmp / "annotated.mp4"
         annotated_key = f"annotated/{match_id}.mp4"
 
