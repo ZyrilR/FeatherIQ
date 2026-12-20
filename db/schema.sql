@@ -25,6 +25,7 @@ CREATE TABLE IF NOT EXISTS matches (
     speed_confidence TEXT, -- 'high' (120fps+), 'medium' (60fps), 'estimated' (30fps)
     court_corners JSONB NOT NULL, -- [[x1,y1], [x2,y2], [x3,y3], [x4,y4]] normalized 0..1
     calibration_preset TEXT NOT NULL DEFAULT 'full_doubles',
+    player_anchors JSONB, -- optional calibration-frame player anchors {seekSec, players: {P1..P4}}
     summary_stats JSONB, -- total shots, avg/max smash speed, distance covered, etc.
     coaching_feedback JSONB, -- Gemini AI assessment: strengths, weaknesses, drills
     status TEXT NOT NULL DEFAULT 'queued' CHECK (status IN ('queued', 'processing', 'completed', 'failed')),
@@ -70,3 +71,4 @@ CREATE INDEX IF NOT EXISTS idx_jobs_status ON analysis_jobs(status, created_at A
 -- Idempotent column upgrades for existing databases
 ALTER TABLE matches ADD COLUMN IF NOT EXISTS progress_pct INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE matches ADD COLUMN IF NOT EXISTS progress_stage TEXT;
+ALTER TABLE matches ADD COLUMN IF NOT EXISTS player_anchors JSONB;

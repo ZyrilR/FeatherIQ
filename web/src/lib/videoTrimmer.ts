@@ -101,6 +101,22 @@ export function computeTargetDimensions(
   };
 }
 
+export function snapToStandardFps(fps: number | null | undefined): number | undefined {
+  if (fps === null || fps === undefined || !Number.isFinite(fps) || fps <= 0) {
+    return undefined;
+  }
+  const standardRates = [23.976, 24, 25, 29.97, 30, 48, 50, 59.94, 60, 100, 119.88, 120, 240];
+  for (const std of standardRates) {
+    if (Math.abs(fps - std) / std <= 0.005) {
+      return std;
+    }
+  }
+  if (fps <= 36) return 30;
+  if (fps <= 72) return 60;
+  if (fps <= 144) return 120;
+  return Math.round(fps);
+}
+
 export function computeTargetVideoBitrate(
   width: number,
   height: number,
@@ -483,6 +499,7 @@ export async function prepareVideoClip({
         target,
       });
 
+      const snappedFrameRate = snapToStandardFps(probe.fps);
       const videoOptions = shouldTranscodeVideo
         ? {
             codec: "avc" as const,
@@ -493,6 +510,7 @@ export async function prepareVideoClip({
                   fit: "fill" as const,
                 }
               : {}),
+            ...(snappedFrameRate ? { frameRate: snappedFrameRate } : {}),
             allowTransformationMetadata: false,
             quality: new mb.Quality({
               bitrate: clipVideoBitrateBps,

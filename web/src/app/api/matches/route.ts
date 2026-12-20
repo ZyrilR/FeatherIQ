@@ -95,6 +95,7 @@ export async function POST(req: Request) {
       rawVideoKey,
       courtCorners,
       calibrationPreset = "full_doubles",
+      playerAnchors = null,
     } = body;
 
     if (!isValidCalibrationPreset(calibrationPreset)) {
@@ -111,11 +112,19 @@ export async function POST(req: Request) {
       );
     }
 
+    const sanitizedAnchors =
+      playerAnchors &&
+      typeof playerAnchors === "object" &&
+      !Array.isArray(playerAnchors) &&
+      typeof (playerAnchors as Record<string, unknown>).players === "object"
+        ? JSON.stringify(playerAnchors)
+        : null;
+
     await ensureMatchProgressSchema();
     const sql = getDb();
     const inserted = await sql`
       INSERT INTO matches (
-        title, match_format, target_player_label, raw_video_key, court_corners, calibration_preset, status, progress_pct, progress_stage
+        title, match_format, target_player_label, raw_video_key, court_corners, calibration_preset, player_anchors, status, progress_pct, progress_stage
       ) VALUES (
         ${title || "Untitled Rally"},
         ${matchFormat === "singles" ? "singles" : "doubles"},
@@ -123,6 +132,7 @@ export async function POST(req: Request) {
         ${rawVideoKey},
         ${JSON.stringify(courtCorners)}::jsonb,
         ${calibrationPreset},
+        ${sanitizedAnchors}::jsonb,
         'queued',
         0,
         'Waiting in queue for Vision AI worker'

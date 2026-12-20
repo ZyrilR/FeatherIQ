@@ -16,6 +16,7 @@ export async function ensureMatchProgressSchema(): Promise<void> {
       const sql = getDb();
       await sql`ALTER TABLE matches ADD COLUMN IF NOT EXISTS progress_pct INTEGER NOT NULL DEFAULT 0`;
       await sql`ALTER TABLE matches ADD COLUMN IF NOT EXISTS progress_stage TEXT`;
+      await sql`ALTER TABLE matches ADD COLUMN IF NOT EXISTS player_anchors JSONB`;
     })().catch((err) => {
       progressSchemaPromise = null;
       throw err;
