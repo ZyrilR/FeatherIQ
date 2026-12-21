@@ -27,6 +27,8 @@ export interface DetectedPlayerAnchor {
 
 export interface SerializedPlayerAnchorEntry {
   footNorm: [number, number];
+  headNorm?: [number, number];
+  boxNorm?: [number, number, number, number];
   courtM: [number, number];
   torsoLab: [number, number, number] | null;
 }
@@ -340,6 +342,8 @@ export function serializePlayerAnchors(
   for (const a of anchors) {
     players[a.label] = {
       footNorm: a.footNorm,
+      headNorm: a.headNorm,
+      boxNorm: a.boxNorm,
       courtM: a.courtM,
       torsoLab: a.torsoLab,
     };
