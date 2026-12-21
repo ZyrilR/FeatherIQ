@@ -194,7 +194,7 @@ The match summary (including shot_type_counts, players_tracked, rally_active_sec
 When evaluating {target_player}'s shots, reference concrete shot telemetry where relevant:
 - Shot placement: start_x_m/start_y_m -> landing_x_m/landing_y_m (court width 0..6.1m, far baseline 0m, net 6.7m, near baseline 13.4m)
 - Contact posture & zone: contact_posture (overhead / mid / underhand) and court_zone (front / mid / rear) to identify late underhand retrievals or poor shot selection
-- Shot speed provenance: speed_kmh uses drag_launch_est (estimated off-racket launch speed solved via a 2D feather-shuttlecock aerodynamic drag ODE from court positions and audio-snapped flight time, NOT radar-measured) and may be null when speed_provenance is "unavailable" (do not treat null speed as a slow shot)
+- Shot speed provenance: speed_kmh uses `tracked_drag_ode` (windowed TrackNetV3/motion-blob shuttle tracking anchored to the Cohen & Clanet 2D feather-shuttlecock drag ODE) or `drag_launch_est` (endpoint 2D drag ODE fallback from court positions and audio-snapped flight time), NOT radar-measured, and may be null when speed_provenance is "unavailable" (do not treat null speed as a slow shot)
 - Doubles spacing (if present in summary): doubles_formation_pct (front_back_pct vs side_by_side_pct vs bunched_pct) to advise on doubles rotation
 
 Return ONLY valid JSON with keys: "summary" (string), "strengths" (list of 2-3 strings),

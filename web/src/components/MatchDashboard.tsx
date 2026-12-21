@@ -37,7 +37,10 @@ interface MatchRecord {
     shot_type_counts?: Record<string, number>;
     players_tracked?: string[];
     engine?: string;
-    speed_method?: string;
+    speed_method?: "tracked_drag_ode" | "drag_launch_est" | "avg_horizontal_est" | string;
+    tracked_speed_shots?: number;
+    camera_stabilized?: boolean;
+    pose_gated_peaks_count?: number;
     shuttle_tracker?: string;
     shuttle_detection_rate?: number | null;
   };
@@ -426,13 +429,15 @@ export default function MatchDashboard({
             })()}
           </div>
           <p className="mt-0.5 text-[11px] text-slate-400">
-            {stats.speed_method === "drag_launch_est"
-              ? "Drag-solved launch est."
-              : stats.speed_method === "avg_horizontal_est"
-                ? "Avg horizontal est."
-                : match.speed_confidence === "high"
-                  ? "High-FPS peak"
-                  : "Off-racket estimate"}
+            {stats.speed_method === "tracked_drag_ode"
+              ? "Tracked drag ODE est."
+              : stats.speed_method === "drag_launch_est"
+                ? "Drag-solved launch est."
+                : stats.speed_method === "avg_horizontal_est"
+                  ? "Avg horizontal est."
+                  : match.speed_confidence === "high"
+                    ? "High-FPS peak"
+                    : "Off-racket estimate"}
           </p>
         </div>
         <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">

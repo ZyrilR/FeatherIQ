@@ -31,6 +31,12 @@ from scipy.ndimage import median_filter
 from scipy.optimize import least_squares
 from scipy.signal import butter, find_peaks, sosfiltfilt
 
+from sam_tracker import query_swing_activity
+from shuttle_window import (
+    NOMINAL_LAUNCH_DEG,
+    solve_shuttle_speed_from_observations,
+)
+
 COURT_WIDTH_M = 6.1
 COURT_LENGTH_M = 13.4
 NET_Y_M = 6.7
@@ -142,6 +148,7 @@ PASS2_SCHEMA = {
             "items": {
                 "type": "object",
                 "properties": {
+                    "window_id": {"type": "integer"},
                     "timestamp_sec": {"type": "number"},
                     "player_label": {"type": "string"},
                     "shot_type": {"type": "string"},
@@ -171,6 +178,8 @@ PASS2_SCHEMA = {
                 "type": "object",
                 "properties": {
                     "shot_number": {"type": "integer"},
+                    "window_id": {"type": "integer"},
+                    "timestamp_sec": {"type": "number"},
                     "player_label": {"type": "string"},
                     "shot_type": {"type": "string"},
                     "contact_posture": {"type": "string"},
@@ -598,6 +607,117 @@ def _enrich_peaks_with_zones(
     return enriched
 
 
+def gate_and_augment_candidates_with_pose(
+    audio_peaks: List[Dict[str, float]],
+    swing_kinematics: Optional[Dict],
+    player_tracks: Optional[List[Dict[str, Dict]]],
+    fps: float,
+    match_format: str = "doubles",
+    min_audio_swing: float = 0.35,
+    high_snr_bypass: float = 9.0,
+    visual_peak_thresh: float = 0.78,
+) -> List[Dict]:
+    """
+    Gate raw audio impact peaks using on-court player pose swing scores (rejecting
+    neighboring-court pops, hall music, and shouting), and discover quiet visual
+    swings/lunges (low serves, net touches, defensive blocks) missed by audio DSP.
+    Falls back cleanly to _enrich_peaks_with_zones when swing_kinematics is empty.
+    """
+    players_kin = (
+        swing_kinematics.get("players")
+        if isinstance(swing_kinematics, dict) and isinstance(swing_kinematics.get("players"), dict)
+        else {}
+    )
+    if not players_kin:
+        return _enrich_peaks_with_zones(audio_peaks, player_tracks, fps)
+
+    kept: List[Dict] = []
+    kept_times: List[float] = []
+    rejected_cnt = 0
+
+    for p in (audio_peaks or []):
+        t_sec = float(p["t_sec"])
+        strength = float(p.get("strength", 0.0))
+        act = query_swing_activity(swing_kinematics, t_sec, half_win_before=0.18, half_win_after=0.14)
+        if not act:
+            continue
+
+        scores = {lbl: round(float(d["swing_score"]), 2) for lbl, d in sorted(act.items())}
+        best_slot = max(act.keys(), key=lambda lbl: float(act[lbl]["swing_score"]))
+        best_score = float(act[best_slot]["swing_score"])
+        best_posture = str(act[best_slot]["pose_posture"])
+
+        keep_peak = (best_score >= min_audio_swing) or (
+            strength >= high_snr_bypass and best_score >= 0.18
+        )
+        if not keep_peak:
+            rejected_cnt += 1
+            continue
+
+        item = dict(p)
+        item["source"] = "audio+pose"
+        item["pose_confirmed"] = bool(best_score >= 0.42)
+        item["pose_score"] = round(best_score, 3)
+        item["likely_hitter"] = best_slot
+        item["pose_posture"] = best_posture
+        item["swing_scores"] = scores
+        kept.append(item)
+        kept_times.append(t_sec)
+
+    # Discover quiet visual hits (local maxima of max-slot swing_score without audio peak)
+    all_visual_events: List[Tuple[float, str, float, str]] = []
+    for slot, samples in players_kin.items():
+        if len(samples) < 3:
+            continue
+        for k in range(1, len(samples) - 1):
+            cur = samples[k]
+            v = float(cur.get("swing_score", 0.0))
+            if v < visual_peak_thresh:
+                continue
+            v_prev = float(samples[k - 1].get("swing_score", 0.0))
+            v_next = float(samples[k + 1].get("swing_score", 0.0))
+            if v >= v_prev and v >= v_next:
+                all_visual_events.append(
+                    (float(cur["t_sec"]), slot, v, str(cur.get("pose_posture", "mid")))
+                )
+
+    all_visual_events.sort(key=lambda e: e[2], reverse=True)
+    added_visual: List[Dict] = []
+    vis_times: List[float] = []
+    for t_v, slot_v, sc_v, pos_v in all_visual_events:
+        if any(abs(t_v - kt) <= 0.22 for kt in kept_times):
+            continue
+        if any(abs(t_v - vt) < 0.25 for vt in vis_times):
+            continue
+        act_v = query_swing_activity(swing_kinematics, t_v, half_win_before=0.14, half_win_after=0.14)
+        scores_v = {lbl: round(float(d["swing_score"]), 2) for lbl, d in sorted(act_v.items())}
+        added_visual.append(
+            {
+                "t_sec": round(t_v, 3),
+                "strength": 0.0,
+                "onset": 0.0,
+                "tier": "visual",
+                "source": "visual_swing",
+                "pose_confirmed": True,
+                "pose_score": round(sc_v, 3),
+                "likely_hitter": slot_v,
+                "pose_posture": pos_v,
+                "swing_scores": scores_v,
+            }
+        )
+        vis_times.append(t_v)
+
+    combined = kept + added_visual
+    combined.sort(key=lambda x: float(x["t_sec"]))
+    combined = _enrich_peaks_with_zones(combined, player_tracks, fps)
+    print(
+        f"[FeatherIQ] Pose peak gating: kept {len(kept)}/{len(audio_peaks or [])} audio peaks "
+        f"(rejected {rejected_cnt} off-court/noise), +{len(added_visual)} quiet visual swing(s).",
+        flush=True,
+    )
+    return combined
+
+
 def _is_daily_quota_error(exc: Exception) -> bool:
     """Return True if the error indicates an exhausted daily/plan quota (do not retry same model)."""
     msg = str(exc).lower()
@@ -738,8 +858,9 @@ def _find_suspicious_gap_windows(
     audio_peaks: List[Dict[str, float]],
     duration_sec: float,
     match_format: str,
+    swing_kinematics: Optional[Dict] = None,
 ) -> List[Dict]:
-    """Identify missed-shot, same-side conflict, and trailing dead-ball audit windows."""
+    """Identify missed-shot, same-side conflict, hitter-pose mismatch, and trailing dead-ball audit windows."""
     if not raw_shots:
         return []
 
@@ -761,7 +882,12 @@ def _find_suspicious_gap_windows(
             used_peaks.add(best_p)
 
     unused_peaks = [
-        {"t_sec": round(peak_times[i], 3), "strength": float(audio_peaks[i].get("strength", 0.0))}
+        {
+            "t_sec": round(peak_times[i], 3),
+            "strength": float(audio_peaks[i].get("strength", 0.0)),
+            "pose_confirmed": bool(audio_peaks[i].get("pose_confirmed", False)),
+            "source": str(audio_peaks[i].get("source", "audio")),
+        }
         for i in range(len(peak_times))
         if i not in used_peaks
     ]
@@ -784,7 +910,7 @@ def _find_suspicious_gap_windows(
                 }
             )
 
-    # 2) Same-side consecutive shots & long gaps with unused peaks (strength >= 3.0)
+    # 2) Same-side consecutive shots & long gaps with unused audio/visual-pose peaks
     for i in range(len(sorted_shots) - 1):
         a = sorted_shots[i]
         b = sorted_shots[i + 1]
@@ -798,37 +924,73 @@ def _find_suspicious_gap_windows(
         mid_peaks = [
             p
             for p in unused_peaks
-            if (t_a + 0.22) < p["t_sec"] < (t_b - 0.22) and p["strength"] >= 3.0
+            if (t_a + 0.18) < p["t_sec"] < (t_b - 0.18)
+            and (p["strength"] >= 3.0 or p["pose_confirmed"])
         ]
 
-        if side_a == side_b and dt >= 0.45:
+        if side_a == side_b and dt >= 0.32:
             opp = "far" if side_a == "near" else "near"
+            reason = (
+                f"rapid same-side pair ({lbl_a}->{lbl_b}, {dt:.2f}s) — check for missed fast "
+                f"{opp} block/net touch between or ghost hit"
+                if dt < 0.90
+                else (
+                    f"same-side repeat ({lbl_a}->{lbl_b}), expected {opp} hit between "
+                    f"or one shot is wrong/ghost"
+                )
+            )
             windows.append(
                 {
-                    "start_sec": round(max(0.0, t_a + 0.10), 2),
-                    "end_sec": round(min(duration_sec, t_b - 0.10), 2),
+                    "start_sec": round(max(0.0, t_a + 0.05), 2),
+                    "end_sec": round(min(duration_sec, t_b - 0.05), 2),
                     "shot_a_num": int(a.get("shot_number", i + 1)),
                     "shot_b_num": int(b.get("shot_number", i + 2)),
                     "shot_a_label": lbl_a,
                     "shot_b_label": lbl_b,
-                    "reason": (
-                        f"same-side repeat ({lbl_a}->{lbl_b}), expected {opp} hit between "
-                        f"or one shot is wrong/ghost"
-                    ),
+                    "reason": reason,
                     "unused_peaks": mid_peaks,
                 }
             )
-        elif dt >= 1.35 and mid_peaks:
+        elif dt >= 1.05 and mid_peaks:
             windows.append(
                 {
                     "start_sec": round(max(0.0, t_a + 0.10), 2),
                     "end_sec": round(min(duration_sec, t_b - 0.10), 2),
-                    "reason": f"long {dt:.2f}s gap containing {len(mid_peaks)} unused audio peak(s)",
+                    "reason": f"gap of {dt:.2f}s containing {len(mid_peaks)} unused candidate peak(s)",
                     "unused_peaks": mid_peaks,
                 }
             )
 
-    # 3) Suspicious trailing dead-ball shot check
+    # 3) Hitter-attribution conflicts against pose swing kinematics (doubles partner check)
+    if match_format == "doubles" and isinstance(swing_kinematics, dict) and swing_kinematics.get("players"):
+        for s in sorted_shots:
+            ts = float(s.get("timestamp_sec", 0.0))
+            lbl = str(s.get("player_label", "P1")).upper()
+            side = _side_of_player(lbl, match_format)
+            partners = [p for p in ("P1", "P2") if side == "near" and p != lbl] + [
+                p for p in ("P3", "P4") if side == "far" and p != lbl
+            ]
+            if not partners:
+                continue
+            partner = partners[0]
+            act = query_swing_activity(swing_kinematics, ts, half_win_before=0.16, half_win_after=0.14)
+            sc_cur = float(act.get(lbl, {}).get("swing_score", 0.0))
+            sc_prt = float(act.get(partner, {}).get("swing_score", 0.0))
+            if sc_prt >= 0.55 and sc_prt >= 1.8 * max(0.05, sc_cur):
+                windows.append(
+                    {
+                        "start_sec": round(max(0.0, ts - 0.25), 2),
+                        "end_sec": round(min(duration_sec, ts + 0.25), 2),
+                        "shot_num": int(s.get("shot_number", 0)),
+                        "reason": (
+                            f"hitter conflict on shot #{s.get('shot_number')}: credited {lbl} "
+                            f"(swing={sc_cur:.2f}) but partner {partner} swung harder (swing={sc_prt:.2f})"
+                        ),
+                        "unused_peaks": [],
+                    }
+                )
+
+    # 4) Suspicious trailing dead-ball shot check
     last = sorted_shots[-1]
     last_t = float(last.get("timestamp_sec", 0.0))
     dt_prev = (last_t - float(sorted_shots[-2].get("timestamp_sec", 0.0))) if len(sorted_shots) >= 2 else 0.0
@@ -850,6 +1012,375 @@ def _find_suspicious_gap_windows(
     return windows[:8]
 
 
+def _resolve_audit_timestamp(
+    raw_ts: float,
+    window_id: Optional[int],
+    window_map: List[Dict],
+) -> Optional[float]:
+    """
+    Validate a Pass 2 timestamp against window_map so Gemini ALWAYS maps to original
+    video time (`ORIG t = XX.XXXs`). If Gemini accidentally returned the stitched reel's
+    local playback timestamp, deterministically remap it back to original video time.
+    """
+    if not window_map:
+        return raw_ts
+
+    target_win: Optional[Dict] = None
+    if window_id is not None:
+        for wm in window_map:
+            if int(wm["window_id"]) == int(window_id):
+                target_win = wm
+                break
+
+    if target_win is not None:
+        if (target_win["orig_start"] - 0.18) <= raw_ts <= (target_win["orig_end"] + 0.18):
+            return max(target_win["orig_start"], min(target_win["orig_end"], raw_ts))
+        if (target_win["reel_start"] - 0.12) <= raw_ts <= (target_win["reel_end"] + 0.12):
+            remapped = target_win["orig_start"] + (raw_ts - target_win["reel_start"])
+            remapped = max(target_win["orig_start"], min(target_win["orig_end"], remapped))
+            print(
+                f"[FeatherIQ] Pass 2 timestamp remap (window #{target_win['window_id']}): "
+                f"reel {raw_ts:.3f}s -> orig {remapped:.3f}s",
+                flush=True,
+            )
+            return round(remapped, 3)
+        return None
+
+    # No window_id given: prefer direct original-window match first
+    for wm in window_map:
+        if (wm["orig_start"] - 0.18) <= raw_ts <= (wm["orig_end"] + 0.18):
+            return max(wm["orig_start"], min(wm["orig_end"], raw_ts))
+
+    # Fallback: check if raw_ts landed inside a stitched reel window segment
+    for wm in window_map:
+        if (wm["reel_start"] - 0.12) <= raw_ts <= (wm["reel_end"] + 0.12):
+            remapped = wm["orig_start"] + (raw_ts - wm["reel_start"])
+            remapped = max(wm["orig_start"], min(wm["orig_end"], remapped))
+            print(
+                f"[FeatherIQ] Pass 2 timestamp remap (auto window #{wm['window_id']}): "
+                f"reel {raw_ts:.3f}s -> orig {remapped:.3f}s",
+                flush=True,
+            )
+            return round(remapped, 3)
+
+    return None
+
+
+def render_contact_audit_reel(
+    video_path: Path,
+    gap_windows: List[Dict],
+    player_tracks: Optional[List[Dict[str, Dict]]],
+    fps: float,
+    out_audit_path: Path,
+    duration_sec: float,
+    target_fps: float = 15.0,
+    max_long_edge: int = 768,
+) -> List[Dict]:
+    """
+    Render a single compact 15 fps stitched audit reel where each suspicious window
+    is zoomed/cropped onto the active players with a high-contrast `ORIG t = XX.XXXs`
+    watermark, dark window slates, P1-P4 pills, and synchronized window audio.
+    Returns window_map mapping each window_id between original and reel timestamps.
+    """
+    if not gap_windows:
+        return []
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        raise RuntimeError(f"Could not open video for contact audit reel: {video_path}")
+
+    orig_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    orig_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    fps_safe = max(1.0, float(fps))
+    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+    if total_frames <= 0:
+        total_frames = max(1, int(round(duration_sec * fps_safe)))
+
+    # Uniform output resolution for the stitched reel
+    if orig_w >= orig_h:
+        aw = min(orig_w, max_long_edge)
+        ah = int(round(aw * (float(orig_h) / max(1.0, float(orig_w)))))
+    else:
+        ah = min(orig_h, max_long_edge)
+        aw = int(round(ah * (float(orig_w) / max(1.0, float(orig_h)))))
+    aw = max(64, (aw // 2) * 2)
+    ah = max(64, (ah // 2) * 2)
+
+    out_fps = float(min(target_fps, max(1.0, fps_safe)))
+    slate_frames = max(4, int(round(0.30 * out_fps)))
+    slate_dur = float(slate_frames) / out_fps
+
+    # Build expanded windows & crop boxes first so audio splicing matches exact durations
+    win_specs: List[Dict] = []
+    cur_reel_t = 0.0
+    for w_idx, gw in enumerate(gap_windows, start=1):
+        o_start = max(0.0, float(gw["start_sec"]) - 0.15)
+        o_end = min(duration_sec, max(o_start + 0.20, float(gw["end_sec"]) + 0.15))
+        f_lo = max(0, min(total_frames - 1, int(round(o_start * fps_safe))))
+        f_hi = max(f_lo + 1, min(total_frames - 1, int(round(o_end * fps_safe))))
+        n_out = max(2, int(round(((f_hi - f_lo) / fps_safe) * out_fps)))
+        seg_dur = float(n_out) / out_fps
+
+        # Zoom crop onto union of tracked players' bboxes in this window (min 45% of frame)
+        xs_min, ys_min, xs_max, ys_max = [], [], [], []
+        if player_tracks:
+            for f_c in range(f_lo, min(len(player_tracks), f_hi + 1), max(1, (f_hi - f_lo) // 8)):
+                for d in player_tracks[f_c].values():
+                    bb = d.get("bbox")
+                    if isinstance(bb, (list, tuple)) and len(bb) == 4:
+                        xs_min.append(float(bb[0]))
+                        ys_min.append(float(bb[1]))
+                        xs_max.append(float(bb[2]))
+                        ys_max.append(float(bb[3]))
+                    elif "head_px" in d and "foot_px" in d:
+                        xs_min.append(min(float(d["head_px"][0]), float(d["foot_px"][0])) - 40.0)
+                        xs_max.append(max(float(d["head_px"][0]), float(d["foot_px"][0])) + 40.0)
+                        ys_min.append(float(d["head_px"][1]) - 30.0)
+                        ys_max.append(float(d["foot_px"][1]) + 20.0)
+
+        if xs_min and ys_min:
+            ux0, uy0, ux1, uy1 = min(xs_min), min(ys_min), max(xs_max), max(ys_max)
+            uw = max(0.45 * orig_w, (ux1 - ux0) * 1.45)
+            uh = max(0.45 * orig_h, (uy1 - uy0) * 1.45)
+            cx = 0.5 * (ux0 + ux1)
+            cy = 0.5 * (uy0 + uy1)
+            # Keep reel aspect ratio so nothing distorts
+            target_ar = float(aw) / float(ah)
+            if (uw / max(1.0, uh)) > target_ar:
+                uh = uw / target_ar
+            else:
+                uw = uh * target_ar
+            uw = min(float(orig_w), uw)
+            uh = min(float(orig_h), uh)
+            cx0 = int(round(max(0.0, min(orig_w - uw, cx - 0.5 * uw))))
+            cy0 = int(round(max(0.0, min(orig_h - uh, cy - 0.5 * uh))))
+            cx1 = min(orig_w, cx0 + int(round(uw)))
+            cy1 = min(orig_h, cy0 + int(round(uh)))
+        else:
+            cx0, cy0, cx1, cy1 = 0, 0, orig_w, orig_h
+
+        reel_start = cur_reel_t + slate_dur
+        reel_end = reel_start + seg_dur
+        win_specs.append(
+            {
+                "window_id": w_idx,
+                "orig_start": round(o_start, 3),
+                "orig_end": round(o_end, 3),
+                "reel_start": round(reel_start, 3),
+                "reel_end": round(reel_end, 3),
+                "f_lo": f_lo,
+                "f_hi": f_hi,
+                "n_out": n_out,
+                "crop": (cx0, cy0, cx1, cy1),
+                "seg_dur": seg_dur,
+            }
+        )
+        cur_reel_t = reel_end
+
+    with_audio = _has_audio_stream(video_path)
+    out_audit_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_audio_path: Optional[Path] = None
+
+    if with_audio:
+        try:
+            tmp_audio_path = out_audit_path.with_suffix(".audit.m4a")
+            fc_parts: List[str] = []
+            concat_inputs: List[str] = []
+            for idx_w, ws in enumerate(win_specs):
+                fc_parts.append(
+                    f"anullsrc=r=22050:cl=mono:d={slate_dur:.4f}[sl{idx_w}]"
+                )
+                fc_parts.append(
+                    f"[0:a]atrim=start={ws['orig_start']:.4f}:end={ws['orig_start'] + ws['seg_dur']:.4f},"
+                    f"asetpts=PTS-STARTPTS,aresample=22050,aformat=channel_layouts=mono[au{idx_w}]"
+                )
+                concat_inputs.append(f"[sl{idx_w}][au{idx_w}]")
+            n_segs = len(win_specs) * 2
+            fc = ";".join(fc_parts) + f";{''.join(concat_inputs)}concat=n={n_segs}:v=0:a=1[aout]"
+            aproc = subprocess.run(
+                [
+                    "ffmpeg",
+                    "-y",
+                    "-i",
+                    str(video_path),
+                    "-filter_complex",
+                    fc,
+                    "-map",
+                    "[aout]",
+                    "-c:a",
+                    "aac",
+                    "-b:a",
+                    "96k",
+                    str(tmp_audio_path),
+                    "-loglevel",
+                    "error",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            if aproc.returncode != 0 or not tmp_audio_path.exists():
+                tmp_audio_path = None
+                with_audio = False
+        except Exception:
+            tmp_audio_path = None
+            with_audio = False
+
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-loglevel",
+        "warning",
+        "-nostats",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "bgr24",
+        "-s",
+        f"{aw}x{ah}",
+        "-framerate",
+        f"{out_fps:.4f}",
+        "-i",
+        "pipe:0",
+    ]
+    if with_audio and tmp_audio_path is not None:
+        cmd.extend(["-i", str(tmp_audio_path)])
+    cmd.extend(["-map", "0:v:0"])
+    if with_audio and tmp_audio_path is not None:
+        cmd.extend(["-map", "1:a:0?"])
+    cmd.extend(
+        [
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "23",
+            "-pix_fmt",
+            "yuv420p",
+        ]
+    )
+    if with_audio and tmp_audio_path is not None:
+        cmd.extend(["-c:a", "aac", "-b:a", "96k", "-shortest"])
+    else:
+        cmd.extend(["-an"])
+    cmd.extend(["-movflags", "+faststart", str(out_audit_path)])
+
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+    stderr_chunks: List[bytes] = []
+
+    def _drain() -> None:
+        if proc.stderr is None:
+            return
+        try:
+            while True:
+                ch = proc.stderr.read(4096)
+                if not ch:
+                    break
+                stderr_chunks.append(ch)
+        except Exception:
+            pass
+
+    t = threading.Thread(target=_drain, daemon=True)
+    t.start()
+
+    try:
+        for ws in win_specs:
+            # Slate card
+            slate = np.full((ah, aw, 3), 18, dtype=np.uint8)
+            line1 = f"WINDOW #{ws['window_id']}"
+            line2 = f"ORIG TIME: {ws['orig_start']:.2f}s - {ws['orig_end']:.2f}s"
+            (w1, _), _ = cv2.getTextSize(line1, cv2.FONT_HERSHEY_DUPLEX, 0.9, 2)
+            (w2, _), _ = cv2.getTextSize(line2, cv2.FONT_HERSHEY_DUPLEX, 0.6, 1)
+            cv2.putText(slate, line1, ((aw - w1) // 2, ah // 2 - 12), cv2.FONT_HERSHEY_DUPLEX, 0.9, (120, 245, 240), 2, cv2.LINE_AA)
+            cv2.putText(slate, line2, ((aw - w2) // 2, ah // 2 + 24), cv2.FONT_HERSHEY_DUPLEX, 0.6, (240, 240, 240), 1, cv2.LINE_AA)
+            slate_bytes = slate.tobytes()
+            if proc.stdin is not None:
+                for _ in range(slate_frames):
+                    try:
+                        proc.stdin.write(slate_bytes)
+                    except BrokenPipeError:
+                        break
+
+            cx0, cy0, cx1, cy1 = ws["crop"]
+            cw = max(1, cx1 - cx0)
+            ch = max(1, cy1 - cy0)
+            sx = float(aw) / float(cw)
+            sy = float(ah) / float(ch)
+            sample_indices = np.linspace(ws["f_lo"], ws["f_hi"], ws["n_out"], dtype=int)
+            for f_i in sample_indices:
+                cap.set(cv2.CAP_PROP_POS_FRAMES, int(f_i))
+                ok, frame = cap.read()
+                if not ok or frame is None:
+                    continue
+                crop = frame[cy0:cy1, cx0:cx1]
+                out_fr = cv2.resize(crop, (aw, ah), interpolation=cv2.INTER_AREA)
+
+                # Player pills mapped into zoomed crop space
+                pdata = player_tracks[f_i] if (player_tracks and f_i < len(player_tracks)) else {}
+                for lbl in sorted(pdata.keys()):
+                    hx, hy = pdata[lbl]["head_px"]
+                    if not (cx0 <= hx <= cx1 and cy0 <= hy <= cy1):
+                        continue
+                    px = int(round((hx - cx0) * sx))
+                    py = int(round((hy - cy0) * sy))
+                    col = PREVIEW_PLAYER_COLORS_BGR.get(lbl, (255, 255, 255))
+                    bx0 = max(2, min(aw - 36, px - 16))
+                    by0 = max(2, min(ah - 20, py - 24))
+                    cv2.rectangle(out_fr, (bx0, by0), (bx0 + 34, by0 + 18), (20, 20, 20), -1)
+                    cv2.rectangle(out_fr, (bx0, by0), (bx0 + 3, by0 + 18), col, -1)
+                    cv2.putText(out_fr, lbl, (bx0 + 6, by0 + 13), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (255, 255, 255), 1, cv2.LINE_AA)
+
+                # High-contrast top-center burned-in original timestamp watermark
+                orig_t = float(f_i) / fps_safe
+                t_str = f"W{ws['window_id']} | ORIG t = {orig_t:06.3f}s"
+                (tw, th), _ = cv2.getTextSize(t_str, cv2.FONT_HERSHEY_DUPLEX, 0.56, 1)
+                tx = (aw - tw) // 2
+                ty = 26
+                cv2.rectangle(out_fr, (tx - 8, ty - th - 6), (tx + tw + 8, ty + 6), (12, 12, 12), -1)
+                cv2.putText(out_fr, t_str, (tx, ty), cv2.FONT_HERSHEY_DUPLEX, 0.56, (100, 250, 220), 1, cv2.LINE_AA)
+                if proc.stdin is not None:
+                    try:
+                        proc.stdin.write(out_fr.tobytes())
+                    except BrokenPipeError:
+                        break
+    finally:
+        cap.release()
+        if proc.stdin is not None:
+            try:
+                proc.stdin.close()
+            except Exception:
+                pass
+        proc.wait()
+        t.join(timeout=2.0)
+        if proc.stderr is not None:
+            try:
+                proc.stderr.close()
+            except Exception:
+                pass
+        if tmp_audio_path is not None:
+            tmp_audio_path.unlink(missing_ok=True)
+
+    if proc.returncode != 0 or not out_audit_path.exists() or out_audit_path.stat().st_size == 0:
+        err = b"".join(stderr_chunks).decode("utf-8", errors="replace")
+        raise RuntimeError(f"Audit reel export failed: {err[-300:]}")
+
+    return [
+        {
+            "window_id": ws["window_id"],
+            "orig_start": ws["orig_start"],
+            "orig_end": ws["orig_end"],
+            "reel_start": ws["reel_start"],
+            "reel_end": ws["reel_end"],
+        }
+        for ws in win_specs
+    ]
+
+
 def analyze_shots_with_gemini(
     preview_path: Path,
     duration_sec: float,
@@ -859,11 +1390,14 @@ def analyze_shots_with_gemini(
     player_tracks: Optional[List[Dict[str, Dict]]] = None,
     fps: float = 30.0,
     progress_callback: Optional[Callable[[int, str], None]] = None,
+    source_video_path: Optional[Path] = None,
+    swing_kinematics: Optional[Dict] = None,
+    gated_candidates: Optional[List[Dict]] = None,
 ) -> Dict:
     """
     Upload preview clip once to Gemini Files API, run high-FPS Pass 1 shot detection
-    with retry backoff + fallback chain, then run targeted Pass 2 gap recovery if any
-    same-side repeats, missing serve, or long gaps with unused audio peaks are found.
+    with pose-gated candidate cues, then run Pass 2 on a stitched 15 fps zoomed
+    contact-audit reel (with strict original-timestamp validation & fallback).
     """
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
     if not api_key:
@@ -876,11 +1410,15 @@ def analyze_shots_with_gemini(
     near_side = ["P1"] if match_format == "singles" else ["P1", "P2"]
     far_side = ["P2"] if match_format == "singles" else ["P3", "P4"]
 
-    enriched_peaks = _enrich_peaks_with_zones(audio_peaks, player_tracks, fps)
+    enriched_peaks = (
+        gated_candidates
+        if gated_candidates is not None
+        else gate_and_augment_candidates_with_pose(audio_peaks, swing_kinematics, player_tracks, fps, match_format)
+    )
     peaks_str = (
         json.dumps(enriched_peaks)
         if enriched_peaks
-        else "[] (no sharp audio peaks detected; rely on visual swings and shuttle motion)"
+        else "[] (no pose-confirmed peaks detected; rely on visual swings and shuttle motion)"
     )
 
     try:
@@ -890,7 +1428,7 @@ def analyze_shots_with_gemini(
     if env_fps > 0.0:
         video_fps = max(2.0, min(10.0, env_fps))
     else:
-        video_fps = 6.0 if duration_sec <= 35.0 else 5.0
+        video_fps = 7.0 if duration_sec <= 25.0 else (6.0 if duration_sec <= 35.0 else 5.0)
 
     prompt = f"""You are a precise badminton video analyst reviewing a {duration_sec:.1f}-second {match_format} rally clip.
 
@@ -900,14 +1438,15 @@ The video already has:
    - Far side of the net: {', '.join(far_side)}.
 2. A live clock watermark at top-center (`t = XX.XXs`) matching the exact timestamp in seconds.
 
-Candidate acoustic racket-impact peaks detected from the audio track (timestamp, signal-to-noise strength, percussive onset ratio, tier, and each player's court zone at that moment: front / mid / rear):
+Pose-gated candidate racket-impact & visual-swing peaks (timestamp, audio strength/tier or `visual_swing`, `likely_hitter`, `pose_posture`, per-player `swing_scores`, and court `zones`):
 {peaks_str}
 
 Instructions:
 - Identify EVERY real shuttlecock hit in the main rally, from the opening **Serve** (`rally_start_sec`) through the final hit (`rally_end_sec`).
 - Shot #1 MUST be the `Serve` that starts the rally (do NOT skip the serve!).
-- IGNORE `"soft"` or `"medium"` audio peaks caused by background music, shoe squeaks, or adjacent-court pops unless a player on THIS court ({', '.join(valid_players)}) visibly swings and contacts the shuttle at that exact timestamp.
-- STILL include soft/quiet visual hits (low serves, net dribbles, blocks, gentle drops) even if they did not trigger a loud audio peak.
+- Use `swing_scores` and `likely_hitter` to credit the player who ACTUALLY swings or lunges at contact rather than their partner on the same side.
+- IGNORE off-court pops, shoe squeaks, or music swells unless a player on THIS court ({', '.join(valid_players)}) visibly swings and contacts the shuttle at that exact timestamp.
+- STILL include quiet visual hits (low serves, net dribbles, fast defensive blocks, gentle drops), especially entries with `source: "visual_swing"`.
 - STOP immediately at dead ball — once the shuttle hits the floor or net, or players stop tracking the shuttle and walk out of ready stance. Do NOT include warm-up bounces or picking up the shuttle.
 - Enforce realistic badminton alternation: consecutive shots MUST alternate between the near side ({'/'.join(near_side)}) and the far side ({'/'.join(far_side)}).
 - Choose `player_label` strictly matching the badge of the player who actually swings and contacts the shuttle on the side where the shuttle currently is (ONLY from {valid_players}).
@@ -941,6 +1480,7 @@ Return ONLY valid JSON matching the required schema."""
     )
     exhausted_models: set[str] = set()
     uploaded = None
+    audit_uploaded = None
     try:
         uploaded = client.files.upload(
             file=str(preview_path),
@@ -993,25 +1533,84 @@ Return ONLY valid JSON matching the required schema."""
         )
         parsed["_model_used"] = model_used
 
-        # Pass 2: targeted gap, alternation & dead-ball audit/repair reusing the already-uploaded file URI
+        # Pass 2: high-FPS (15 fps) zoomed contact-window audit reel (fallback to Pass 1 URI at 7.5 fps)
         pass1_shots = parsed.get("shots") if isinstance(parsed.get("shots"), list) else []
         for idx_s, s_obj in enumerate(pass1_shots):
             if isinstance(s_obj, dict) and not s_obj.get("shot_number"):
                 s_obj["shot_number"] = idx_s + 1
         gap_windows = _find_suspicious_gap_windows(
-            pass1_shots, enriched_peaks, duration_sec, match_format
+            pass1_shots, enriched_peaks, duration_sec, match_format, swing_kinematics=swing_kinematics
         )
         if gap_windows:
             if progress_callback is not None:
-                progress_callback(63, "Auditing missed & conflicting shots (Pass 2)")
+                progress_callback(63, "Auditing missed & conflicting shots (15 fps Pass 2)")
             print(
-                f"[FeatherIQ] Pass 2 auditing {len(gap_windows)} suspicious window(s)..."
+                f"[FeatherIQ] Pass 2 auditing {len(gap_windows)} suspicious window(s)...",
+                flush=True,
             )
-            pass2_prompt = f"""Inspect ONLY these specific time windows of the {match_format} badminton clip (look at the `t = XX.XXs` clock watermark and listen for racket pops).
-Valid player IDs: {', '.join(valid_players)} (near: {', '.join(near_side)}, far: {', '.join(far_side)}).
 
-Suspicious windows to audit (missed hits, same-side conflicts, or possible trailing dead ball):
-{json.dumps(gap_windows)}
+            window_map: List[Dict] = []
+            pass2_uri = uploaded.uri
+            pass2_fps = 7.5
+            use_reel = False
+
+            if source_video_path is not None and source_video_path.exists():
+                try:
+                    with tempfile.TemporaryDirectory(prefix="feiq_audit_") as audit_tmp:
+                        audit_path = Path(audit_tmp) / "audit_windows.mp4"
+                        window_map = render_contact_audit_reel(
+                            video_path=source_video_path,
+                            gap_windows=gap_windows,
+                            player_tracks=player_tracks,
+                            fps=fps,
+                            out_audit_path=audit_path,
+                            duration_sec=duration_sec,
+                            target_fps=15.0,
+                            max_long_edge=768,
+                        )
+                        if window_map and audit_path.exists():
+                            audit_uploaded = client.files.upload(
+                                file=str(audit_path),
+                                config={"mime_type": "video/mp4"},
+                            )
+                            a_deadline = time.monotonic() + 60.0
+                            while True:
+                                st_a = getattr(audit_uploaded, "state", None)
+                                st_name = getattr(st_a, "name", str(st_a or "")).upper()
+                                if st_name == "ACTIVE":
+                                    pass2_uri = audit_uploaded.uri
+                                    pass2_fps = 15.0
+                                    use_reel = True
+                                    break
+                                if st_name == "FAILED" or time.monotonic() > a_deadline:
+                                    break
+                                time.sleep(1.0)
+                                audit_uploaded = client.files.get(name=audit_uploaded.name)
+                except Exception as reel_exc:
+                    print(
+                        f"[FeatherIQ] Pass 2 zoomed audit reel skipped ({reel_exc}); "
+                        f"falling back to 7.5 fps preview.",
+                        flush=True,
+                    )
+                    window_map = []
+                    use_reel = False
+
+            ts_rule = (
+                "\n**CRITICAL TIMESTAMP RULE:** This video is a stitched reel of zoomed windows separated by dark title slates. "
+                "For every `timestamp_sec` you output, you MUST read and output the EXACT burned-in `ORIG t = XX.XXXs` value "
+                "shown at the top-center of that frame — NEVER output the stitched reel's local playback timestamp! "
+                "Also set `window_id` to the integer `W#` shown on the frame/slate.\n"
+                if use_reel
+                else ""
+            )
+            annotated_windows = [
+                {**gw, "window_id": idx_w} for idx_w, gw in enumerate(gap_windows, start=1)
+            ]
+            pass2_prompt = f"""Inspect ONLY these specific time windows of the {match_format} badminton clip (look closely at contact frames and listen for racket pops).
+Valid player IDs: {', '.join(valid_players)} (near: {', '.join(near_side)}, far: {', '.join(far_side)}).
+{ts_rule}
+Suspicious windows to audit (missed hits, rapid same-side pairs/blocks, hitter-pose conflicts, or trailing dead ball):
+{json.dumps(annotated_windows)}
 
 Shot type definitions:
 - `Serve`: Opening hit below waist height behind the service line.
@@ -1023,18 +1622,18 @@ Shot type definitions:
 - `Net`: Delicate UNDERHAND touch shot played right next to the net into the opponent's frontcourt.
 
 Return JSON with:
-1. `missed_shots`: ONLY real shuttlecock hits missing inside the listed `[start_sec, end_sec]` windows.
+1. `missed_shots`: ONLY real shuttlecock hits missing inside the listed windows (with exact original `timestamp_sec` and `window_id`).
 2. `drop_shot_numbers`: shot numbers from the listed windows that are ghost hits or dead-ball / post-rally movement.
-3. `fix_shots`: corrections (`shot_number`, `player_label`, `shot_type`, `contact_posture`) for listed shots whose hitter badge, shot type, or posture was wrong."""
+3. `fix_shots`: corrections (`shot_number`, optional `window_id`, optional refined original `timestamp_sec`, `player_label`, `shot_type`, `contact_posture`) for listed shots whose hitter badge, contact timestamp, shot type, or posture was wrong."""
             try:
                 p2_parsed, p2_model = _call_gemini_with_retries(
                     client=client,
                     models_to_try=models_to_try,
-                    video_uri=uploaded.uri,
+                    video_uri=pass2_uri,
                     prompt=pass2_prompt,
                     schema=PASS2_SCHEMA,
-                    video_fps=7.5,
-                    label="Pass 2 audit/repair",
+                    video_fps=pass2_fps,
+                    label=f"Pass 2 audit/repair ({'15fps zoom reel' if use_reel else '7.5fps preview'})",
                     exhausted_models=exhausted_models,
                     timeout_sec=timeout_sec,
                 )
@@ -1078,6 +1677,18 @@ Return JSON with:
                     new_pos = str(fx.get("contact_posture") or "").strip().lower()
                     if new_pos in ("overhead", "mid", "underhand"):
                         target["contact_posture"] = new_pos
+                    if fx.get("timestamp_sec") is not None:
+                        try:
+                            raw_fx_ts = float(fx["timestamp_sec"])
+                            fx_wid = int(fx["window_id"]) if fx.get("window_id") is not None else None
+                            resolved_fx_ts = _resolve_audit_timestamp(raw_fx_ts, fx_wid, window_map)
+                            if (
+                                resolved_fx_ts is not None
+                                and abs(resolved_fx_ts - float(target.get("timestamp_sec", resolved_fx_ts))) <= 0.25
+                            ):
+                                target["timestamp_sec"] = round(resolved_fx_ts, 3)
+                        except Exception:
+                            pass
                     fixed += 1
 
                 missed = p2_parsed.get("missed_shots") if isinstance(p2_parsed.get("missed_shots"), list) else []
@@ -1086,20 +1697,28 @@ Return JSON with:
                     if not isinstance(ms, dict):
                         continue
                     try:
-                        ts = float(ms.get("timestamp_sec", -1.0))
+                        raw_ts = float(ms.get("timestamp_sec", -1.0))
                     except Exception:
                         continue
-                    in_any_window = any(
-                        w["start_sec"] - 0.15 <= ts <= w["end_sec"] + 0.15 for w in gap_windows
-                    )
-                    if not in_any_window:
-                        continue
+                    ms_wid = int(ms["window_id"]) if isinstance(ms.get("window_id"), (int, float)) else None
+                    if use_reel and window_map:
+                        ts = _resolve_audit_timestamp(raw_ts, ms_wid, window_map)
+                        if ts is None:
+                            continue
+                    else:
+                        in_any_window = any(
+                            w["start_sec"] - 0.15 <= raw_ts <= w["end_sec"] + 0.15 for w in gap_windows
+                        )
+                        if not in_any_window:
+                            continue
+                        ts = raw_ts
                     too_close = any(
-                        abs(ts - float(ex.get("timestamp_sec", -99.0))) < 0.22 for ex in pass1_shots
+                        abs(ts - float(ex.get("timestamp_sec", -99.0))) < 0.20 for ex in pass1_shots
                     )
                     if too_close:
                         continue
                     ms_copy = dict(ms)
+                    ms_copy["timestamp_sec"] = round(ts, 3)
                     ms_copy["shot_number"] = len(pass1_shots) + 1
                     pass1_shots.append(ms_copy)
                     added += 1
@@ -1122,11 +1741,12 @@ Return JSON with:
 
         return parsed
     finally:
-        if uploaded is not None and getattr(uploaded, "name", None):
-            try:
-                client.files.delete(name=uploaded.name)
-            except Exception:
-                pass
+        for f_obj in (audit_uploaded, uploaded):
+            if f_obj is not None and getattr(f_obj, "name", None):
+                try:
+                    client.files.delete(name=f_obj.name)
+                except Exception:
+                    pass
 
 
 def _drag_k(speed_mps: float) -> float:
@@ -1247,6 +1867,8 @@ def solve_shuttle_launch_speed_kmh(
                 best_cost = cost
                 best_init = (float(v_c), float(th_c))
 
+    theta_nom = NOMINAL_LAUNCH_DEG.get(shot_type, 0.5 * (theta_min + theta_max))
+
     def _residual(params: np.ndarray) -> np.ndarray:
         v0 = float(params[0])
         th_deg = float(params[1])
@@ -1265,7 +1887,9 @@ def solve_shuttle_launch_speed_kmh(
             net_pen = (1.46 - z_net) * 0.85
         else:
             net_pen = 0.0
-        return np.array([res_x, res_z_band, res_z_nom, net_pen], dtype=np.float64)
+        # Gentle launch-angle regularization so lifts don't drift to inflated steep angles
+        th_reg = 0.015 * (th_deg - theta_nom)
+        return np.array([res_x, res_z_band, res_z_nom, net_pen, th_reg], dtype=np.float64)
 
     try:
         sol = least_squares(
@@ -1286,17 +1910,19 @@ def solve_shuttle_launch_speed_kmh(
     )
     if not (math.isfinite(rx_f) and math.isfinite(rz_f)):
         return None, "unavailable"
-    if abs(rx_f - d_eff) > 0.45:
+    max_x_err = 0.55 if shot_type in ("Smash", "Drive") else 0.45
+    if abs(rx_f - d_eff) > max_x_err:
         return None, "unavailable"
     if not ((z_lo - 0.35) <= rz_f <= (z_hi + 0.35)):
         return None, "unavailable"
 
     # Reject clearly impossible net-penetrating arcs unless hit occurred very close to the tape
+    net_floor = 1.34 if shot_type in ("Smash", "Drive") else 1.38
     if (
         x_net_m is not None
         and z_net_f is not None
         and min(x_net_m, d_eff - x_net_m) > 1.0
-        and z_net_f < 1.38
+        and z_net_f < net_floor
     ):
         return None, "unavailable"
 
@@ -1304,12 +1930,48 @@ def solve_shuttle_launch_speed_kmh(
     return speed_kmh, "drag_launch_est"
 
 
+def _apply_pose_hitter_tiebreaker(
+    deduped: List[Dict],
+    match_format: str,
+    swing_kinematics: Optional[Dict],
+) -> int:
+    """Reassign doubles hitter to partner if credited player is static while partner clearly swings."""
+    if match_format != "doubles" or not isinstance(swing_kinematics, dict) or not swing_kinematics.get("players"):
+        return 0
+    reassigned = 0
+    for s in deduped:
+        lbl = str(s.get("player_label", "P1")).upper()
+        side = _side_of_player(lbl, match_format)
+        partners = [p for p in ("P1", "P2") if side == "near" and p != lbl] + [
+            p for p in ("P3", "P4") if side == "far" and p != lbl
+        ]
+        if not partners:
+            continue
+        partner = partners[0]
+        act = query_swing_activity(swing_kinematics, float(s["timestamp_sec"]), half_win_before=0.14, half_win_after=0.14)
+        sc_cur = float(act.get(lbl, {}).get("swing_score", 0.0))
+        sc_prt = float(act.get(partner, {}).get("swing_score", 0.0))
+        if sc_prt >= 0.72 and sc_cur < 0.28 and sc_prt >= 2.2 * max(0.05, sc_cur):
+            s["player_label"] = partner
+            s["pose_confirmed"] = True
+            s["pose_score"] = round(sc_prt, 3)
+            reassigned += 1
+    if reassigned > 0:
+        print(f"[FeatherIQ] Pose tie-breaker corrected {reassigned} hitter attribution(s).", flush=True)
+    return reassigned
+
+
 def _prune_same_side_ghosts(
     deduped: List[Dict],
     match_format: str,
     max_dt: float = 0.72,
+    hard_min_dt: float = 0.35,
 ) -> List[Dict]:
-    """Drop the weaker hit when two consecutive shots fall on the same side within max_dt."""
+    """
+    Drop the weaker hit when two consecutive shots fall on the same side within max_dt.
+    Inside [hard_min_dt, max_dt), preserve BOTH shots when both are independently
+    pose-confirmed so rapid net exchanges and defensive blocks aren't wrongly deleted.
+    """
     items = list(deduped)
     changed = True
     while changed and len(items) >= 2:
@@ -1321,8 +1983,11 @@ def _prune_same_side_ghosts(
             side_b = _side_of_player(b["player_label"], match_format)
             dt = float(b["timestamp_sec"]) - float(a["timestamp_sec"])
             if side_a == side_b and dt < max_dt:
-                pa = float(a.get("peak_strength", 0.0))
-                pb = float(b.get("peak_strength", 0.0))
+                both_pose_ok = bool(a.get("pose_confirmed", False)) and bool(b.get("pose_confirmed", False))
+                if dt >= hard_min_dt and both_pose_ok:
+                    continue
+                pa = float(a.get("peak_strength", 0.0)) + 2.5 * float(a.get("pose_score", 0.0))
+                pb = float(b.get("peak_strength", 0.0)) + 2.5 * float(b.get("pose_score", 0.0))
                 if abs(pa - pb) > 0.8:
                     drop_idx = i if pa < pb else (i + 1)
                 else:
@@ -1429,18 +2094,19 @@ def _validate_and_refine_shot_types(
     return deduped
 
 
-def build_shots_and_speeds(
+def prepare_shot_candidates(
     gemini_result: Dict,
     player_tracks: List[Dict[str, Dict]],
     audio_peaks: List[Dict[str, float]],
     fps: float,
     total_frames: int,
     match_format: str,
-    shot_event_cls,
-) -> Tuple[List, float, float]:
+    swing_kinematics: Optional[Dict] = None,
+) -> List[Dict]:
     """
-    Validate Gemini shot events, snap timestamps to nearby acoustic peaks,
-    apply shot-type guardrails, and compute 2D aerodynamic drag ODE launch speeds.
+    Validate Gemini shot events, snap timestamps to pose-gated audio/visual candidates,
+    apply pose hitter tie-breaking, relaxed ghost pruning, and 9 shot-type guardrails.
+    Returns enriched shot dicts ready for windowed shuttle tracking & ODE speed fitting.
     """
     duration_sec = total_frames / max(1.0, float(fps))
     valid_labels = {"P1", "P2"} if match_format == "singles" else {"P1", "P2", "P3", "P4"}
@@ -1450,6 +2116,8 @@ def build_shots_and_speeds(
 
     peak_times = [float(p["t_sec"]) for p in (audio_peaks or []) if "t_sec" in p]
     peak_strengths = [float(p.get("strength", 0.0)) for p in (audio_peaks or []) if "t_sec" in p]
+    peak_pose_ok = [bool(p.get("pose_confirmed", False)) for p in (audio_peaks or []) if "t_sec" in p]
+    peak_pose_sc = [float(p.get("pose_score", 0.0)) for p in (audio_peaks or []) if "t_sec" in p]
     used_peaks: set[int] = set()
 
     cleaned: List[Dict] = []
@@ -1462,8 +2130,10 @@ def build_shots_and_speeds(
             continue
         t_sec = max(0.0, min(duration_sec, t_sec))
 
-        # Snap to best unused acoustic peak within +-0.20s (favoring stronger hits on ties)
+        # Snap to best unused pose-gated audio/visual peak within +-0.20s
         matched_strength = 0.0
+        pose_confirmed = False
+        pose_score = 0.0
         if peak_times:
             best_p_idx = -1
             best_score = float("inf")
@@ -1473,7 +2143,7 @@ def build_shots_and_speeds(
                 dt = abs(pt - t_sec)
                 if dt <= 0.20:
                     p_str = peak_strengths[p_i]
-                    score = dt - 0.008 * min(p_str, 15.0)
+                    score = dt - 0.008 * min(p_str, 15.0) - (0.015 if peak_pose_ok[p_i] else 0.0)
                     if score < best_score:
                         best_score = score
                         best_p_idx = p_i
@@ -1481,10 +2151,22 @@ def build_shots_and_speeds(
                 used_peaks.add(best_p_idx)
                 t_sec = max(0.0, min(duration_sec, peak_times[best_p_idx]))
                 matched_strength = peak_strengths[best_p_idx]
+                pose_confirmed = peak_pose_ok[best_p_idx]
+                pose_score = peak_pose_sc[best_p_idx]
 
         lbl = str(item.get("player_label") or "").strip().upper()
         if lbl not in valid_labels:
             lbl = "P1"
+
+        # Query pose directly if peak wasn't already pose-tagged
+        if isinstance(swing_kinematics, dict) and swing_kinematics.get("players") and pose_score <= 0.0:
+            act_s = query_swing_activity(swing_kinematics, t_sec, half_win_before=0.16, half_win_after=0.14)
+            if act_s:
+                best_sl = max(act_s.keys(), key=lambda k: float(act_s[k]["swing_score"]))
+                pose_score = float(act_s[best_sl]["swing_score"])
+                if pose_score >= 0.42:
+                    pose_confirmed = True
+
         shot_type = _normalize_shot_type(str(item.get("shot_type") or "Drive"))
         try:
             q_score = max(0.0, min(10.0, float(item.get("quality_score", 6.5))))
@@ -1505,6 +2187,8 @@ def build_shots_and_speeds(
                 "contact_posture": posture,
                 "notes": notes,
                 "peak_strength": matched_strength,
+                "pose_confirmed": pose_confirmed,
+                "pose_score": round(pose_score, 3),
             }
         )
 
@@ -1514,15 +2198,19 @@ def build_shots_and_speeds(
     deduped: List[Dict] = []
     for s in cleaned:
         if deduped and (s["timestamp_sec"] - deduped[-1]["timestamp_sec"]) < 0.20:
-            if float(s.get("peak_strength", 0.0)) > float(deduped[-1].get("peak_strength", 0.0)):
+            cur_rank = float(s.get("peak_strength", 0.0)) + 2.5 * float(s.get("pose_score", 0.0))
+            prev_rank = float(deduped[-1].get("peak_strength", 0.0)) + 2.5 * float(deduped[-1].get("pose_score", 0.0))
+            if cur_rank > prev_rank:
                 deduped[-1] = s
             continue
         deduped.append(s)
 
-    # Prune weaker same-side ghost duplicates within 0.72s
-    deduped = _prune_same_side_ghosts(deduped, match_format, max_dt=0.72)
+    # Pose tie-breaker for doubles partner misattribution
+    _apply_pose_hitter_tiebreaker(deduped, match_format, swing_kinematics)
 
-    # Pre-populate start/landing coordinates and flight intervals for guardrails + ODE solver
+    # Relaxed same-side ghost pruning (preserves rapid pose-confirmed exchanges/blocks)
+    deduped = _prune_same_side_ghosts(deduped, match_format, max_dt=0.72, hard_min_dt=0.35)
+
     n = len(deduped)
     for i, s in enumerate(deduped):
         f_i = max(0, min(max(0, total_frames - 1), int(round(s["timestamp_sec"] * fps))))
@@ -1562,31 +2250,92 @@ def build_shots_and_speeds(
             s["dt_next"] = None
             s["dist_m"] = math.hypot(lx - sx, ly - sy)
 
-    # Apply deterministic badminton shot-type guardrails before solving physics
     _validate_and_refine_shot_types(deduped, match_format)
+    return deduped
 
+
+def build_shots_and_speeds(
+    gemini_result: Dict,
+    player_tracks: List[Dict[str, Dict]],
+    audio_peaks: List[Dict[str, float]],
+    fps: float,
+    total_frames: int,
+    match_format: str,
+    shot_event_cls,
+    swing_kinematics: Optional[Dict] = None,
+    shuttle_windows: Optional[List[Dict]] = None,
+    H_inv_list: Optional[List[np.ndarray]] = None,
+    prepared_shots: Optional[List[Dict]] = None,
+) -> Tuple[List, float, float]:
+    """
+    Build ShotEvent objects and compute launch speeds using observation-anchored
+    2D drag ODE (`tracked_drag_ode`) when windowed shuttle tracking succeeded,
+    falling back to endpoint-only `drag_launch_est` or `--` (`unavailable`).
+    """
+    duration_sec = total_frames / max(1.0, float(fps))
+    deduped = (
+        prepared_shots
+        if prepared_shots is not None
+        else prepare_shot_candidates(
+            gemini_result=gemini_result,
+            player_tracks=player_tracks,
+            audio_peaks=audio_peaks,
+            fps=fps,
+            total_frames=total_frames,
+            match_format=match_format,
+            swing_kinematics=swing_kinematics,
+        )
+    )
+
+    n = len(deduped)
     shot_events = []
     for i, s in enumerate(deduped):
         side_i = _side_of_player(s["player_label"], match_format)
+        has_opp_next = False
+        end_posture = "mid"
+        if i + 1 < n:
+            nxt = deduped[i + 1]
+            has_opp_next = _side_of_player(nxt["player_label"], match_format) != side_i
+            end_posture = nxt["contact_posture"]
+
         speed_kmh: Optional[float] = None
         speed_mph: Optional[float] = None
         speed_prov = "unavailable"
 
-        if i + 1 < n:
-            nxt = deduped[i + 1]
-            side_next = _side_of_player(nxt["player_label"], match_format)
-            if side_next != side_i and s["dt_next"] is not None:
-                speed_kmh, speed_prov = solve_shuttle_launch_speed_kmh(
-                    dist_m=float(s["dist_m"]),
-                    dt_flight=float(s["dt_next"]),
-                    shot_type=s["shot_type"],
-                    start_posture=s["contact_posture"],
-                    end_posture=nxt["contact_posture"],
+        # 1) Try observation-anchored 2D drag ODE first (also works on rally-ending winners!)
+        if shuttle_windows is not None and H_inv_list and i < len(shuttle_windows):
+            obs = shuttle_windows[i].get("obs") or []
+            if len(obs) >= 3:
+                speed_kmh, speed_prov = solve_shuttle_speed_from_observations(
+                    obs=obs,
+                    H_inv_list=H_inv_list,
+                    fps=fps,
+                    hit_frame=int(s["hit_frame"]),
+                    sx_m=float(s["start_x_m"]),
                     sy_m=float(s["start_y_m"]),
+                    ex_m=float(s["landing_x_m"]),
                     ey_m=float(s["landing_y_m"]),
+                    shot_type=s["shot_type"],
+                    dt_flight=float(s["dt_next"]) if (has_opp_next and s["dt_next"] is not None) else None,
+                    start_posture=s["contact_posture"],
+                    end_posture=end_posture,
+                    has_opp_endpoint=has_opp_next,
                 )
-                if speed_kmh is not None:
-                    speed_mph = round(speed_kmh * 0.621371, 1)
+
+        # 2) Fallback to endpoint-only 2D drag ODE
+        if speed_kmh is None and has_opp_next and s["dt_next"] is not None:
+            speed_kmh, speed_prov = solve_shuttle_launch_speed_kmh(
+                dist_m=float(s["dist_m"]),
+                dt_flight=float(s["dt_next"]),
+                shot_type=s["shot_type"],
+                start_posture=s["contact_posture"],
+                end_posture=end_posture,
+                sy_m=float(s["start_y_m"]),
+                ey_m=float(s["landing_y_m"]),
+            )
+
+        if speed_kmh is not None:
+            speed_mph = round(speed_kmh * 0.621371, 1)
 
         shot_events.append(
             shot_event_cls(
