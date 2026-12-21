@@ -637,15 +637,15 @@ def draw_hud(
     h, w = frame.shape[:2]
     is_portrait = h > w
     if is_portrait:
-        s = max(0.75, min(1.30, w / 860.0))
+        s = max(0.88, min(1.55, w / 720.0))
     else:
-        s = max(0.72, min(1.35, min(w / 1280.0, h / 720.0)))
+        s = max(0.85, min(1.58, min(w / 1080.0, h / 610.0)))
     m = int(round(20 * s))
     rad = max(8, int(round(12 * s)))
 
     # 1. On-court player foot ellipses + minimal overhead P1-P4 pills
     placed_pills: List[Tuple[int, int, int, int]] = []
-    f_scale = max(0.42, 0.48 * s)
+    f_scale = max(0.45, 0.46 * s)
     f_thick = max(1, int(round(1.4 * s)))
     for label in sorted(player_positions_px.keys()):
         is_obs = True if player_observed is None else bool(player_observed.get(label, True))
@@ -886,9 +886,9 @@ def draw_hud(
     # 5. Compute Bottom-Right 2D COURT MAP geometry first so bottom-left avoids overlap
     court_aspect = COURT_WIDTH_M / COURT_LENGTH_M
     if is_portrait:
-        map_h = max(170, min(int(round(h * 0.20)), int(round((w * 0.22) / court_aspect))))
+        map_h = max(200, min(int(round(h * 0.235)), int(round((w * 0.25) / court_aspect))))
     else:
-        map_h = max(210, min(int(round(h * 0.34)), int(round((w * 0.16) / court_aspect))))
+        map_h = max(240, min(int(round(h * 0.38)), int(round((w * 0.185) / court_aspect))))
     map_w = int(round(map_h * court_aspect))
     pad_m = int(round(10 * s))
     hdr_h = int(round(26 * s))
@@ -900,9 +900,9 @@ def draw_hud(
 
     # 6. Bottom-Left Card: SHOT FLOW (live reverse-chronological feed of latest 5 shots)
     max_bl_w = max(210, box_x0 - m - int(round(12 * s)))
-    bl_w = min(int(round(308 * s)), max_bl_w)
-    bl_s = min(s, bl_w / 308.0)
-    bl_h = int(round(182 * bl_s))
+    bl_w = min(int(round(336 * s)), max_bl_w)
+    bl_s = min(s, bl_w / 336.0)
+    bl_h = int(round(190 * bl_s))
     bl_x0 = m
     bl_y0 = h - m - bl_h - int(round(16 * s))
     _draw_glass_card(frame, bl_x0, bl_y0, bl_x0 + bl_w, bl_y0 + bl_h, alpha=0.74, radius=rad)
@@ -965,11 +965,11 @@ def draw_hud(
             cv2.LINE_AA,
         )
     else:
-        row_h = int(round(24 * bl_s))
+        row_h = int(round(25 * bl_s))
         row_top_0 = bl_y0 + int(round(41 * bl_s))
         col_num_x = bl_x0 + int(round(16 * bl_s))
-        col_plr_x = bl_x0 + int(round(62 * bl_s))
-        col_typ_x = bl_x0 + int(round(104 * bl_s))
+        col_plr_x = bl_x0 + int(round(64 * bl_s))
+        col_typ_x = bl_x0 + int(round(110 * bl_s))
         right_edge_x = bl_x0 + bl_w - int(round(14 * bl_s))
 
         for row_i, sh in enumerate(feed_shots):
@@ -993,7 +993,7 @@ def draw_hud(
                     -1,
                 )
 
-            f_row = 0.39 * bl_s if is_latest else 0.36 * bl_s
+            f_row = 0.42 * bl_s if is_latest else 0.38 * bl_s
             num_col = HUD_TEXT_WHITE if is_latest else HUD_TEXT_MUTED
             spd_col = HUD_TEXT_WHITE if is_latest else (188, 190, 194)
 
@@ -1107,8 +1107,8 @@ def draw_hud(
         else:
             cv2.line(frame, p1, p2, HUD_COURT_LINE, 1, cv2.LINE_AA)
 
-    dot_r = max(6, int(round(6.6 * s)))
-    id_scale = max(0.28, 0.30 * s)
+    dot_r = max(7, int(round(7.0 * s)))
+    id_scale = max(0.32, 0.32 * s)
     for label in sorted(player_positions_m.keys()):
         is_obs = True if player_observed is None else bool(player_observed.get(label, True))
         cx_m, cy_m = player_positions_m[label]

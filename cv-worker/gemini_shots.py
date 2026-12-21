@@ -71,19 +71,25 @@ _SHOT_TYPE_MAP = {
 # Physical launch angle bounds (deg) & strict valid flight-time windows (sec) per shot type
 SHOT_PHYSICS_PRIORS: Dict[str, Tuple[float, float, float, float]] = {
     # shot_type: (theta_min_deg, theta_max_deg, dt_min_s, dt_max_s)
-    "Smash": (-26.0, 2.0, 0.14, 0.78),
-    "Drive": (-6.0, 14.0, 0.18, 0.88),
-    "Clear": (18.0, 68.0, 0.65, 2.25),
-    "Lift": (28.0, 74.0, 0.65, 2.30),
-    "Drop": (-12.0, 26.0, 0.40, 1.55),
-    "Serve": (6.0, 65.0, 0.35, 2.05),
-    "Net": (8.0, 60.0, 0.22, 1.30),
+    "Smash": (-28.0, 5.0, 0.14, 1.05),
+    "Drive": (-8.0, 18.0, 0.16, 1.10),
+    "Clear": (15.0, 72.0, 0.55, 2.65),
+    "Lift": (22.0, 76.0, 0.55, 2.75),
+    "Drop": (-15.0, 32.0, 0.35, 1.75),
+    "Serve": (4.0, 68.0, 0.30, 2.25),
+    "Net": (5.0, 65.0, 0.20, 1.45),
 }
 
 POSTURE_HEIGHT_M = {
     "overhead": 2.45,
     "mid": 1.50,
     "underhand": 0.75,
+}
+
+POSTURE_HEIGHT_BANDS: Dict[str, Tuple[float, float]] = {
+    "overhead": (1.85, 2.85),
+    "mid": (0.85, 1.95),
+    "underhand": (0.35, 1.35),
 }
 
 PREVIEW_PLAYER_COLORS_BGR = {
@@ -155,8 +161,30 @@ PASS2_SCHEMA = {
                 ],
             },
         },
+        "drop_shot_numbers": {
+            "type": "array",
+            "items": {"type": "integer"},
+        },
+        "fix_shots": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "shot_number": {"type": "integer"},
+                    "player_label": {"type": "string"},
+                    "shot_type": {"type": "string"},
+                    "contact_posture": {"type": "string"},
+                },
+                "required": [
+                    "shot_number",
+                    "player_label",
+                    "shot_type",
+                    "contact_posture",
+                ],
+            },
+        },
     },
-    "required": ["missed_shots"],
+    "required": ["missed_shots", "drop_shot_numbers", "fix_shots"],
 }
 
 
@@ -186,9 +214,9 @@ def _has_audio_stream(video_path: Path) -> bool:
 
 def detect_audio_impact_peaks(video_path: Path) -> List[Dict[str, float]]:
     """
-    Extract sharp racket-string acoustic impact peaks using a bandpass filter (1.2-7.5 kHz)
-    and an adaptive local-window rolling median noise floor so quiet serves, net touches,
-    and fast doubles drives are captured alongside loud smashes.
+    Extract sharp racket-string acoustic impact peaks using a bandpass filter (1.8-7.8 kHz),
+    an adaptive local-window rolling median noise floor, and a 160 ms percussive onset ratio
+    so gym music swells are rejected while soft serves, net touches, and fast drives are kept.
     """
     if not _has_audio_stream(video_path):
         return []
@@ -230,8 +258,8 @@ def detect_audio_impact_peaks(video_path: Path) -> List[Dict[str, float]]:
             return []
 
     try:
-        hi = min(7500.0, 0.45 * float(sr))
-        lo = min(1200.0, hi * 0.5)
+        hi = min(7800.0, 0.45 * float(sr))
+        lo = min(1800.0, hi * 0.5)
         sos = butter(4, [lo, hi], btype="bandpass", fs=float(sr), output="sos")
         filtered = sosfiltfilt(sos, samples)
     except Exception:
@@ -257,18 +285,35 @@ def detect_audio_impact_peaks(video_path: Path) -> List[Dict[str, float]]:
     local_floor = np.maximum(np.maximum(local_med, 0.55 * global_med), silence_floor)
     norm_env = rms / local_floor
 
+    # 160 ms local mean RMS (17 hops at 10 ms) for percussive onset ratio
+    onset_win = min(17, len(rms) if len(rms) % 2 == 1 else max(1, len(rms) - 1))
+    if onset_win >= 3:
+        pad = onset_win // 2
+        rms_padded = np.pad(rms, (pad, pad), mode="edge")
+        mean_160 = np.convolve(rms_padded, np.ones(onset_win, dtype=np.float64) / float(onset_win), mode="valid")
+    else:
+        mean_160 = np.full_like(rms, global_med)
+    onset_env = rms / np.maximum(mean_160, silence_floor)
+
     # Adaptive local peaks (catches soft serves/net touches & rapid 200ms doubles drives)
-    peaks_local, _ = find_peaks(norm_env, height=2.2, prominence=1.1, distance=20)
-    # Strong global peaks backup
-    peaks_global, _ = find_peaks(
+    peaks_local_raw, _ = find_peaks(norm_env, height=2.3, prominence=1.2, distance=20)
+    peaks_local = [int(p) for p in peaks_local_raw if float(onset_env[p]) >= 1.35]
+
+    # Strong global peaks backup (filters sustained music swells)
+    peaks_global_raw, _ = find_peaks(
         rms,
         height=max(2.2 * global_med, 0.008),
         prominence=max(1.1 * global_med, 0.005),
         distance=20,
     )
+    peaks_global = [
+        int(p)
+        for p in peaks_global_raw
+        if float(norm_env[p]) >= 1.9 and float(onset_env[p]) >= 1.25
+    ]
 
     merged_idx: List[int] = []
-    for p in sorted(set(int(x) for x in peaks_local) | set(int(x) for x in peaks_global)):
+    for p in sorted(set(peaks_local) | set(peaks_global)):
         if merged_idx and (p - merged_idx[-1]) < 20:
             # Keep the stronger peak inside the 200 ms refractory window
             if float(norm_env[p]) > float(norm_env[merged_idx[-1]]):
@@ -280,7 +325,16 @@ def detect_audio_impact_peaks(video_path: Path) -> List[Dict[str, float]]:
     for p in merged_idx:
         t_sec = (float(starts[p]) + 0.5 * win) / float(sr)
         strength = float(norm_env[p])
-        items.append({"t_sec": round(t_sec, 3), "strength": round(strength, 2)})
+        onset = float(onset_env[p])
+        tier = "strong" if strength >= 6.0 else ("medium" if strength >= 3.2 else "soft")
+        items.append(
+            {
+                "t_sec": round(t_sec, 3),
+                "strength": round(strength, 2),
+                "onset": round(onset, 2),
+                "tier": tier,
+            }
+        )
 
     if len(items) > 100:
         items.sort(key=lambda x: x["strength"], reverse=True)
@@ -295,7 +349,7 @@ def render_labeled_preview_video(
     fps: float,
     out_preview_path: Path,
     target_fps: float = 15.0,
-    max_long_edge: int = 640,
+    max_long_edge: int = 960,
 ) -> None:
     """Render a compact H.264 preview clip with P1-P4 pills, timer watermark, and audio."""
     cap = cv2.VideoCapture(str(video_path))
@@ -345,7 +399,7 @@ def render_labeled_preview_video(
             "-preset",
             "veryfast",
             "-crf",
-            "26",
+            "24",
             "-pix_fmt",
             "yuv420p",
         ]
@@ -399,36 +453,43 @@ def render_labeled_preview_video(
                 small = cv2.resize(frame, (pw, ph), interpolation=cv2.INTER_AREA)
                 t_sec = frame_idx / max(1.0, float(fps))
                 pdata = player_tracks[frame_idx] if frame_idx < len(player_tracks) else {}
+                badge_scale = max(0.85, float(ph) / 640.0)
+                bw_pill = int(round(30 * badge_scale))
+                bh_pill = int(round(16 * badge_scale))
+                stripe_w = max(2, int(round(3 * badge_scale)))
+                f_pill = 0.40 * badge_scale
                 for lbl in sorted(pdata.keys()):
                     hx, hy = pdata[lbl]["head_px"]
                     px = int(round(hx * sx))
                     py = int(round(hy * sy))
                     col = PREVIEW_PLAYER_COLORS_BGR.get(lbl, (255, 255, 255))
-                    bx0 = max(2, min(pw - 34, px - 15))
-                    by0 = max(2, min(ph - 18, py - 20))
-                    cv2.rectangle(small, (bx0, by0), (bx0 + 30, by0 + 16), (20, 20, 20), -1)
-                    cv2.rectangle(small, (bx0, by0), (bx0 + 3, by0 + 16), col, -1)
+                    bx0 = max(2, min(pw - bw_pill - 4, px - bw_pill // 2))
+                    by0 = max(2, min(ph - bh_pill - 2, py - int(round(24 * badge_scale))))
+                    cv2.rectangle(small, (bx0, by0), (bx0 + bw_pill, by0 + bh_pill), (20, 20, 20), -1)
+                    cv2.rectangle(small, (bx0, by0), (bx0 + stripe_w, by0 + bh_pill), col, -1)
                     cv2.putText(
                         small,
                         lbl,
-                        (bx0 + 6, by0 + 12),
+                        (bx0 + stripe_w + max(3, int(round(3 * badge_scale))), by0 + int(round(12 * badge_scale))),
                         cv2.FONT_HERSHEY_SIMPLEX,
-                        0.40,
+                        f_pill,
                         (255, 255, 255),
                         1,
                         cv2.LINE_AA,
                     )
                 t_str = f"t = {t_sec:05.2f}s"
-                (tw, th), _ = cv2.getTextSize(t_str, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 1)
+                f_tmr = 0.55 * badge_scale
+                (tw, th), _ = cv2.getTextSize(t_str, cv2.FONT_HERSHEY_SIMPLEX, f_tmr, 1)
                 tx = (pw - tw) // 2
-                ty = 26
-                cv2.rectangle(small, (tx - 8, ty - th - 6), (tx + tw + 8, ty + 6), (15, 15, 15), -1)
+                ty = int(round(26 * badge_scale))
+                pad_tmr = int(round(6 * badge_scale))
+                cv2.rectangle(small, (tx - pad_tmr - 2, ty - th - pad_tmr), (tx + tw + pad_tmr + 2, ty + pad_tmr), (15, 15, 15), -1)
                 cv2.putText(
                     small,
                     t_str,
                     (tx, ty),
                     cv2.FONT_HERSHEY_SIMPLEX,
-                    0.55,
+                    f_tmr,
                     (120, 245, 240),
                     1,
                     cv2.LINE_AA,
@@ -664,7 +725,7 @@ def _find_suspicious_gap_windows(
     duration_sec: float,
     match_format: str,
 ) -> List[Dict]:
-    """Identify missed-shot windows: same-side repeats, long gaps with unused peaks, missing serve."""
+    """Identify missed-shot, same-side conflict, and trailing dead-ball audit windows."""
     if not raw_shots:
         return []
 
@@ -686,7 +747,7 @@ def _find_suspicious_gap_windows(
             used_peaks.add(best_p)
 
     unused_peaks = [
-        {"t_sec": round(peak_times[i], 3), "strength": audio_peaks[i].get("strength", 0.0)}
+        {"t_sec": round(peak_times[i], 3), "strength": float(audio_peaks[i].get("strength", 0.0))}
         for i in range(len(peak_times))
         if i not in used_peaks
     ]
@@ -709,16 +770,22 @@ def _find_suspicious_gap_windows(
                 }
             )
 
-    # 2) Same-side consecutive shots & long gaps with unused peaks
+    # 2) Same-side consecutive shots & long gaps with unused peaks (strength >= 3.0)
     for i in range(len(sorted_shots) - 1):
         a = sorted_shots[i]
         b = sorted_shots[i + 1]
         t_a = float(a.get("timestamp_sec", 0.0))
         t_b = float(b.get("timestamp_sec", 0.0))
         dt = t_b - t_a
-        side_a = _side_of_player(str(a.get("player_label", "P1")).upper(), match_format)
-        side_b = _side_of_player(str(b.get("player_label", "P1")).upper(), match_format)
-        mid_peaks = [p for p in unused_peaks if (t_a + 0.22) < p["t_sec"] < (t_b - 0.22)]
+        lbl_a = str(a.get("player_label", "P1")).upper()
+        lbl_b = str(b.get("player_label", "P1")).upper()
+        side_a = _side_of_player(lbl_a, match_format)
+        side_b = _side_of_player(lbl_b, match_format)
+        mid_peaks = [
+            p
+            for p in unused_peaks
+            if (t_a + 0.22) < p["t_sec"] < (t_b - 0.22) and p["strength"] >= 3.0
+        ]
 
         if side_a == side_b and dt >= 0.45:
             opp = "far" if side_a == "near" else "near"
@@ -726,7 +793,14 @@ def _find_suspicious_gap_windows(
                 {
                     "start_sec": round(max(0.0, t_a + 0.10), 2),
                     "end_sec": round(min(duration_sec, t_b - 0.10), 2),
-                    "reason": f"same-side repeat ({a.get('player_label')}->{b.get('player_label')}), expected {opp} hit between",
+                    "shot_a_num": int(a.get("shot_number", i + 1)),
+                    "shot_b_num": int(b.get("shot_number", i + 2)),
+                    "shot_a_label": lbl_a,
+                    "shot_b_label": lbl_b,
+                    "reason": (
+                        f"same-side repeat ({lbl_a}->{lbl_b}), expected {opp} hit between "
+                        f"or one shot is wrong/ghost"
+                    ),
                     "unused_peaks": mid_peaks,
                 }
             )
@@ -740,7 +814,26 @@ def _find_suspicious_gap_windows(
                 }
             )
 
-    return windows[:6]
+    # 3) Suspicious trailing dead-ball shot check
+    last = sorted_shots[-1]
+    last_t = float(last.get("timestamp_sec", 0.0))
+    dt_prev = (last_t - float(sorted_shots[-2].get("timestamp_sec", 0.0))) if len(sorted_shots) >= 2 else 0.0
+    last_peak_strength = max(
+        (float(p.get("strength", 0.0)) for p in (audio_peaks or []) if abs(float(p.get("t_sec", -99.0)) - last_t) <= 0.25),
+        default=0.0,
+    )
+    if (duration_sec - last_t) <= 1.6 or (dt_prev >= 1.5 and last_peak_strength < 5.0):
+        windows.append(
+            {
+                "start_sec": round(max(0.0, last_t - 0.4), 2),
+                "end_sec": round(min(duration_sec, last_t + 0.4), 2),
+                "shot_num": int(last.get("shot_number", len(sorted_shots))),
+                "reason": "verify trailing final shot is not dead ball / post-rally movement",
+                "unused_peaks": [],
+            }
+        )
+
+    return windows[:8]
 
 
 def analyze_shots_with_gemini(
@@ -783,7 +876,7 @@ def analyze_shots_with_gemini(
     if env_fps > 0.0:
         video_fps = max(2.0, min(10.0, env_fps))
     else:
-        video_fps = 5.5 if duration_sec <= 35.0 else 5.0
+        video_fps = 6.0 if duration_sec <= 35.0 else 5.0
 
     prompt = f"""You are a precise badminton video analyst reviewing a {duration_sec:.1f}-second {match_format} rally clip.
 
@@ -793,25 +886,25 @@ The video already has:
    - Far side of the net: {', '.join(far_side)}.
 2. A live clock watermark at top-center (`t = XX.XXs`) matching the exact timestamp in seconds.
 
-Candidate acoustic racket-impact peaks detected from the audio track (timestamp, signal-to-noise strength, and each player's court zone at that moment: front / mid / rear):
+Candidate acoustic racket-impact peaks detected from the audio track (timestamp, signal-to-noise strength, percussive onset ratio, tier, and each player's court zone at that moment: front / mid / rear):
 {peaks_str}
 
 Instructions:
 - Identify EVERY real shuttlecock hit in the main rally, from the opening **Serve** (`rally_start_sec`) through the final hit (`rally_end_sec`).
 - Shot #1 MUST be the `Serve` that starts the rally (do NOT skip the serve!).
-- Inspect EVERY candidate audio peak carefully — verify whether each peak is a real racket hit or court noise (shoe squeak, voice, applause, floor bounce).
+- IGNORE `"soft"` or `"medium"` audio peaks caused by background music, shoe squeaks, or adjacent-court pops unless a player on THIS court ({', '.join(valid_players)}) visibly swings and contacts the shuttle at that exact timestamp.
 - STILL include soft/quiet visual hits (low serves, net dribbles, blocks, gentle drops) even if they did not trigger a loud audio peak.
-- Stop counting shots once the shuttle hits the floor or net (dead ball). Do NOT include warm-up bounces or picking up the shuttle.
+- STOP immediately at dead ball — once the shuttle hits the floor or net, or players stop tracking the shuttle and walk out of ready stance. Do NOT include warm-up bounces or picking up the shuttle.
 - Enforce realistic badminton alternation: consecutive shots MUST alternate between the near side ({'/'.join(near_side)}) and the far side ({'/'.join(far_side)}).
-- Choose `player_label` ONLY from {valid_players} based on who actually swings and contacts the shuttle at that timestamp.
-- Choose `shot_type` ONLY from ["Serve", "Clear", "Lift", "Drop", "Drive", "Smash", "Net"] using these EXACT definitions:
-  * `Serve`: Starts the rally by striking the shuttle below waist height from behind the service line, either gently over the net (low serve) or high and deep to the back (flick/high serve).
-  * `Clear`: Overhead stroke hit high and deep toward the opponent's baseline to reset the rally or push them back.
-  * `Lift`: Underhand stroke from near the net hit high and deep to the opponent's backcourt, usually to escape pressure after a drop or net shot.
-  * `Drop`: Soft overhead stroke from the backcourt that barely clears the net and falls steeply into the opponent's forecourt.
-  * `Drive`: Fast, flat, horizontal stroke played at mid-court height, keeping the shuttle low over the net to pressure the opponent's body or gain the attack.
-  * `Smash`: Steep, high-power downward overhead stroke aimed aggressively at the floor to finish the rally.
-  * `Net`: Delicate touch shot played right next to the net that tumbles tightly over the tape into the opponent's frontcourt.
+- Choose `player_label` strictly matching the badge of the player who actually swings and contacts the shuttle on the side where the shuttle currently is (ONLY from {valid_players}).
+- Choose `shot_type` ONLY from ["Serve", "Clear", "Lift", "Drop", "Drive", "Smash", "Net"] using these EXACT disambiguation rules:
+  * `Serve`: Opening hit below waist height behind the service line (gentle low serve or high/flick serve).
+  * `Drop`: Soft OVERHEAD stroke from the mid/backcourt falling steeply into the opponent's forecourt (NEVER underhand).
+  * `Net`: Delicate UNDERHAND/tap touch shot played right next to the net into the opponent's frontcourt.
+  * `Lift`: UNDERHAND stroke from near the net or mid-court hit high and deep to the opponent's backcourt.
+  * `Clear`: OVERHEAD stroke hit high and deep toward the opponent's baseline.
+  * `Drive`: Fast, flat, horizontal stroke played at mid-court height, keeping the shuttle low over the net.
+  * `Smash`: Steep, high-power downward OVERHEAD stroke aimed aggressively at the floor (NEVER underhand).
 - For `contact_posture`, use one of: `"overhead"`, `"mid"`, `"underhand"`.
 - Rate `quality_score` from 0.0 to 10.0 and set `is_unforced_error` true only on an obvious net error or shot sent long/wide.
 - Keep `notes` concise (<= 10 words per shot).
@@ -868,33 +961,39 @@ Return ONLY valid JSON matching the required schema."""
         )
         parsed["_model_used"] = model_used
 
-        # Pass 2: targeted gap & alternation recovery reusing the already-uploaded file URI
+        # Pass 2: targeted gap, alternation & dead-ball audit/repair reusing the already-uploaded file URI
         pass1_shots = parsed.get("shots") if isinstance(parsed.get("shots"), list) else []
+        for idx_s, s_obj in enumerate(pass1_shots):
+            if isinstance(s_obj, dict) and not s_obj.get("shot_number"):
+                s_obj["shot_number"] = idx_s + 1
         gap_windows = _find_suspicious_gap_windows(
             pass1_shots, enriched_peaks, duration_sec, match_format
         )
         if gap_windows:
             if progress_callback is not None:
-                progress_callback(63, "Checking missed rally exchanges (Pass 2)")
+                progress_callback(63, "Auditing missed & conflicting shots (Pass 2)")
             print(
-                f"[FeatherIQ] Pass 2 checking {len(gap_windows)} suspicious gap window(s)..."
+                f"[FeatherIQ] Pass 2 auditing {len(gap_windows)} suspicious window(s)..."
             )
             pass2_prompt = f"""Inspect ONLY these specific time windows of the {match_format} badminton clip (look at the `t = XX.XXs` clock watermark and listen for racket pops).
 Valid player IDs: {', '.join(valid_players)} (near: {', '.join(near_side)}, far: {', '.join(far_side)}).
 
-Windows to check for MISSED real shuttlecock hits:
+Suspicious windows to audit (missed hits, same-side conflicts, or possible trailing dead ball):
 {json.dumps(gap_windows)}
 
 Shot type definitions:
 - `Serve`: Opening hit below waist height behind the service line.
-- `Clear`: Overhead stroke hit high and deep to the opponent's baseline.
-- `Lift`: Underhand stroke from near the net hit high and deep to the backcourt.
-- `Drop`: Soft overhead stroke from the backcourt falling steeply into the opponent's forecourt.
+- `Clear`: OVERHEAD stroke hit high and deep to the opponent's baseline.
+- `Lift`: UNDERHAND stroke hit high and deep to the backcourt.
+- `Drop`: Soft OVERHEAD stroke from the mid/backcourt falling steeply into the opponent's forecourt.
 - `Drive`: Fast, flat, horizontal stroke played at mid-court height.
-- `Smash`: Steep, high-power downward overhead stroke aimed aggressively at the floor.
-- `Net`: Delicate touch shot played right next to the net into the opponent's frontcourt.
+- `Smash`: Steep, high-power downward OVERHEAD stroke aimed aggressively at the floor.
+- `Net`: Delicate UNDERHAND touch shot played right next to the net into the opponent's frontcourt.
 
-Return ONLY hits that truly occurred INSIDE the listed `[start_sec, end_sec]` windows. If a window genuinely had no missed hit (just noise or slow clear flight), skip it. Return valid JSON matching the schema."""
+Return JSON with:
+1. `missed_shots`: ONLY real shuttlecock hits missing inside the listed `[start_sec, end_sec]` windows.
+2. `drop_shot_numbers`: shot numbers from the listed windows that are ghost hits or dead-ball / post-rally movement.
+3. `fix_shots`: corrections (`shot_number`, `player_label`, `shot_type`, `contact_posture`) for listed shots whose hitter badge, shot type, or posture was wrong."""
             try:
                 p2_parsed, p2_model = _call_gemini_with_retries(
                     client=client,
@@ -902,11 +1001,53 @@ Return ONLY hits that truly occurred INSIDE the listed `[start_sec, end_sec]` wi
                     video_uri=uploaded.uri,
                     prompt=pass2_prompt,
                     schema=PASS2_SCHEMA,
-                    video_fps=6.5,
-                    label="Pass 2 gap recovery",
+                    video_fps=7.5,
+                    label="Pass 2 audit/repair",
                     exhausted_models=exhausted_models,
                     timeout_sec=timeout_sec,
                 )
+                valid_player_set = set(valid_players)
+                drop_nums = {
+                    int(n)
+                    for n in (p2_parsed.get("drop_shot_numbers") or [])
+                    if isinstance(n, (int, float))
+                }
+                dropped = 0
+                if drop_nums:
+                    before_n = len(pass1_shots)
+                    pass1_shots = [
+                        s for s in pass1_shots
+                        if not (isinstance(s, dict) and int(s.get("shot_number", -1)) in drop_nums)
+                    ]
+                    dropped = before_n - len(pass1_shots)
+
+                fix_items = p2_parsed.get("fix_shots") if isinstance(p2_parsed.get("fix_shots"), list) else []
+                fixed = 0
+                by_num = {
+                    int(s.get("shot_number", -1)): s
+                    for s in pass1_shots
+                    if isinstance(s, dict) and s.get("shot_number") is not None
+                }
+                for fx in fix_items:
+                    if not isinstance(fx, dict):
+                        continue
+                    try:
+                        sn = int(fx.get("shot_number", -1))
+                    except Exception:
+                        continue
+                    target = by_num.get(sn)
+                    if target is None:
+                        continue
+                    new_lbl = str(fx.get("player_label") or "").strip().upper()
+                    if new_lbl in valid_player_set:
+                        target["player_label"] = new_lbl
+                    if fx.get("shot_type"):
+                        target["shot_type"] = _normalize_shot_type(str(fx["shot_type"]))
+                    new_pos = str(fx.get("contact_posture") or "").strip().lower()
+                    if new_pos in ("overhead", "mid", "underhand"):
+                        target["contact_posture"] = new_pos
+                    fixed += 1
+
                 missed = p2_parsed.get("missed_shots") if isinstance(p2_parsed.get("missed_shots"), list) else []
                 added = 0
                 for ms in missed:
@@ -930,13 +1071,22 @@ Return ONLY hits that truly occurred INSIDE the listed `[start_sec, end_sec]` wi
                     ms_copy["shot_number"] = len(pass1_shots) + 1
                     pass1_shots.append(ms_copy)
                     added += 1
-                if added > 0:
+
+                if added > 0 or dropped > 0 or fixed > 0:
                     pass1_shots.sort(key=lambda s: float(s.get("timestamp_sec", 0.0)))
+                    for re_i, s_obj in enumerate(pass1_shots):
+                        if isinstance(s_obj, dict):
+                            s_obj["shot_number"] = re_i + 1
                     parsed["shots"] = pass1_shots
                     parsed["_pass2_added"] = added
-                    print(f"[FeatherIQ] Pass 2 ({p2_model}) recovered {added} missed shot(s).")
+                    parsed["_pass2_dropped"] = dropped
+                    parsed["_pass2_fixed"] = fixed
+                    print(
+                        f"[FeatherIQ] Pass 2 ({p2_model}): +{added} missed, "
+                        f"-{dropped} dropped, ~{fixed} fixed."
+                    )
             except Exception as exc:
-                print(f"[FeatherIQ] Pass 2 gap recovery skipped ({exc}).")
+                print(f"[FeatherIQ] Pass 2 audit/repair skipped ({exc}).")
 
         return parsed
     finally:
@@ -1036,10 +1186,11 @@ def solve_shuttle_launch_speed_kmh(
     if dt_flight < dt_min or dt_flight > dt_max:
         return None, "unavailable"
 
-    # Account for forward player racket reach at hit and reception
-    d_eff = max(0.9, dist_m - min(0.70, 0.15 * dist_m))
+    # Account for bilateral forward player racket reach at hit and reception
+    d_eff = max(0.8, dist_m - min(1.05, 0.22 * dist_m))
     z_start = _contact_height_m(shot_type, start_posture, is_start=True)
     z_end = _contact_height_m(shot_type, end_posture, is_start=False)
+    z_lo, z_hi = POSTURE_HEIGHT_BANDS.get(end_posture, POSTURE_HEIGHT_BANDS["mid"])
 
     x_net_m: Optional[float] = None
     if sy_m is not None and ey_m is not None:
@@ -1058,7 +1209,8 @@ def solve_shuttle_launch_speed_kmh(
             rx, rz, _ = _integrate_shuttle_2d(
                 float(v_c), math.radians(float(th_c)), z_start, dt_flight, x_net_m=None, step_s=0.012
             )
-            cost = (rx - d_eff) ** 2 + (rz - z_end) ** 2
+            dz_band = max(0.0, z_lo - rz, rz - z_hi)
+            cost = (rx - d_eff) ** 2 + dz_band ** 2 + 0.04 * ((rz - z_end) ** 2)
             if cost < best_cost:
                 best_cost = cost
                 best_init = (float(v_c), float(th_c))
@@ -1070,13 +1222,18 @@ def solve_shuttle_launch_speed_kmh(
             v0, math.radians(th_deg), z_start, dt_flight, x_net_m=x_net_m, step_s=0.006
         )
         res_x = rx - d_eff
-        res_z = rz - z_end
-        if x_net_m is not None and z_net is not None and z_net < 1.50:
-            # Encourage clearing the net tape when contact isn't right on the tape
-            net_pen = (1.50 - z_net) * (0.45 if d_eff < 3.0 else 0.85)
+        if rz < z_lo:
+            res_z_band = rz - z_lo
+        elif rz > z_hi:
+            res_z_band = rz - z_hi
+        else:
+            res_z_band = 0.0
+        res_z_nom = 0.18 * (rz - z_end)
+        if x_net_m is not None and z_net is not None and min(x_net_m, d_eff - x_net_m) > 0.9 and z_net < 1.46:
+            net_pen = (1.46 - z_net) * 0.85
         else:
             net_pen = 0.0
-        return np.array([res_x, res_z, net_pen], dtype=np.float64)
+        return np.array([res_x, res_z_band, res_z_nom, net_pen], dtype=np.float64)
 
     try:
         sol = least_squares(
@@ -1095,21 +1252,55 @@ def solve_shuttle_launch_speed_kmh(
     rx_f, rz_f, z_net_f = _integrate_shuttle_2d(
         v0_opt, math.radians(th_opt), z_start, dt_flight, x_net_m=x_net_m, step_s=0.005
     )
-    end_err = math.hypot(rx_f - d_eff, rz_f - z_end)
-    if not math.isfinite(end_err) or end_err > 0.35:
+    if not (math.isfinite(rx_f) and math.isfinite(rz_f)):
+        return None, "unavailable"
+    if abs(rx_f - d_eff) > 0.45:
+        return None, "unavailable"
+    if not ((z_lo - 0.35) <= rz_f <= (z_hi + 0.35)):
         return None, "unavailable"
 
     # Reject clearly impossible net-penetrating arcs unless hit occurred very close to the tape
     if (
         x_net_m is not None
         and z_net_f is not None
-        and min(x_net_m, d_eff - x_net_m) > 0.8
-        and z_net_f < 1.48
+        and min(x_net_m, d_eff - x_net_m) > 1.0
+        and z_net_f < 1.38
     ):
         return None, "unavailable"
 
     speed_kmh = round(max(15.0, min(500.0, v0_opt * 3.6)), 1)
     return speed_kmh, "drag_launch_est"
+
+
+def _prune_same_side_ghosts(
+    deduped: List[Dict],
+    match_format: str,
+    max_dt: float = 0.72,
+) -> List[Dict]:
+    """Drop the weaker hit when two consecutive shots fall on the same side within max_dt."""
+    items = list(deduped)
+    changed = True
+    while changed and len(items) >= 2:
+        changed = False
+        for i in range(len(items) - 1):
+            a = items[i]
+            b = items[i + 1]
+            side_a = _side_of_player(a["player_label"], match_format)
+            side_b = _side_of_player(b["player_label"], match_format)
+            dt = float(b["timestamp_sec"]) - float(a["timestamp_sec"])
+            if side_a == side_b and dt < max_dt:
+                pa = float(a.get("peak_strength", 0.0))
+                pb = float(b.get("peak_strength", 0.0))
+                if abs(pa - pb) > 0.8:
+                    drop_idx = i if pa < pb else (i + 1)
+                else:
+                    qa = float(a.get("quality_score", 0.0))
+                    qb = float(b.get("quality_score", 0.0))
+                    drop_idx = i if qa < qb else (i + 1)
+                items.pop(drop_idx)
+                changed = True
+                break
+    return items
 
 
 def _validate_and_refine_shot_types(
@@ -1118,7 +1309,8 @@ def _validate_and_refine_shot_types(
 ) -> List[Dict]:
     """
     Apply deterministic badminton geometry/timing guardrails so obvious misclassifications
-    (Lift↔Drop, Drive↔Lift, Clear↔Smash, non-Serve shot #1) are cleanly corrected.
+    (Lift↔Drop, Drive↔Lift, Clear↔Smash, underhand Drop/Smash/Clear, non-Serve shot #1)
+    are cleanly corrected.
     Each item must already carry start_x_m, start_y_m, landing_x_m, landing_y_m, dt_next, dist_m.
     """
     n = len(deduped)
@@ -1137,6 +1329,30 @@ def _validate_and_refine_shot_types(
         # 1) Opening shot #1 rule: normalize to Serve unless clearly mid-rally overhead smash
         if i == 0 and abs(sy - NET_Y_M) >= 1.6 and st in ("Drop", "Lift", "Drive", "Clear", "Net"):
             s["shot_type"] = "Serve"
+            continue
+
+        # 6) Underhand Drop is physically a Net shot or Lift
+        if st == "Drop" and posture == "underhand":
+            s["shot_type"] = (
+                "Net"
+                if (start_zone == "front" and (land_zone == "front" or dist_m <= 4.8))
+                else "Lift"
+            )
+            continue
+
+        # 7) Underhand Smash cannot be a downward smash
+        if st == "Smash" and posture == "underhand":
+            s["shot_type"] = "Drive" if (dt is not None and dt <= 0.65) else "Lift"
+            continue
+
+        # 8) Underhand Clear is a Lift
+        if st == "Clear" and posture == "underhand":
+            s["shot_type"] = "Lift"
+            continue
+
+        # 9) Overhead Lift from mid/rear to rear is a Clear
+        if st == "Lift" and posture == "overhead" and start_zone in ("mid", "rear") and land_zone == "rear":
+            s["shot_type"] = "Clear"
             continue
 
         if not is_opp or dt is None:
@@ -1201,6 +1417,7 @@ def build_shots_and_speeds(
         raw_shots = []
 
     peak_times = [float(p["t_sec"]) for p in (audio_peaks or []) if "t_sec" in p]
+    peak_strengths = [float(p.get("strength", 0.0)) for p in (audio_peaks or []) if "t_sec" in p]
     used_peaks: set[int] = set()
 
     cleaned: List[Dict] = []
@@ -1213,20 +1430,25 @@ def build_shots_and_speeds(
             continue
         t_sec = max(0.0, min(duration_sec, t_sec))
 
-        # Snap to nearest unused acoustic peak within +-0.20s
+        # Snap to best unused acoustic peak within +-0.20s (favoring stronger hits on ties)
+        matched_strength = 0.0
         if peak_times:
             best_p_idx = -1
-            best_dt = 0.201
+            best_score = float("inf")
             for p_i, pt in enumerate(peak_times):
                 if p_i in used_peaks:
                     continue
                 dt = abs(pt - t_sec)
-                if dt < best_dt:
-                    best_dt = dt
-                    best_p_idx = p_i
+                if dt <= 0.20:
+                    p_str = peak_strengths[p_i]
+                    score = dt - 0.008 * min(p_str, 15.0)
+                    if score < best_score:
+                        best_score = score
+                        best_p_idx = p_i
             if best_p_idx >= 0:
                 used_peaks.add(best_p_idx)
                 t_sec = max(0.0, min(duration_sec, peak_times[best_p_idx]))
+                matched_strength = peak_strengths[best_p_idx]
 
         lbl = str(item.get("player_label") or "").strip().upper()
         if lbl not in valid_labels:
@@ -1250,6 +1472,7 @@ def build_shots_and_speeds(
                 "is_unforced_error": is_err,
                 "contact_posture": posture,
                 "notes": notes,
+                "peak_strength": matched_strength,
             }
         )
 
@@ -1259,8 +1482,13 @@ def build_shots_and_speeds(
     deduped: List[Dict] = []
     for s in cleaned:
         if deduped and (s["timestamp_sec"] - deduped[-1]["timestamp_sec"]) < 0.20:
+            if float(s.get("peak_strength", 0.0)) > float(deduped[-1].get("peak_strength", 0.0)):
+                deduped[-1] = s
             continue
         deduped.append(s)
+
+    # Prune weaker same-side ghost duplicates within 0.72s
+    deduped = _prune_same_side_ghosts(deduped, match_format, max_dt=0.72)
 
     # Pre-populate start/landing coordinates and flight intervals for guardrails + ODE solver
     n = len(deduped)
