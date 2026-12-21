@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import tempfile
 import time
 from pathlib import Path
@@ -203,26 +204,60 @@ All-court match summary: {json.dumps(summary)}
 Player {target_player} shots: {json.dumps(player_shots[:60])}
 """
     try:
-        client = genai.Client(api_key=GEMINI_API_KEY)
-        interaction = client.interactions.create(
-            model="gemini-3.5-flash",
-            input=prompt,
-            response_format={
-                "type": "text",
-                "mime_type": "application/json",
-                "schema": COACHING_SCHEMA,
-            },
-        )
-        text = interaction.output_text or ""
-        return json.loads(text)
-    except Exception as exc:
-        print(f"[FeatherIQ] Gemini coaching fallback (error: {exc})")
-        return {
-            "summary": f"AI coaching unavailable for this run ({exc}).",
-            "strengths": [],
-            "lacking": [],
-            "drills": [],
-        }
+        timeout_sec = max(15.0, float(os.getenv("GEMINI_TIMEOUT_SEC", "45") or 45.0))
+    except Exception:
+        timeout_sec = 45.0
+
+    primary_model = (
+        os.getenv("GEMINI_COACHING_MODEL", "gemini-3.5-flash").strip()
+        or "gemini-3.5-flash"
+    )
+    models_to_try: list[str] = [primary_model]
+    for fb in ("gemini-3.5-flash-lite", "gemini-3.1-flash-lite"):
+        if fb not in models_to_try:
+            models_to_try.append(fb)
+
+    client = genai.Client(
+        api_key=GEMINI_API_KEY,
+        http_options={
+            "timeout": int(round(timeout_sec * 1000)),
+            "retry_options": {"attempts": 1},
+        },
+    )
+    last_exc: Exception | None = None
+    for model_name in models_to_try:
+        try:
+            interaction = client.interactions.create(
+                model=model_name,
+                input=prompt,
+                response_format={
+                    "type": "text",
+                    "mime_type": "application/json",
+                    "schema": COACHING_SCHEMA,
+                },
+                timeout=float(timeout_sec),
+                automatic_continuation=False,
+            )
+            cleaned = (interaction.output_text or "").strip()
+            if cleaned.startswith("```"):
+                cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
+                cleaned = re.sub(r"\s*```$", "", cleaned)
+            return json.loads(cleaned)
+        except Exception as exc:
+            last_exc = exc
+            print(
+                f"[FeatherIQ] Gemini coaching failed on {model_name} ({exc}); "
+                f"trying fallback if available.",
+                flush=True,
+            )
+
+    print(f"[FeatherIQ] Gemini coaching fallback (error: {last_exc})")
+    return {
+        "summary": f"AI coaching unavailable for this run ({last_exc}).",
+        "strengths": [],
+        "lacking": [],
+        "drills": [],
+    }
 
 
 def process_next_job() -> bool:
