@@ -32,8 +32,8 @@ COURT_WIDTH_M = 6.1
 COURT_LENGTH_M = 13.4
 NET_Y_M = 6.7
 MAX_HUMAN_SPEED_MPS = 5.5
-DEADBAND_M = 0.20
-RAMP_M = 0.38
+DEADBAND_M = 0.16
+RAMP_M = 0.32
 WEIGHTS_DIR = Path(__file__).resolve().parent / "weights"
 
 
@@ -631,6 +631,24 @@ def _score_candidate_boxes(
     return (n_valid, -max_iou, min_sep if math.isfinite(min_sep) else 0.0)
 
 
+def _extract_anchor_torso_lab(
+    player_anchors: Optional[Dict],
+    slot: str,
+) -> Optional[Tuple[float, float, float]]:
+    if not isinstance(player_anchors, dict):
+        return None
+    players_map = player_anchors.get("players")
+    if not isinstance(players_map, dict):
+        return None
+    entry = players_map.get(slot)
+    if not isinstance(entry, dict) or entry.get("detected", True) is False:
+        return None
+    tl = entry.get("torsoLab")
+    if isinstance(tl, (list, tuple)) and len(tl) == 3 and all(isinstance(v, (int, float)) and math.isfinite(v) for v in tl):
+        return (float(tl[0]), float(tl[1]), float(tl[2]))
+    return None
+
+
 def _select_clean_anchor_frame(
     cap: cv2.VideoCapture,
     initial_anchor_idx: int,
@@ -641,11 +659,12 @@ def _select_clean_anchor_frame(
     match_format: str,
     player_anchors: Optional[Dict],
     device: str,
-) -> Tuple[int, List[str], List[List[float]], List[bool], YOLO]:
+) -> Tuple[int, List[str], List[List[float]], List[bool], Dict[str, Optional[Tuple[float, float, float]]], YOLO]:
     """
     Pick the cleanest unoccluded anchor frame where all expected slots are detected
     on their proper court halves with minimal overlap. Falls back to scanning 0-6s
     at ~2 Hz when the initial calibration frame has missing/overlapping slots.
+    Also extracts reference torso CIELAB appearance for each slot.
     """
     det_weights = _resolve_weights_path("yolo11m.pt" if device == "cuda" else "yolo11n.pt")
     yolo_model = YOLO(det_weights)
@@ -673,7 +692,11 @@ def _select_clean_anchor_frame(
     )
     init_score = _score_candidate_boxes(init_boxes, init_flags)
     if init_score[0] == len(slots) and (-init_score[1]) < 0.25:
-        return initial_anchor_idx, slots, init_boxes, init_flags, yolo_model
+        ref_labs: Dict[str, Optional[Tuple[float, float, float]]] = {}
+        for s_lbl, b_box, ok_f in zip(slots, init_boxes, init_flags):
+            lab = _sample_torso_lab(init_frame, b_box) if ok_f else None
+            ref_labs[s_lbl] = lab if lab is not None else _extract_anchor_torso_lab(player_anchors, s_lbl)
+        return initial_anchor_idx, slots, init_boxes, init_flags, ref_labs, yolo_model
 
     # Otherwise scan 0-6s at ~2 Hz (up to 13 candidate frames)
     print(
@@ -691,6 +714,7 @@ def _select_clean_anchor_frame(
     best_boxes = init_boxes
     best_flags = init_flags
     best_score = init_score
+    best_frame = init_frame
 
     for c_idx in cand_indices:
         if c_idx == initial_anchor_idx:
@@ -717,15 +741,21 @@ def _select_clean_anchor_frame(
             best_idx = int(c_idx)
             best_boxes = c_boxes
             best_flags = c_flags
+            best_frame = frame_c
         if best_score[0] == len(slots) and (-best_score[1]) < 0.08:
             break
+
+    ref_labs = {}
+    for s_lbl, b_box, ok_f in zip(slots, best_boxes, best_flags):
+        lab = _sample_torso_lab(best_frame, b_box) if ok_f else None
+        ref_labs[s_lbl] = lab if lab is not None else _extract_anchor_torso_lab(player_anchors, s_lbl)
 
     print(
         f"[FeatherIQ] Selected clean anchor frame {best_idx} ({best_idx / max(1.0, fps):.2f}s): "
         f"{best_score[0]}/{len(slots)} clean slots (max_iou={-best_score[1]:.2f})",
         flush=True,
     )
-    return best_idx, slots, best_boxes, best_flags, yolo_model
+    return best_idx, slots, best_boxes, best_flags, ref_labs, yolo_model
 
 
 def _find_single_slot_frame(
@@ -861,6 +891,96 @@ def _write_sampled_clip(
     return written
 
 
+def _point_in_shrunk_box(
+    pt: Tuple[float, float],
+    box: Tuple[float, float, float, float],
+    shrink_x_frac: float = 0.04,
+) -> bool:
+    x1, y1, x2, y2 = float(box[0]), float(box[1]), float(box[2]), float(box[3])
+    inset = max(0.0, (x2 - x1) * shrink_x_frac)
+    return (x1 + inset) <= float(pt[0]) <= (x2 - inset) and y1 <= float(pt[1]) <= y2
+
+
+def _filter_frame_slot_collisions(
+    frame_obs: Dict[str, Dict],
+    frame_masks: Dict[str, np.ndarray],
+    match_format: str,
+    last_valid_foot: Dict[str, Tuple[float, float]],
+    ref_labs: Optional[Dict[str, Optional[Tuple[float, float, float]]]] = None,
+) -> Tuple[Dict[str, Dict], Dict[str, np.ndarray]]:
+    """
+    Enforce stricter per-frame occlusion & collapse guards:
+      1. Near-occludes-far: drop far mask if IoU >= 0.20, containment >= 0.22,
+         or far foot/bbox-center falls inside near player's horizontally shrunk bbox.
+      2. Same-side collapse: trigger if mask IoU >= 0.32, containment >= 0.45,
+         or (box_iou >= 0.42 and foot_m_dist <= 0.55m); drop the slot with highest
+         combined jump + torso CIELAB appearance penalty.
+    """
+    near_slots = [s for s in frame_obs if _expected_side_for_slot(s, match_format) == "near"]
+    far_slots = [s for s in frame_obs if _expected_side_for_slot(s, match_format) == "far"]
+
+    for fs in list(far_slots):
+        if fs not in frame_obs or fs not in frame_masks:
+            continue
+        f_obs = frame_obs[fs]
+        fb = f_obs["bbox"]
+        f_center = (0.5 * (float(fb[0]) + float(fb[2])), 0.5 * (float(fb[1]) + float(fb[3])))
+        f_foot = f_obs["foot_px"]
+        for ns in near_slots:
+            if ns not in frame_obs or ns not in frame_masks:
+                continue
+            nb = frame_obs[ns]["bbox"]
+            iou, contain_fs = _mask_overlap_stats(frame_masks[fs], frame_masks[ns])
+            if (
+                iou >= 0.20
+                or contain_fs >= 0.22
+                or _point_in_shrunk_box(f_foot, nb, 0.04)
+                or _point_in_shrunk_box(f_center, nb, 0.04)
+            ):
+                frame_obs.pop(fs, None)
+                frame_masks.pop(fs, None)
+                break
+
+    for side_group in (
+        [s for s in frame_obs if _expected_side_for_slot(s, match_format) == "near"],
+        [s for s in frame_obs if _expected_side_for_slot(s, match_format) == "far"],
+    ):
+        if len(side_group) == 2:
+            s_a, s_b = side_group[0], side_group[1]
+            if s_a in frame_masks and s_b in frame_masks and s_a in frame_obs and s_b in frame_obs:
+                iou, contain_a = _mask_overlap_stats(frame_masks[s_a], frame_masks[s_b])
+                _, contain_b = _mask_overlap_stats(frame_masks[s_b], frame_masks[s_a])
+                b_iou = _box_iou(frame_obs[s_a]["bbox"], frame_obs[s_b]["bbox"])
+                cm_a = frame_obs[s_a]["court_m"]
+                cm_b = frame_obs[s_b]["court_m"]
+                foot_m_dist = math.hypot(cm_a[0] - cm_b[0], cm_a[1] - cm_b[1])
+                if (
+                    iou >= 0.32
+                    or max(contain_a, contain_b) >= 0.45
+                    or (b_iou >= 0.42 and foot_m_dist <= 0.55)
+                ):
+                    def _drop_penalty(sl: str) -> float:
+                        prev = last_valid_foot.get(sl)
+                        jump_px = 0.0
+                        if prev is not None:
+                            cur = frame_obs[sl]["foot_px"]
+                            jump_px = math.hypot(cur[0] - prev[0], cur[1] - prev[1])
+                        mh = float(frame_obs[sl].get("mask_h", 120.0))
+                        pen = jump_px / max(30.0, 0.25 * mh)
+                        if ref_labs:
+                            r_lab = ref_labs.get(sl)
+                            o_lab = frame_obs[sl].get("torso_lab")
+                            if r_lab is not None and o_lab is not None:
+                                pen += _lab_distance(o_lab, r_lab) / 25.0
+                        return pen
+
+                    drop_slot = s_a if _drop_penalty(s_a) > _drop_penalty(s_b) else s_b
+                    frame_obs.pop(drop_slot, None)
+                    frame_masks.pop(drop_slot, None)
+
+    return frame_obs, frame_masks
+
+
 def _run_sam2_clip(
     clip_path: Path,
     frame_indices: List[int],
@@ -873,9 +993,12 @@ def _run_sam2_clip(
     sam_model: str,
     sam_imgsz: int,
     device: str,
+    f_px: float,
+    z_far_m: float,
+    ref_labs: Optional[Dict[str, Optional[Tuple[float, float, float]]]] = None,
     on_frame_done: Optional[Callable[[int, int], None]] = None,
 ) -> Dict[int, Dict[str, Dict]]:
-    """Run SAM2VideoPredictor with court-half, near-occludes-far, and collision guards."""
+    """Run SAM2VideoPredictor with pinhole size, court-half, near-occludes-far, and collision guards."""
     predictor = SAM2VideoPredictor(
         overrides=dict(
             model=sam_model,
@@ -901,6 +1024,7 @@ def _run_sam2_clip(
         orig_idx = frame_indices[local_i]
         frame_obs: Dict[str, Dict] = {}
         frame_masks: Dict[str, np.ndarray] = {}
+        orig_img = getattr(result, "orig_img", None)
 
         if result.masks is not None and result.masks.data is not None:
             masks_t = result.masks.data
@@ -919,6 +1043,11 @@ def _run_sam2_clip(
                 if obs is None:
                     continue
 
+                # Pinhole mask-height sanity guard
+                h_exp = 1.65 * _pinhole_ppm_at_y(f_px, z_far_m, obs["court_m"][1])
+                if obs["mask_h"] > 2.25 * h_exp or obs["mask_h"] < 0.28 * h_exp:
+                    continue
+
                 # 1) Court-half guard: drop masks whose projected feet cross into opponent half
                 exp_side = _expected_side_for_slot(slot, match_format)
                 my = obs["court_m"][1]
@@ -927,41 +1056,20 @@ def _run_sam2_clip(
                 if exp_side == "far" and my > (NET_Y_M + 0.45):
                     continue
 
+                if orig_img is not None:
+                    obs["torso_lab"] = _sample_torso_lab(orig_img, obs["bbox"])
+
                 frame_obs[slot] = obs
                 frame_masks[slot] = m_bool
 
-        # 2) Near-occludes-far guard: drop far mask if it snaps onto a foreground near player
-        near_slots = [s for s in frame_obs if _expected_side_for_slot(s, match_format) == "near"]
-        far_slots = [s for s in frame_obs if _expected_side_for_slot(s, match_format) == "far"]
-        for fs in list(far_slots):
-            for ns in near_slots:
-                iou, contain = _mask_overlap_stats(frame_masks[fs], frame_masks[ns])
-                if iou >= 0.35 or contain >= 0.45:
-                    frame_obs.pop(fs, None)
-                    frame_masks.pop(fs, None)
-                    break
-
-        # 3) Same-side collision guard: if two same-side slots collapse onto the same mask,
-        #    drop whichever jumped farther from its last valid keyframe.
-        for side_group in (
-            [s for s in frame_obs if _expected_side_for_slot(s, match_format) == "near"],
-            [s for s in frame_obs if _expected_side_for_slot(s, match_format) == "far"],
-        ):
-            if len(side_group) == 2:
-                s_a, s_b = side_group[0], side_group[1]
-                if s_a in frame_masks and s_b in frame_masks:
-                    iou, _ = _mask_overlap_stats(frame_masks[s_a], frame_masks[s_b])
-                    if iou >= 0.65:
-                        def _jump_dist(sl: str) -> float:
-                            prev = last_valid_foot.get(sl)
-                            if prev is None:
-                                return 0.0
-                            cur = frame_obs[sl]["foot_px"]
-                            return math.hypot(cur[0] - prev[0], cur[1] - prev[1])
-
-                        drop_slot = s_a if _jump_dist(s_a) > _jump_dist(s_b) else s_b
-                        frame_obs.pop(drop_slot, None)
-                        frame_masks.pop(drop_slot, None)
+        # 2) & 3) Near-occludes-far & same-side collapse guards
+        frame_obs, frame_masks = _filter_frame_slot_collisions(
+            frame_obs=frame_obs,
+            frame_masks=frame_masks,
+            match_format=match_format,
+            last_valid_foot=last_valid_foot,
+            ref_labs=ref_labs,
+        )
 
         if frame_obs:
             observations[orig_idx] = frame_obs
@@ -1129,6 +1237,38 @@ def _filter_court_map_track(
     return out_x, out_y
 
 
+def _despike_pixel_keyframes(
+    kf: np.ndarray,
+    xs: np.ndarray,
+    ys: np.ndarray,
+    fps: float,
+    max_px_speed: float,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Reject isolated single-keyframe pixel teleports (2-pass check)."""
+    x_out = xs.astype(np.float64).copy()
+    y_out = ys.astype(np.float64).copy()
+    n_kf = len(kf)
+    if n_kf < 3 or max_px_speed <= 0.0:
+        return x_out, y_out
+    for _ in range(2):
+        keep = np.ones(n_kf, dtype=bool)
+        for k in range(1, n_kf - 1):
+            dt_l = max(1e-3, (float(kf[k]) - float(kf[k - 1])) / max(1.0, fps))
+            dt_r = max(1e-3, (float(kf[k + 1]) - float(kf[k])) / max(1.0, fps))
+            sp_l = math.hypot(x_out[k] - x_out[k - 1], y_out[k] - y_out[k - 1]) / dt_l
+            sp_r = math.hypot(x_out[k + 1] - x_out[k], y_out[k + 1] - y_out[k]) / dt_r
+            sp_lr = math.hypot(x_out[k + 1] - x_out[k - 1], y_out[k + 1] - y_out[k - 1]) / (dt_l + dt_r)
+            if sp_l > max_px_speed and sp_r > max_px_speed and sp_lr < max_px_speed * 0.9:
+                keep[k] = False
+        if np.count_nonzero(keep) >= 2 and not np.all(keep):
+            good = np.flatnonzero(keep)
+            x_out = np.interp(kf, kf[good], x_out[good])
+            y_out = np.interp(kf, kf[good], y_out[good])
+        else:
+            break
+    return x_out, y_out
+
+
 def _interpolate_and_smooth_tracks(
     slots: List[str],
     observations: Dict[int, Dict[str, Dict]],
@@ -1179,11 +1319,15 @@ def _interpolate_and_smooth_tracks(
             dtype=np.float64,
         )
 
-        # Light smoothing for tight video foot rings and head pills
-        fx_s = _smooth_series(np.interp(all_f, kf, fx), fps, window_sec=0.16)
-        fy_s = _smooth_series(np.interp(all_f, kf, fy), fps, window_sec=0.16)
-        hx_s = _smooth_series(np.interp(all_f, kf, hx), fps, window_sec=0.16)
-        hy_s = _smooth_series(np.interp(all_f, kf, hy), fps, window_sec=0.16)
+        # Despike + light smoothing for tight video foot rings and head pills
+        med_my = float(np.median(my)) if len(my) > 0 else NET_Y_M
+        max_px_speed = (MAX_HUMAN_SPEED_MPS + 1.8) * _pinhole_ppm_at_y(f_px_val, z_far_val, med_my)
+        fx_d, fy_d = _despike_pixel_keyframes(kf, fx, fy, fps, max_px_speed)
+        hx_d, hy_d = _despike_pixel_keyframes(kf, hx, hy, fps, max_px_speed)
+        fx_s = _smooth_series(np.interp(all_f, kf, fx_d), fps, window_sec=0.16)
+        fy_s = _smooth_series(np.interp(all_f, kf, fy_d), fps, window_sec=0.16)
+        hx_s = _smooth_series(np.interp(all_f, kf, hx_d), fps, window_sec=0.16)
+        hy_s = _smooth_series(np.interp(all_f, kf, hy_d), fps, window_sec=0.16)
 
         # Dedicated kinematic court-map filter for minimap & physics speed coordinates
         exp_side = _expected_side_for_slot(slot, match_format)
@@ -1241,18 +1385,27 @@ def _run_bidirectional_sam2(
     imgsz: int,
     device: str,
     tmpdir: Path,
+    f_px: float,
+    z_far_m: float,
+    ref_labs: Optional[Dict[str, Optional[Tuple[float, float, float]]]] = None,
+    min_frame: int = 0,
+    max_frame: Optional[int] = None,
     progress_callback: Optional[Callable[[int, str], None]] = None,
     prog_start: int = 14,
     prog_span: int = 32,
     tag: str = "",
 ) -> Dict[int, Dict[str, Dict]]:
-    """Run forward + optional reverse SAM 2.1 propagation anchored at anchor_idx."""
-    fwd_indices = list(range(anchor_idx, total_frames, stride))
-    if fwd_indices and fwd_indices[-1] != total_frames - 1 and total_frames > 0:
-        fwd_indices.append(total_frames - 1)
-    bwd_indices = list(range(anchor_idx, -1, -stride)) if anchor_idx > 0 else []
-    if bwd_indices and bwd_indices[-1] != 0:
-        bwd_indices.append(0)
+    """Run forward + optional reverse SAM 2.1 propagation anchored at anchor_idx inside [min_frame, max_frame]."""
+    lo_f = max(0, min(anchor_idx, int(min_frame)))
+    raw_hi = (total_frames - 1) if max_frame is None else int(max_frame)
+    hi_f = min(max(0, total_frames - 1), max(anchor_idx, raw_hi))
+
+    fwd_indices = list(range(anchor_idx, hi_f + 1, stride))
+    if fwd_indices and fwd_indices[-1] != hi_f and hi_f >= anchor_idx:
+        fwd_indices.append(hi_f)
+    bwd_indices = list(range(anchor_idx, lo_f - 1, -stride)) if anchor_idx > lo_f else []
+    if bwd_indices and bwd_indices[-1] != lo_f:
+        bwd_indices.append(lo_f)
 
     total_work = max(1, len(fwd_indices) + len(bwd_indices))
     observations: Dict[int, Dict[str, Dict]] = {}
@@ -1282,6 +1435,9 @@ def _run_bidirectional_sam2(
             sam_model=model_name,
             sam_imgsz=imgsz,
             device=device,
+            f_px=f_px,
+            z_far_m=z_far_m,
+            ref_labs=ref_labs,
             on_frame_done=_fwd_prog,
         )
         observations.update(fwd_obs)
@@ -1313,6 +1469,9 @@ def _run_bidirectional_sam2(
                 sam_model=model_name,
                 sam_imgsz=imgsz,
                 device=device,
+                f_px=f_px,
+                z_far_m=z_far_m,
+                ref_labs=ref_labs,
                 on_frame_done=_bwd_prog,
             )
             for k, v in bwd_obs.items():
@@ -1324,6 +1483,234 @@ def _run_bidirectional_sam2(
                             observations[k][sl] = d
 
     return observations
+
+
+def _recover_slot_dropout_gaps(
+    cap: cv2.VideoCapture,
+    slots: List[str],
+    observations: Dict[int, Dict[str, Dict]],
+    H: np.ndarray,
+    H_inv: np.ndarray,
+    fps: float,
+    total_frames: int,
+    orig_w: int,
+    orig_h: int,
+    stride: int,
+    match_format: str,
+    model_name: str,
+    imgsz: int,
+    device: str,
+    tmpdir: Path,
+    f_px: float,
+    z_far_m: float,
+    ref_labs: Dict[str, Optional[Tuple[float, float, float]]],
+    yolo_model: YOLO,
+) -> None:
+    """Re-seed SAM 2.1 on up to 2 longest dropout gaps (>= 2.5s) per slot."""
+    min_gap_frames = int(round(2.5 * fps))
+    step_f = max(1, int(round(fps)))
+
+    for sl in slots:
+        slot_frames = sorted(f for f, d in observations.items() if sl in d)
+        gaps: List[Tuple[int, int]] = []
+        if not slot_frames:
+            continue
+        if slot_frames[0] >= min_gap_frames:
+            gaps.append((0, slot_frames[0] - 1))
+        for k in range(len(slot_frames) - 1):
+            g_start = slot_frames[k] + 1
+            g_end = slot_frames[k + 1] - 1
+            if (g_end - g_start + 1) >= min_gap_frames:
+                gaps.append((g_start, g_end))
+        if (total_frames - 1 - slot_frames[-1]) >= min_gap_frames:
+            gaps.append((slot_frames[-1] + 1, total_frames - 1))
+
+        if not gaps:
+            continue
+        gaps.sort(key=lambda g: g[1] - g[0], reverse=True)
+        exp_side = _expected_side_for_slot(sl, match_format)
+        r_lab = ref_labs.get(sl)
+
+        for g_idx, (g_start, g_end) in enumerate(gaps[:2]):
+            scan_lo = g_start + int(round(0.5 * fps))
+            scan_hi = g_end - int(round(0.2 * fps))
+            if scan_hi < scan_lo:
+                continue
+
+            best_cand: Optional[Tuple[int, List[float], float]] = None
+            for c_idx in range(scan_lo, scan_hi + 1, step_f):
+                cap.set(cv2.CAP_PROP_POS_FRAMES, int(c_idx))
+                ok, frame = cap.read()
+                if not ok or frame is None:
+                    continue
+                dets = _detect_anchor_person_boxes(frame, H, H_inv, f_px, z_far_m, device, yolo_model=yolo_model)
+                near_boxes: List[Tuple[float, float, float, float]] = []
+                if observations:
+                    closest_f = min(observations.keys(), key=lambda f: abs(f - c_idx))
+                    if abs(closest_f - c_idx) <= max(step_f, int(round(0.5 * fps))):
+                        for o_sl, d_obs in observations[closest_f].items():
+                            if o_sl != sl and "bbox" in d_obs:
+                                near_boxes.append(tuple(d_obs["bbox"]))
+
+                for d in dets:
+                    if not _box_side_ok(d["box"], H, exp_side):
+                        continue
+                    if any(_box_iou(d["box"], nb) >= 0.20 for nb in near_boxes):
+                        continue
+                    score = float(d["conf"])
+                    if r_lab is not None and d.get("torso_lab") is not None:
+                        score -= 0.012 * _lab_distance(d["torso_lab"], r_lab)
+                    if best_cand is None or score > best_cand[2]:
+                        best_cand = (int(c_idx), _clamp_box(d["box"], orig_w, orig_h), score)
+
+            if best_cand is None:
+                continue
+
+            seed_f, seed_box, seed_score = best_cand
+            win_lo = max(0, g_start - int(round(fps)))
+            win_hi = min(max(0, total_frames - 1), g_end + int(round(fps)))
+            print(
+                f"[FeatherIQ] Recovering dropout gap for {sl} [{g_start}..{g_end}] "
+                f"from frame {seed_f} ({seed_f / max(1.0, fps):.2f}s, score={seed_score:.2f})",
+                flush=True,
+            )
+            rec_obs = _run_bidirectional_sam2(
+                cap=cap,
+                anchor_idx=seed_f,
+                total_frames=total_frames,
+                stride=stride,
+                fps=fps,
+                orig_w=orig_w,
+                orig_h=orig_h,
+                slots=[sl],
+                prompt_bboxes=[seed_box],
+                H=H,
+                match_format=match_format,
+                model_name=model_name,
+                imgsz=imgsz,
+                device=device,
+                tmpdir=tmpdir,
+                f_px=f_px,
+                z_far_m=z_far_m,
+                ref_labs=ref_labs,
+                min_frame=win_lo,
+                max_frame=win_hi,
+                progress_callback=None,
+                tag=f"_gap_{sl}_{g_idx}",
+            )
+            merged = 0
+            for f_i, d_map in rec_obs.items():
+                if sl not in d_map:
+                    continue
+                cur_map = observations.get(f_i, {})
+                if sl in cur_map:
+                    continue
+                cand_obs = d_map[sl]
+                if any(_box_iou(cand_obs["bbox"], cur_map[o_sl]["bbox"]) >= 0.30 for o_sl in cur_map if "bbox" in cur_map[o_sl]):
+                    continue
+                observations.setdefault(f_i, {})[sl] = cand_obs
+                merged += 1
+            print(f"[FeatherIQ] Gap recovery merged {merged} keyframe(s) for {sl}.", flush=True)
+
+
+def _correct_sustained_same_side_swaps(
+    observations: Dict[int, Dict[str, Dict]],
+    ref_labs: Dict[str, Optional[Tuple[float, float, float]]],
+    match_format: str,
+) -> int:
+    """
+    Auto-correct sustained doubles same-side ID swaps (P1<->P2 or P3<->P4)
+    when anchor shirt CIELAB colors differ clearly (>= 18.0) and a swap holds
+    with margin >= 12.0 for >= 3 consecutive separated keyframes.
+    """
+    if match_format != "doubles" or not observations:
+        return 0
+    sorted_frames = sorted(observations.keys())
+    total_swapped = 0
+
+    for s_a, s_b in (("P1", "P2"), ("P3", "P4")):
+        ref_a = ref_labs.get(s_a)
+        ref_b = ref_labs.get(s_b)
+        if ref_a is None or ref_b is None:
+            continue
+        if _lab_distance(ref_a, ref_b) < 18.0:
+            continue
+
+        checked: List[Tuple[int, float]] = []
+        for f_i in sorted_frames:
+            d = observations[f_i]
+            if s_a not in d or s_b not in d:
+                continue
+            oa, ob = d[s_a], d[s_b]
+            la = oa.get("torso_lab")
+            lb = ob.get("torso_lab")
+            if la is None or lb is None:
+                continue
+            if _box_iou(oa["bbox"], ob["bbox"]) >= 0.15:
+                continue
+            orig_cost = _lab_distance(la, ref_a) + _lab_distance(lb, ref_b)
+            swap_cost = _lab_distance(la, ref_b) + _lab_distance(lb, ref_a)
+            checked.append((f_i, orig_cost - swap_cost))
+
+        if len(checked) < 3:
+            continue
+
+        # Identify contiguous swapped runs
+        swapped_ranges: List[Tuple[int, int]] = []
+        in_swap = False
+        swap_start_f = 0
+        pos_streak = 0
+        pos_streak_start_f = 0
+        neg_streak = 0
+        neg_streak_start_f = 0
+        prev_f = checked[0][0]
+
+        for f_i, margin in checked:
+            if not in_swap:
+                if margin >= 12.0:
+                    if pos_streak == 0:
+                        pos_streak_start_f = f_i
+                    pos_streak += 1
+                    if pos_streak >= 3:
+                        in_swap = True
+                        swap_start_f = pos_streak_start_f
+                        neg_streak = 0
+                else:
+                    pos_streak = 0
+            else:
+                if margin <= -6.0:
+                    if neg_streak == 0:
+                        neg_streak_start_f = prev_f
+                    neg_streak += 1
+                    if neg_streak >= 2:
+                        swapped_ranges.append((swap_start_f, neg_streak_start_f))
+                        in_swap = False
+                        pos_streak = 0
+                        neg_streak = 0
+                else:
+                    neg_streak = 0
+            prev_f = f_i
+
+        if in_swap:
+            swapped_ranges.append((swap_start_f, checked[-1][0]))
+
+        for f_lo, f_hi in swapped_ranges:
+            run_count = 0
+            for f_i in sorted_frames:
+                if f_lo <= f_i <= f_hi:
+                    d = observations[f_i]
+                    if s_a in d and s_b in d:
+                        d[s_a], d[s_b] = d[s_b], d[s_a]
+                        run_count += 1
+            if run_count > 0:
+                total_swapped += run_count
+                print(
+                    f"[FeatherIQ] Auto-corrected sustained swap {s_a}<->{s_b} "
+                    f"across frames [{f_lo}..{f_hi}] ({run_count} keyframes).",
+                    flush=True,
+                )
+
+    return total_swapped
 
 
 def track_players_sam2(
@@ -1369,7 +1756,7 @@ def track_players_sam2(
         if progress_callback is not None:
             progress_callback(13, "Selecting cleanest player anchor frame")
 
-        anchor_idx, slots, prompt_bboxes, valid_flags, yolo_model = _select_clean_anchor_frame(
+        anchor_idx, slots, prompt_bboxes, valid_flags, ref_labs, yolo_model = _select_clean_anchor_frame(
             cap=cap,
             initial_anchor_idx=initial_anchor_idx,
             H=H,
@@ -1414,9 +1801,12 @@ def track_players_sam2(
                 imgsz=imgsz,
                 device=device,
                 tmpdir=tmp,
+                f_px=f_px,
+                z_far_m=z_far_m,
+                ref_labs=ref_labs,
                 progress_callback=progress_callback,
                 prog_start=14,
-                prog_span=28 if missing_slots else 32,
+                prog_span=26 if missing_slots else 29,
                 tag="_main",
             )
 
@@ -1456,12 +1846,41 @@ def track_players_sam2(
                     imgsz=imgsz,
                     device=device,
                     tmpdir=tmp,
+                    f_px=f_px,
+                    z_far_m=z_far_m,
+                    ref_labs=ref_labs,
                     progress_callback=None,
                     tag=f"_rec_{m_idx}",
                 )
                 for f_i, d_map in rec_obs.items():
                     if m_slot in d_map:
                         observations.setdefault(f_i, {})[m_slot] = d_map[m_slot]
+
+            # Mid-video dropout gap recovery (>= 2.5s missing runs)
+            _recover_slot_dropout_gaps(
+                cap=cap,
+                slots=slots,
+                observations=observations,
+                H=H,
+                H_inv=H_inv,
+                fps=fps,
+                total_frames=total_frames,
+                orig_w=orig_w,
+                orig_h=orig_h,
+                stride=stride,
+                match_format=match_format,
+                model_name=model_name,
+                imgsz=imgsz,
+                device=device,
+                tmpdir=tmp,
+                f_px=f_px,
+                z_far_m=z_far_m,
+                ref_labs=ref_labs,
+                yolo_model=yolo_model,
+            )
+
+        # Auto-correct sustained same-side doubles ID swaps
+        _correct_sustained_same_side_swaps(observations, ref_labs, match_format)
     finally:
         cap.release()
 
