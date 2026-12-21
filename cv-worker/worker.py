@@ -205,7 +205,7 @@ Player {target_player} shots: {json.dumps(player_shots[:60])}
     try:
         client = genai.Client(api_key=GEMINI_API_KEY)
         interaction = client.interactions.create(
-            model="gemini-3.5-flash-lite",
+            model="gemini-3.5-flash",
             input=prompt,
             response_format={
                 "type": "text",

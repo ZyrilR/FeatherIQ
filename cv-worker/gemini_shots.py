@@ -849,9 +849,9 @@ Return ONLY valid JSON matching the required schema."""
         if progress_callback is not None:
             progress_callback(60, "Classifying shots with Gemini AI")
 
-        primary_model = os.getenv("GEMINI_SHOT_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
+        primary_model = os.getenv("GEMINI_SHOT_MODEL", "gemini-3.5-flash").strip() or "gemini-3.5-flash"
         models_to_try: List[str] = [primary_model]
-        for fb in ("gemini-3.1-flash-lite", "gemini-4-hydrogen"):
+        for fb in ("gemini-3.5-flash-lite", "gemini-3.1-flash-lite"):
             if fb not in models_to_try:
                 models_to_try.append(fb)
 
