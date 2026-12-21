@@ -996,6 +996,7 @@ def solve_shuttle_speed_from_observations(
     start_posture: str = "mid",
     end_posture: str = "mid",
     has_opp_endpoint: bool = True,
+    shot_label: str = "",
 ) -> Tuple[Optional[float], str]:
     """
     Jointly fit (v0_mps, theta_deg, t_offset_s) on the Cohen & Clanet 2D drag ODE
@@ -1051,8 +1052,9 @@ def solve_shuttle_speed_from_observations(
         for o in obs
     ]
     w_px = 1.15
-    w_end = 0.65 if len(obs) >= 4 else 1.0
-    fit_azimuth = (not use_endpoint) and (len(obs) >= 4)
+    w_end = 0.25 if len(obs) >= 5 else (0.65 if len(obs) >= 4 else 1.0)
+    fit_azimuth = len(obs) >= 4
+    psi_bound_deg = 22.0 if use_endpoint else 35.0
     base_psi = math.atan2(uy, ux)
 
     def _eval_residuals(
@@ -1128,14 +1130,15 @@ def solve_shuttle_speed_from_observations(
                 best_cost = cost
                 best_init = (float(v_c), float(th_c))
 
+    tag = shot_label or shot_type
     try:
         if fit_azimuth:
             sol = least_squares(
                 lambda p: _eval_residuals(float(p[0]), float(p[1]), float(p[2]), float(p[3]), step_s=0.006)[0],
                 x0=np.array([best_init[0], best_init[1], 0.0, 0.0], dtype=np.float64),
                 bounds=(
-                    np.array([4.0, theta_min, -0.045, -35.0]),
-                    np.array([145.0, theta_max, 0.045, 35.0]),
+                    np.array([4.0, theta_min, -0.045, -psi_bound_deg]),
+                    np.array([145.0, theta_max, 0.045, psi_bound_deg]),
                 ),
                 max_nfev=60,
                 ftol=1e-4,
@@ -1155,12 +1158,20 @@ def solve_shuttle_speed_from_observations(
                 xtol=1e-4,
             )
             v0_opt, th_opt, t_off_opt, psi_off_opt = (float(sol.x[0]), float(sol.x[1]), float(sol.x[2]), 0.0)
-    except Exception:
+    except Exception as exc:
+        print(f"[FeatherIQ] Tracked ODE fallback ({tag}, n={len(obs)}): solver_error ({exc})", flush=True)
         return None, "unavailable"
 
     _, med_err_norm, z_net_f = _eval_residuals(v0_opt, th_opt, t_off_opt, psi_off_opt, step_s=0.005)
+    speed_kmh = v0_opt * 3.6
+    z_net_s = f"{z_net_f:.2f}m" if z_net_f is not None else "n/a"
 
-    if not math.isfinite(med_err_norm) or med_err_norm > 1.15:
+    if not math.isfinite(med_err_norm) or med_err_norm > 1.45:
+        print(
+            f"[FeatherIQ] Tracked ODE fallback ({tag}, n={len(obs)}): med_err "
+            f"(v0={speed_kmh:.1f} km/h, med_err={med_err_norm:.2f}, z_net={z_net_s})",
+            flush=True,
+        )
         return None, "unavailable"
 
     net_floor = 1.32 if shot_type in ("Smash", "Drive") else 1.38
@@ -1170,15 +1181,34 @@ def solve_shuttle_speed_from_observations(
         and (not use_endpoint or min(x_net_m, d_eff - x_net_m) > 1.0)
         and z_net_f < net_floor
     ):
+        print(
+            f"[FeatherIQ] Tracked ODE fallback ({tag}, n={len(obs)}): z_net "
+            f"(v0={speed_kmh:.1f} km/h, med_err={med_err_norm:.2f}, z_net={z_net_s} < {net_floor:.2f}m)",
+            flush=True,
+        )
         return None, "unavailable"
 
-    speed_kmh = v0_opt * 3.6
     if not (15.0 <= speed_kmh <= 500.0):
+        print(
+            f"[FeatherIQ] Tracked ODE fallback ({tag}, n={len(obs)}): speed_oob "
+            f"(v0={speed_kmh:.1f} km/h, med_err={med_err_norm:.2f}, z_net={z_net_s})",
+            flush=True,
+        )
         return None, "unavailable"
     # Sanity ceiling for low-energy strokes when parallax is weak
     if shot_type in ("Net", "Serve") and speed_kmh > 190.0:
+        print(
+            f"[FeatherIQ] Tracked ODE fallback ({tag}, n={len(obs)}): type_cap "
+            f"(v0={speed_kmh:.1f} km/h, med_err={med_err_norm:.2f}, z_net={z_net_s})",
+            flush=True,
+        )
         return None, "unavailable"
     if shot_type == "Lift" and speed_kmh > 240.0:
+        print(
+            f"[FeatherIQ] Tracked ODE fallback ({tag}, n={len(obs)}): type_cap "
+            f"(v0={speed_kmh:.1f} km/h, med_err={med_err_norm:.2f}, z_net={z_net_s})",
+            flush=True,
+        )
         return None, "unavailable"
 
     return round(speed_kmh, 1), "tracked_drag_ode"
