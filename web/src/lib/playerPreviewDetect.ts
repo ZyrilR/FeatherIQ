@@ -31,6 +31,7 @@ export interface SerializedPlayerAnchorEntry {
   boxNorm?: [number, number, number, number];
   courtM: [number, number];
   torsoLab: [number, number, number] | null;
+  detected?: boolean;
 }
 
 export interface SerializedPlayerAnchors {
@@ -346,6 +347,7 @@ export function serializePlayerAnchors(
       boxNorm: a.boxNorm,
       courtM: a.courtM,
       torsoLab: a.torsoLab,
+      detected: a.detected,
     };
   }
   return {

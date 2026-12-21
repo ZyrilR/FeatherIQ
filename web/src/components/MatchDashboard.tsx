@@ -351,7 +351,7 @@ export default function MatchDashboard({
       <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
         <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
           <div className="flex items-center gap-2 text-xs text-slate-400">
-            <Gauge className="h-4 w-4 text-sky-400" /> Peak Avg Speed
+            <Gauge className="h-4 w-4 text-sky-400" /> Peak Est. Speed
           </div>
           <div className="mt-2 text-2xl font-bold text-white">
             {(() => {
@@ -365,11 +365,13 @@ export default function MatchDashboard({
             })()}
           </div>
           <p className="mt-0.5 text-[11px] text-slate-400">
-            {stats.speed_method === "avg_horizontal_est"
-              ? "Avg horizontal est."
-              : match.speed_confidence === "high"
-                ? "High-FPS peak"
-                : "Off-racket estimate"}
+            {stats.speed_method === "drag_launch_est"
+              ? "Drag-solved launch est."
+              : stats.speed_method === "avg_horizontal_est"
+                ? "Avg horizontal est."
+                : match.speed_confidence === "high"
+                  ? "High-FPS peak"
+                  : "Off-racket estimate"}
           </p>
         </div>
         <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">

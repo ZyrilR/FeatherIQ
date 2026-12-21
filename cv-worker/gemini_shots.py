@@ -1,10 +1,13 @@
 """
-FeatherIQ Audio Impact DSP + Gemini Multimodal Shot AI
-1. Detects sharp racket-string acoustic impact peaks via bandpass RMS envelope.
+FeatherIQ Audio Impact DSP + Gemini Multimodal Shot AI + 2D Drag ODE Physics (v3.1)
+1. Detects sharp racket-string acoustic impact peaks via adaptive local-floor bandpass RMS.
 2. Renders a compact P1-P4 labeled preview clip with a live timestamp watermark.
-3. Queries Gemini multimodal video+audio understanding for structured shot events.
-4. Snaps shots to acoustic peaks and computes honest AVG HORIZONTAL EST. speeds
-   from court-to-court player coordinates between consecutive opposite-side hits.
+3. Queries Gemini multimodal video+audio understanding (6-7 fps, retry backoff + fallback chain)
+   with verbatim 7-shot definitions and per-peak player court zones, plus targeted Pass 2 gap
+   recovery for missed alternation or long mid-rally gaps.
+4. Snaps shots to acoustic peaks, applies deterministic court-zone/dt shot-type guardrails,
+   and solves off-racket launch speed via a 2D quadratic-drag ODE (Cohen & Clanet 2015) with
+   high-speed skirt deformation (up to 500 km/h) and strict validity gating.
 """
 
 from __future__ import annotations
@@ -24,18 +27,30 @@ from typing import Callable, Dict, List, Optional, Tuple
 import cv2
 import numpy as np
 from google import genai
+from scipy.ndimage import median_filter
+from scipy.optimize import least_squares
 from scipy.signal import butter, find_peaks, sosfiltfilt
 
 COURT_WIDTH_M = 6.1
 COURT_LENGTH_M = 13.4
 NET_Y_M = 6.7
 
+# Peer-reviewed feather shuttlecock aerodynamics (Cohen, Darbois-Texier, Quéré & Clanet, 2015)
+GRAVITY_MPS2 = 9.81
+SHUTTLE_TERMINAL_VEL_MPS = 6.75  # L_0 = U_g^2 / g ~= 4.645 m
+BASE_DRAG_K = GRAVITY_MPS2 / (SHUTTLE_TERMINAL_VEL_MPS ** 2)
+NET_CENTER_HEIGHT_M = 1.524
+
 ALL_SHOT_TYPES = ("Serve", "Clear", "Lift", "Drop", "Drive", "Smash", "Net")
 _SHOT_TYPE_MAP = {
     "serve": "Serve",
     "service": "Serve",
+    "low serve": "Serve",
+    "high serve": "Serve",
+    "flick serve": "Serve",
     "clear": "Clear",
     "high clear": "Clear",
+    "attacking clear": "Clear",
     "lift": "Lift",
     "lob": "Lift",
     "drop": "Drop",
@@ -43,12 +58,32 @@ _SHOT_TYPE_MAP = {
     "drop shot": "Drop",
     "drive": "Drive",
     "push": "Drive",
+    "block": "Drive",
     "smash": "Smash",
     "jump smash": "Smash",
+    "half smash": "Smash",
     "net": "Net",
     "net shot": "Net",
     "net kill": "Net",
     "dribble": "Net",
+}
+
+# Physical launch angle bounds (deg) & strict valid flight-time windows (sec) per shot type
+SHOT_PHYSICS_PRIORS: Dict[str, Tuple[float, float, float, float]] = {
+    # shot_type: (theta_min_deg, theta_max_deg, dt_min_s, dt_max_s)
+    "Smash": (-26.0, 2.0, 0.14, 0.78),
+    "Drive": (-6.0, 14.0, 0.18, 0.88),
+    "Clear": (18.0, 68.0, 0.65, 2.25),
+    "Lift": (28.0, 74.0, 0.65, 2.30),
+    "Drop": (-12.0, 26.0, 0.40, 1.55),
+    "Serve": (6.0, 65.0, 0.35, 2.05),
+    "Net": (8.0, 60.0, 0.22, 1.30),
+}
+
+POSTURE_HEIGHT_M = {
+    "overhead": 2.45,
+    "mid": 1.50,
+    "underhand": 0.75,
 }
 
 PREVIEW_PLAYER_COLORS_BGR = {
@@ -93,6 +128,37 @@ SHOTS_SCHEMA = {
     "required": ["rally_start_sec", "rally_end_sec", "shots"],
 }
 
+PASS2_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "missed_shots": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "timestamp_sec": {"type": "number"},
+                    "player_label": {"type": "string"},
+                    "shot_type": {"type": "string"},
+                    "quality_score": {"type": "number"},
+                    "is_unforced_error": {"type": "boolean"},
+                    "contact_posture": {"type": "string"},
+                    "notes": {"type": "string"},
+                },
+                "required": [
+                    "timestamp_sec",
+                    "player_label",
+                    "shot_type",
+                    "quality_score",
+                    "is_unforced_error",
+                    "contact_posture",
+                    "notes",
+                ],
+            },
+        },
+    },
+    "required": ["missed_shots"],
+}
+
 
 def _has_audio_stream(video_path: Path) -> bool:
     try:
@@ -119,7 +185,11 @@ def _has_audio_stream(video_path: Path) -> bool:
 
 
 def detect_audio_impact_peaks(video_path: Path) -> List[Dict[str, float]]:
-    """Extract sharp racket-string acoustic impact peaks via bandpass RMS envelope."""
+    """
+    Extract sharp racket-string acoustic impact peaks using a bandpass filter (1.2-7.5 kHz)
+    and an adaptive local-window rolling median noise floor so quiet serves, net touches,
+    and fast doubles drives are captured alongside loud smashes.
+    """
     if not _has_audio_stream(video_path):
         return []
 
@@ -180,19 +250,41 @@ def detect_audio_impact_peaks(video_path: Path) -> List[Dict[str, float]]:
         return []
 
     global_med = float(np.median(rms))
-    height_thr = max(3.0 * global_med, 0.02)
-    prom_thr = max(1.8 * global_med, 0.012)
-    peaks, _ = find_peaks(rms, height=height_thr, prominence=prom_thr, distance=26)
+    # 1.5 s local rolling median noise floor (151 hops at 10 ms)
+    local_win = min(151, len(rms) if len(rms) % 2 == 1 else max(1, len(rms) - 1))
+    local_med = median_filter(rms, size=local_win, mode="nearest") if local_win >= 3 else np.full_like(rms, global_med)
+    silence_floor = 0.004  # ~ -48 dBFS
+    local_floor = np.maximum(np.maximum(local_med, 0.55 * global_med), silence_floor)
+    norm_env = rms / local_floor
+
+    # Adaptive local peaks (catches soft serves/net touches & rapid 200ms doubles drives)
+    peaks_local, _ = find_peaks(norm_env, height=2.2, prominence=1.1, distance=20)
+    # Strong global peaks backup
+    peaks_global, _ = find_peaks(
+        rms,
+        height=max(2.2 * global_med, 0.008),
+        prominence=max(1.1 * global_med, 0.005),
+        distance=20,
+    )
+
+    merged_idx: List[int] = []
+    for p in sorted(set(int(x) for x in peaks_local) | set(int(x) for x in peaks_global)):
+        if merged_idx and (p - merged_idx[-1]) < 20:
+            # Keep the stronger peak inside the 200 ms refractory window
+            if float(norm_env[p]) > float(norm_env[merged_idx[-1]]):
+                merged_idx[-1] = p
+        else:
+            merged_idx.append(p)
 
     items: List[Dict[str, float]] = []
-    for p in peaks:
+    for p in merged_idx:
         t_sec = (float(starts[p]) + 0.5 * win) / float(sr)
-        strength = float(rms[p]) / max(global_med, 1e-6)
+        strength = float(norm_env[p])
         items.append({"t_sec": round(t_sec, 3), "strength": round(strength, 2)})
 
-    if len(items) > 80:
+    if len(items) > 100:
         items.sort(key=lambda x: x["strength"], reverse=True)
-        items = items[:80]
+        items = items[:100]
     items.sort(key=lambda x: x["t_sec"])
     return items
 
@@ -306,7 +398,6 @@ def render_labeled_preview_video(
             if frame_idx % step == 0:
                 small = cv2.resize(frame, (pw, ph), interpolation=cv2.INTER_AREA)
                 t_sec = frame_idx / max(1.0, float(fps))
-                # Draw compact P1-P4 overhead pills
                 pdata = player_tracks[frame_idx] if frame_idx < len(player_tracks) else {}
                 for lbl in sorted(pdata.keys()):
                     hx, hy = pdata[lbl]["head_px"]
@@ -327,7 +418,6 @@ def render_labeled_preview_video(
                         1,
                         cv2.LINE_AA,
                     )
-                # Draw top-center timestamp watermark so Gemini can anchor exact times
                 t_str = f"t = {t_sec:05.2f}s"
                 (tw, th), _ = cv2.getTextSize(t_str, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 1)
                 tx = (pw - tw) // 2
@@ -375,138 +465,6 @@ def _parse_json_response(text: str) -> Dict:
         cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
         cleaned = re.sub(r"\s*```$", "", cleaned)
     return json.loads(cleaned)
-
-
-def analyze_shots_with_gemini(
-    preview_path: Path,
-    duration_sec: float,
-    match_format: str,
-    players_tracked: List[str],
-    audio_peaks: List[Dict[str, float]],
-    progress_callback: Optional[Callable[[int, str], None]] = None,
-) -> Dict:
-    """Upload preview clip to Gemini Files API and classify rally shots + timestamps."""
-    api_key = os.getenv("GEMINI_API_KEY", "").strip()
-    if not api_key:
-        print("[FeatherIQ] GEMINI_API_KEY not set; skipping Gemini video shot analysis.")
-        return {"rally_start_sec": 0.0, "rally_end_sec": duration_sec, "shots": []}
-
-    valid_players = players_tracked or (
-        ["P1", "P2"] if match_format == "singles" else ["P1", "P2", "P3", "P4"]
-    )
-    near_side = ["P1"] if match_format == "singles" else ["P1", "P2"]
-    far_side = ["P2"] if match_format == "singles" else ["P3", "P4"]
-
-    peaks_str = (
-        json.dumps(audio_peaks)
-        if audio_peaks
-        else "[] (no sharp audio peaks detected; rely on visual swings and shuttle motion)"
-    )
-
-    prompt = f"""You are a precise badminton video analyst reviewing a {duration_sec:.1f}-second {match_format} rally clip.
-
-The video already has:
-1. Overhead player ID badges baked above each player's head: {', '.join(valid_players)}.
-   - Near side of the net: {', '.join(near_side)}.
-   - Far side of the net: {', '.join(far_side)}.
-2. A live clock watermark at top-center (`t = XX.XXs`) matching the exact timestamp in seconds.
-
-Candidate acoustic racket-impact peaks detected from the audio track (seconds + signal strength vs median noise floor):
-{peaks_str}
-
-Instructions:
-- Identify EVERY real shuttlecock hit in the main rally, from the serve (`rally_start_sec`) through the final hit (`rally_end_sec`).
-- Stop counting shots once the shuttle hits the floor or net (dead ball). Do NOT include warm-up bounces or picking up the shuttle.
-- Use the candidate audio peaks as timing anchors to snap `timestamp_sec` to the exact racket-pop moment, but:
-  * Ignore false audio peaks caused by shoe squeaks, voices, applause, or floor bounces.
-  * STILL include soft net shots, gentle drops, or blocks even if their audio peak was quiet or missing.
-- Ensure realistic badminton alternation: consecutive shots MUST alternate between the near side ({'/'.join(near_side)}) and the far side ({'/'.join(far_side)}).
-- Choose `player_label` ONLY from {valid_players} based on who actually swings and contacts the shuttle at that timestamp.
-- Choose `shot_type` ONLY from: ["Serve", "Clear", "Lift", "Drop", "Drive", "Smash", "Net"]:
-  * `Serve`: The opening shot starting the rally.
-  * `Clear`: High, deep arc pushed to the opponent's backcourt.
-  * `Lift`: Defensive upward shot hit from below net height (usually near the front/midcourt) high to the backcourt.
-  * `Drop`: Soft downward or arcing shot from mid/rear court landing gently close to the opponent's net.
-  * `Drive`: Flat, fast horizontal exchange skimming near net-tape height.
-  * `Smash`: Steep, aggressive, high-speed downward overhead strike.
-  * `Net`: Soft touch shot exchanged right at the net.
-- For `contact_posture`, use one of: `"overhead"`, `"mid"`, `"underhand"`.
-- Rate `quality_score` from 0.0 to 10.0 and set `is_unforced_error` true only on an obvious net error or shot sent long/wide.
-- Keep `notes` concise (<= 10 words per shot).
-
-Return ONLY valid JSON matching the required schema."""
-
-    if progress_callback is not None:
-        progress_callback(56, "Uploading preview clip to Gemini AI")
-
-    client = genai.Client(api_key=api_key)
-    uploaded = None
-    try:
-        uploaded = client.files.upload(
-            file=str(preview_path),
-            config={"mime_type": "video/mp4"},
-        )
-        deadline = time.monotonic() + 90.0
-        while True:
-            state = getattr(uploaded, "state", None)
-            state_name = getattr(state, "name", str(state or "")).upper()
-            if state_name == "ACTIVE":
-                break
-            if state_name == "FAILED":
-                raise RuntimeError("Gemini Files API failed to process preview video.")
-            if time.monotonic() > deadline:
-                raise TimeoutError("Timed out waiting for Gemini video processing.")
-            time.sleep(1.5)
-            uploaded = client.files.get(name=uploaded.name)
-
-        if progress_callback is not None:
-            progress_callback(60, "Classifying shots with Gemini AI")
-
-        primary_model = os.getenv("GEMINI_SHOT_MODEL", "gemini-4-hydrogen").strip() or "gemini-4-hydrogen"
-        models_to_try = [primary_model]
-        if primary_model != "gemini-3.5-flash-lite":
-            models_to_try.append("gemini-3.5-flash-lite")
-
-        last_exc: Optional[Exception] = None
-        for model_name in models_to_try:
-            try:
-                print(f"[FeatherIQ] Querying Gemini shot classifier ({model_name})...")
-                interaction = client.interactions.create(
-                    model=model_name,
-                    input=[
-                        {
-                            "type": "video",
-                            "uri": uploaded.uri,
-                            "mime_type": "video/mp4",
-                            "resolution": "medium",
-                            "processing": {
-                                "type": "static",
-                                "fps": 4.0,
-                                "content_layers": ["frames", "audio"],
-                            },
-                        },
-                        {"type": "text", "text": prompt},
-                    ],
-                    response_format={
-                        "type": "text",
-                        "mime_type": "application/json",
-                        "schema": SHOTS_SCHEMA,
-                    },
-                )
-                parsed = _parse_json_response(interaction.output_text or "")
-                parsed["_model_used"] = model_name
-                return parsed
-            except Exception as exc:
-                last_exc = exc
-                print(f"[FeatherIQ] Gemini model {model_name} failed ({exc}); trying fallback if available.")
-
-        raise RuntimeError(f"All Gemini shot classification models failed: {last_exc}")
-    finally:
-        if uploaded is not None and getattr(uploaded, "name", None):
-            try:
-                client.files.delete(name=uploaded.name)
-            except Exception:
-                pass
 
 
 def _side_of_player(label: str, match_format: str) -> str:
@@ -557,6 +515,622 @@ def _player_court_pos_at_frame(
     return (3.05, 10.4 if is_near else 3.0)
 
 
+def _enrich_peaks_with_zones(
+    audio_peaks: List[Dict[str, float]],
+    player_tracks: Optional[List[Dict[str, Dict]]],
+    fps: float,
+) -> List[Dict]:
+    if not audio_peaks:
+        return []
+    enriched: List[Dict] = []
+    for p in audio_peaks:
+        item = dict(p)
+        if player_tracks and fps > 0:
+            fi = max(0, min(len(player_tracks) - 1, int(round(float(p["t_sec"]) * fps))))
+            pdata = player_tracks[fi]
+            if pdata:
+                item["zones"] = {
+                    lbl: _court_zone_for_y(float(d["court_m"][1]))
+                    for lbl, d in sorted(pdata.items())
+                }
+        enriched.append(item)
+    return enriched
+
+
+def _is_transient_gemini_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    tokens = (
+        "503",
+        "429",
+        "500",
+        "502",
+        "504",
+        "unavailable",
+        "resource_exhausted",
+        "deadline_exceeded",
+        "timeout",
+        "timed out",
+        "overloaded",
+        "high demand",
+        "temporarily",
+    )
+    return any(tok in msg for tok in tokens)
+
+
+def _call_gemini_with_retries(
+    client: genai.Client,
+    models_to_try: List[str],
+    video_uri: str,
+    prompt: str,
+    schema: Dict,
+    video_fps: float,
+    label: str = "shot classifier",
+) -> Tuple[Dict, str]:
+    backoffs = (2.5, 6.0, 12.0)
+    last_exc: Optional[Exception] = None
+    for model_name in models_to_try:
+        for attempt in range(len(backoffs) + 1):
+            try:
+                print(
+                    f"[FeatherIQ] Querying Gemini {label} ({model_name}, "
+                    f"fps={video_fps:.1f}, attempt {attempt + 1}/{len(backoffs) + 1})..."
+                )
+                interaction = client.interactions.create(
+                    model=model_name,
+                    input=[
+                        {
+                            "type": "video",
+                            "uri": video_uri,
+                            "mime_type": "video/mp4",
+                            "resolution": "medium",
+                            "processing": {
+                                "type": "static",
+                                "fps": float(video_fps),
+                                "content_layers": ["frames", "audio"],
+                            },
+                        },
+                        {"type": "text", "text": prompt},
+                    ],
+                    response_format={
+                        "type": "text",
+                        "mime_type": "application/json",
+                        "schema": schema,
+                    },
+                )
+                parsed = _parse_json_response(interaction.output_text or "")
+                return parsed, model_name
+            except Exception as exc:
+                last_exc = exc
+                if attempt < len(backoffs) and _is_transient_gemini_error(exc):
+                    wait_s = backoffs[attempt]
+                    print(
+                        f"[FeatherIQ] Transient error on {model_name} ({exc}); "
+                        f"retrying in {wait_s:.1f}s..."
+                    )
+                    time.sleep(wait_s)
+                    continue
+                print(
+                    f"[FeatherIQ] Gemini model {model_name} failed ({exc}); "
+                    f"trying fallback if available."
+                )
+                break
+    raise RuntimeError(f"All Gemini {label} models failed: {last_exc}")
+
+
+def _find_suspicious_gap_windows(
+    raw_shots: List[Dict],
+    audio_peaks: List[Dict[str, float]],
+    duration_sec: float,
+    match_format: str,
+) -> List[Dict]:
+    """Identify missed-shot windows: same-side repeats, long gaps with unused peaks, missing serve."""
+    if not raw_shots:
+        return []
+
+    sorted_shots = sorted(raw_shots, key=lambda s: float(s.get("timestamp_sec", 0.0)))
+    peak_times = [float(p["t_sec"]) for p in (audio_peaks or []) if "t_sec" in p]
+    used_peaks: set[int] = set()
+    for s in sorted_shots:
+        ts = float(s.get("timestamp_sec", 0.0))
+        best_p = -1
+        best_dt = 0.221
+        for i, pt in enumerate(peak_times):
+            if i in used_peaks:
+                continue
+            dt = abs(pt - ts)
+            if dt < best_dt:
+                best_dt = dt
+                best_p = i
+        if best_p >= 0:
+            used_peaks.add(best_p)
+
+    unused_peaks = [
+        {"t_sec": round(peak_times[i], 3), "strength": audio_peaks[i].get("strength", 0.0)}
+        for i in range(len(peak_times))
+        if i not in used_peaks
+    ]
+
+    windows: List[Dict] = []
+
+    # 1) Missing serve before first shot
+    first = sorted_shots[0]
+    first_t = float(first.get("timestamp_sec", 0.0))
+    first_type = _normalize_shot_type(str(first.get("shot_type", "")))
+    if first_type != "Serve":
+        early_peaks = [p for p in unused_peaks if max(0.0, first_t - 2.2) <= p["t_sec"] <= (first_t - 0.35)]
+        if early_peaks:
+            windows.append(
+                {
+                    "start_sec": round(max(0.0, early_peaks[0]["t_sec"] - 0.25), 2),
+                    "end_sec": round(min(duration_sec, first_t - 0.10), 2),
+                    "reason": "possible missed opening Serve",
+                    "unused_peaks": early_peaks,
+                }
+            )
+
+    # 2) Same-side consecutive shots & long gaps with unused peaks
+    for i in range(len(sorted_shots) - 1):
+        a = sorted_shots[i]
+        b = sorted_shots[i + 1]
+        t_a = float(a.get("timestamp_sec", 0.0))
+        t_b = float(b.get("timestamp_sec", 0.0))
+        dt = t_b - t_a
+        side_a = _side_of_player(str(a.get("player_label", "P1")).upper(), match_format)
+        side_b = _side_of_player(str(b.get("player_label", "P1")).upper(), match_format)
+        mid_peaks = [p for p in unused_peaks if (t_a + 0.22) < p["t_sec"] < (t_b - 0.22)]
+
+        if side_a == side_b and dt >= 0.45:
+            opp = "far" if side_a == "near" else "near"
+            windows.append(
+                {
+                    "start_sec": round(max(0.0, t_a + 0.10), 2),
+                    "end_sec": round(min(duration_sec, t_b - 0.10), 2),
+                    "reason": f"same-side repeat ({a.get('player_label')}->{b.get('player_label')}), expected {opp} hit between",
+                    "unused_peaks": mid_peaks,
+                }
+            )
+        elif dt >= 1.35 and mid_peaks:
+            windows.append(
+                {
+                    "start_sec": round(max(0.0, t_a + 0.10), 2),
+                    "end_sec": round(min(duration_sec, t_b - 0.10), 2),
+                    "reason": f"long {dt:.2f}s gap containing {len(mid_peaks)} unused audio peak(s)",
+                    "unused_peaks": mid_peaks,
+                }
+            )
+
+    return windows[:6]
+
+
+def analyze_shots_with_gemini(
+    preview_path: Path,
+    duration_sec: float,
+    match_format: str,
+    players_tracked: List[str],
+    audio_peaks: List[Dict[str, float]],
+    player_tracks: Optional[List[Dict[str, Dict]]] = None,
+    fps: float = 30.0,
+    progress_callback: Optional[Callable[[int, str], None]] = None,
+) -> Dict:
+    """
+    Upload preview clip once to Gemini Files API, run high-FPS Pass 1 shot detection
+    with retry backoff + fallback chain, then run targeted Pass 2 gap recovery if any
+    same-side repeats, missing serve, or long gaps with unused audio peaks are found.
+    """
+    api_key = os.getenv("GEMINI_API_KEY", "").strip()
+    if not api_key:
+        print("[FeatherIQ] GEMINI_API_KEY not set; skipping Gemini video shot analysis.")
+        return {"rally_start_sec": 0.0, "rally_end_sec": duration_sec, "shots": []}
+
+    valid_players = players_tracked or (
+        ["P1", "P2"] if match_format == "singles" else ["P1", "P2", "P3", "P4"]
+    )
+    near_side = ["P1"] if match_format == "singles" else ["P1", "P2"]
+    far_side = ["P2"] if match_format == "singles" else ["P3", "P4"]
+
+    enriched_peaks = _enrich_peaks_with_zones(audio_peaks, player_tracks, fps)
+    peaks_str = (
+        json.dumps(enriched_peaks)
+        if enriched_peaks
+        else "[] (no sharp audio peaks detected; rely on visual swings and shuttle motion)"
+    )
+
+    try:
+        env_fps = float(os.getenv("GEMINI_VIDEO_FPS", "0") or 0.0)
+    except Exception:
+        env_fps = 0.0
+    if env_fps > 0.0:
+        video_fps = max(2.0, min(10.0, env_fps))
+    else:
+        video_fps = 7.0 if duration_sec <= 35.0 else 6.0
+
+    prompt = f"""You are a precise badminton video analyst reviewing a {duration_sec:.1f}-second {match_format} rally clip.
+
+The video already has:
+1. Overhead player ID badges baked above each player's head: {', '.join(valid_players)}.
+   - Near side of the net: {', '.join(near_side)}.
+   - Far side of the net: {', '.join(far_side)}.
+2. A live clock watermark at top-center (`t = XX.XXs`) matching the exact timestamp in seconds.
+
+Candidate acoustic racket-impact peaks detected from the audio track (timestamp, signal-to-noise strength, and each player's court zone at that moment: front / mid / rear):
+{peaks_str}
+
+Instructions:
+- Identify EVERY real shuttlecock hit in the main rally, from the opening **Serve** (`rally_start_sec`) through the final hit (`rally_end_sec`).
+- Shot #1 MUST be the `Serve` that starts the rally (do NOT skip the serve!).
+- Inspect EVERY candidate audio peak carefully — verify whether each peak is a real racket hit or court noise (shoe squeak, voice, applause, floor bounce).
+- STILL include soft/quiet visual hits (low serves, net dribbles, blocks, gentle drops) even if they did not trigger a loud audio peak.
+- Stop counting shots once the shuttle hits the floor or net (dead ball). Do NOT include warm-up bounces or picking up the shuttle.
+- Enforce realistic badminton alternation: consecutive shots MUST alternate between the near side ({'/'.join(near_side)}) and the far side ({'/'.join(far_side)}).
+- Choose `player_label` ONLY from {valid_players} based on who actually swings and contacts the shuttle at that timestamp.
+- Choose `shot_type` ONLY from ["Serve", "Clear", "Lift", "Drop", "Drive", "Smash", "Net"] using these EXACT definitions:
+  * `Serve`: Starts the rally by striking the shuttle below waist height from behind the service line, either gently over the net (low serve) or high and deep to the back (flick/high serve).
+  * `Clear`: Overhead stroke hit high and deep toward the opponent's baseline to reset the rally or push them back.
+  * `Lift`: Underhand stroke from near the net hit high and deep to the opponent's backcourt, usually to escape pressure after a drop or net shot.
+  * `Drop`: Soft overhead stroke from the backcourt that barely clears the net and falls steeply into the opponent's forecourt.
+  * `Drive`: Fast, flat, horizontal stroke played at mid-court height, keeping the shuttle low over the net to pressure the opponent's body or gain the attack.
+  * `Smash`: Steep, high-power downward overhead stroke aimed aggressively at the floor to finish the rally.
+  * `Net`: Delicate touch shot played right next to the net that tumbles tightly over the tape into the opponent's frontcourt.
+- For `contact_posture`, use one of: `"overhead"`, `"mid"`, `"underhand"`.
+- Rate `quality_score` from 0.0 to 10.0 and set `is_unforced_error` true only on an obvious net error or shot sent long/wide.
+- Keep `notes` concise (<= 10 words per shot).
+
+Return ONLY valid JSON matching the required schema."""
+
+    if progress_callback is not None:
+        progress_callback(56, "Uploading preview clip to Gemini AI")
+
+    client = genai.Client(api_key=api_key)
+    uploaded = None
+    try:
+        uploaded = client.files.upload(
+            file=str(preview_path),
+            config={"mime_type": "video/mp4"},
+        )
+        deadline = time.monotonic() + 90.0
+        while True:
+            state = getattr(uploaded, "state", None)
+            state_name = getattr(state, "name", str(state or "")).upper()
+            if state_name == "ACTIVE":
+                break
+            if state_name == "FAILED":
+                raise RuntimeError("Gemini Files API failed to process preview video.")
+            if time.monotonic() > deadline:
+                raise TimeoutError("Timed out waiting for Gemini video processing.")
+            time.sleep(1.5)
+            uploaded = client.files.get(name=uploaded.name)
+
+        if progress_callback is not None:
+            progress_callback(60, "Classifying shots with Gemini AI")
+
+        primary_model = os.getenv("GEMINI_SHOT_MODEL", "gemini-4-hydrogen").strip() or "gemini-4-hydrogen"
+        models_to_try: List[str] = [primary_model]
+        for fb in ("gemini-4-neon", "gemini-3.5-flash-lite"):
+            if fb not in models_to_try:
+                models_to_try.append(fb)
+
+        parsed, model_used = _call_gemini_with_retries(
+            client=client,
+            models_to_try=models_to_try,
+            video_uri=uploaded.uri,
+            prompt=prompt,
+            schema=SHOTS_SCHEMA,
+            video_fps=video_fps,
+            label="shot classifier",
+        )
+        parsed["_model_used"] = model_used
+
+        # Pass 2: targeted gap & alternation recovery reusing the already-uploaded file URI
+        pass1_shots = parsed.get("shots") if isinstance(parsed.get("shots"), list) else []
+        gap_windows = _find_suspicious_gap_windows(
+            pass1_shots, enriched_peaks, duration_sec, match_format
+        )
+        if gap_windows:
+            if progress_callback is not None:
+                progress_callback(63, "Checking missed rally exchanges (Pass 2)")
+            print(
+                f"[FeatherIQ] Pass 2 checking {len(gap_windows)} suspicious gap window(s)..."
+            )
+            pass2_prompt = f"""Inspect ONLY these specific time windows of the {match_format} badminton clip (look at the `t = XX.XXs` clock watermark and listen for racket pops).
+Valid player IDs: {', '.join(valid_players)} (near: {', '.join(near_side)}, far: {', '.join(far_side)}).
+
+Windows to check for MISSED real shuttlecock hits:
+{json.dumps(gap_windows)}
+
+Shot type definitions:
+- `Serve`: Opening hit below waist height behind the service line.
+- `Clear`: Overhead stroke hit high and deep to the opponent's baseline.
+- `Lift`: Underhand stroke from near the net hit high and deep to the backcourt.
+- `Drop`: Soft overhead stroke from the backcourt falling steeply into the opponent's forecourt.
+- `Drive`: Fast, flat, horizontal stroke played at mid-court height.
+- `Smash`: Steep, high-power downward overhead stroke aimed aggressively at the floor.
+- `Net`: Delicate touch shot played right next to the net into the opponent's frontcourt.
+
+Return ONLY hits that truly occurred INSIDE the listed `[start_sec, end_sec]` windows. If a window genuinely had no missed hit (just noise or slow clear flight), skip it. Return valid JSON matching the schema."""
+            try:
+                p2_parsed, p2_model = _call_gemini_with_retries(
+                    client=client,
+                    models_to_try=models_to_try,
+                    video_uri=uploaded.uri,
+                    prompt=pass2_prompt,
+                    schema=PASS2_SCHEMA,
+                    video_fps=8.0,
+                    label="Pass 2 gap recovery",
+                )
+                missed = p2_parsed.get("missed_shots") if isinstance(p2_parsed.get("missed_shots"), list) else []
+                added = 0
+                for ms in missed:
+                    if not isinstance(ms, dict):
+                        continue
+                    try:
+                        ts = float(ms.get("timestamp_sec", -1.0))
+                    except Exception:
+                        continue
+                    in_any_window = any(
+                        w["start_sec"] - 0.15 <= ts <= w["end_sec"] + 0.15 for w in gap_windows
+                    )
+                    if not in_any_window:
+                        continue
+                    too_close = any(
+                        abs(ts - float(ex.get("timestamp_sec", -99.0))) < 0.22 for ex in pass1_shots
+                    )
+                    if too_close:
+                        continue
+                    ms_copy = dict(ms)
+                    ms_copy["shot_number"] = len(pass1_shots) + 1
+                    pass1_shots.append(ms_copy)
+                    added += 1
+                if added > 0:
+                    pass1_shots.sort(key=lambda s: float(s.get("timestamp_sec", 0.0)))
+                    parsed["shots"] = pass1_shots
+                    parsed["_pass2_added"] = added
+                    print(f"[FeatherIQ] Pass 2 ({p2_model}) recovered {added} missed shot(s).")
+            except Exception as exc:
+                print(f"[FeatherIQ] Pass 2 gap recovery skipped ({exc}).")
+
+        return parsed
+    finally:
+        if uploaded is not None and getattr(uploaded, "name", None):
+            try:
+                client.files.delete(name=uploaded.name)
+            except Exception:
+                pass
+
+
+def _drag_k(speed_mps: float) -> float:
+    """
+    Velocity-dependent drag factor k(v) = g / U_g^2 * skirt_deformation_factor.
+    Matches Cohen et al. (2015) U_g = 6.75 m/s at low/medium speed and accounts for
+    ~10-13% feather skirt constriction at 250-450+ km/h smash velocities.
+    """
+    v2 = speed_mps * speed_mps
+    return BASE_DRAG_K * (1.0 - 0.15 * (v2 / (v2 + 55.0 * 55.0)))
+
+
+def _integrate_shuttle_2d(
+    v0_mps: float,
+    theta_rad: float,
+    z_start_m: float,
+    dt_flight: float,
+    x_net_m: Optional[float] = None,
+    step_s: float = 0.005,
+) -> Tuple[float, float, Optional[float]]:
+    """Integrate the 2D quadratic-drag shuttlecock ODE with RK4 up to dt_flight."""
+    x = 0.0
+    z = float(z_start_m)
+    vx = v0_mps * math.cos(theta_rad)
+    vz = v0_mps * math.sin(theta_rad)
+    z_at_net: Optional[float] = None
+
+    t = 0.0
+    n_steps = max(1, int(math.ceil(dt_flight / step_s)))
+    h = dt_flight / float(n_steps)
+
+    def _deriv(vx_i: float, vz_i: float) -> Tuple[float, float]:
+        sp = math.hypot(vx_i, vz_i)
+        k = _drag_k(sp)
+        return (-k * sp * vx_i, -GRAVITY_MPS2 - k * sp * vz_i)
+
+    for _ in range(n_steps):
+        prev_x, prev_z = x, z
+        ax1, az1 = _deriv(vx, vz)
+        ax2, az2 = _deriv(vx + 0.5 * h * ax1, vz + 0.5 * h * az1)
+        ax3, az3 = _deriv(vx + 0.5 * h * ax2, vz + 0.5 * h * az2)
+        ax4, az4 = _deriv(vx + h * ax3, vz + h * az3)
+
+        x += (h / 6.0) * (vx + 2.0 * (vx + 0.5 * h * ax1) + 2.0 * (vx + 0.5 * h * ax2) + (vx + h * ax3))
+        z += (h / 6.0) * (vz + 2.0 * (vz + 0.5 * h * az1) + 2.0 * (vz + 0.5 * h * az2) + (vz + h * az3))
+        vx += (h / 6.0) * (ax1 + 2.0 * ax2 + 2.0 * ax3 + ax4)
+        vz += (h / 6.0) * (az1 + 2.0 * az2 + 2.0 * az3 + az4)
+        t += h
+
+        if x_net_m is not None and z_at_net is None and prev_x <= x_net_m <= x:
+            frac = (x_net_m - prev_x) / max(1e-6, x - prev_x)
+            z_at_net = prev_z + frac * (z - prev_z)
+
+    return x, z, z_at_net
+
+
+def _contact_height_m(shot_type: str, posture: str, is_start: bool) -> float:
+    if is_start:
+        if shot_type == "Serve":
+            return 0.95
+        if shot_type == "Smash":
+            return 2.55
+        if shot_type == "Net":
+            return 1.20
+    return POSTURE_HEIGHT_M.get(posture, 1.50)
+
+
+def solve_shuttle_launch_speed_kmh(
+    dist_m: float,
+    dt_flight: float,
+    shot_type: str,
+    start_posture: str = "mid",
+    end_posture: str = "mid",
+    sy_m: Optional[float] = None,
+    ey_m: Optional[float] = None,
+) -> Tuple[Optional[float], str]:
+    """
+    Solve off-racket shuttlecock launch speed (km/h) from court travel distance,
+    audio-snapped flight time, and shot-type aerodynamic priors via RK4 shooting
+    on the 2D quadratic-drag ODE (Cohen & Clanet 2015, high-speed skirt deformation).
+
+    Returns (speed_kmh, provenance) where provenance is "drag_launch_est" or "unavailable".
+    """
+    if dist_m < 1.4 or not math.isfinite(dt_flight):
+        return None, "unavailable"
+
+    priors = SHOT_PHYSICS_PRIORS.get(shot_type, SHOT_PHYSICS_PRIORS["Drive"])
+    theta_min, theta_max, dt_min, dt_max = priors
+    if dt_flight < dt_min or dt_flight > dt_max:
+        return None, "unavailable"
+
+    # Account for forward player racket reach at hit and reception
+    d_eff = max(0.9, dist_m - min(0.70, 0.15 * dist_m))
+    z_start = _contact_height_m(shot_type, start_posture, is_start=True)
+    z_end = _contact_height_m(shot_type, end_posture, is_start=False)
+
+    x_net_m: Optional[float] = None
+    if sy_m is not None and ey_m is not None:
+        dy_total = abs(ey_m - sy_m)
+        if dy_total > 0.4 and ((sy_m <= NET_Y_M <= ey_m) or (ey_m <= NET_Y_M <= sy_m)):
+            frac_net = abs(NET_Y_M - sy_m) / dy_total
+            x_net_m = d_eff * max(0.05, min(0.95, frac_net))
+
+    # Coarse 2D grid warm-start so least_squares never gets stuck in a local minimum
+    v_grid = np.linspace(6.0, 128.0, 14)
+    th_grid = np.linspace(theta_min, theta_max, 9)
+    best_cost = float("inf")
+    best_init = (28.0, 0.5 * (theta_min + theta_max))
+    for v_c in v_grid:
+        for th_c in th_grid:
+            rx, rz, _ = _integrate_shuttle_2d(
+                float(v_c), math.radians(float(th_c)), z_start, dt_flight, x_net_m=None, step_s=0.012
+            )
+            cost = (rx - d_eff) ** 2 + (rz - z_end) ** 2
+            if cost < best_cost:
+                best_cost = cost
+                best_init = (float(v_c), float(th_c))
+
+    def _residual(params: np.ndarray) -> np.ndarray:
+        v0 = float(params[0])
+        th_deg = float(params[1])
+        rx, rz, z_net = _integrate_shuttle_2d(
+            v0, math.radians(th_deg), z_start, dt_flight, x_net_m=x_net_m, step_s=0.006
+        )
+        res_x = rx - d_eff
+        res_z = rz - z_end
+        if x_net_m is not None and z_net is not None and z_net < 1.50:
+            # Encourage clearing the net tape when contact isn't right on the tape
+            net_pen = (1.50 - z_net) * (0.45 if d_eff < 3.0 else 0.85)
+        else:
+            net_pen = 0.0
+        return np.array([res_x, res_z, net_pen], dtype=np.float64)
+
+    try:
+        sol = least_squares(
+            _residual,
+            x0=np.array([best_init[0], best_init[1]], dtype=np.float64),
+            bounds=(np.array([4.0, theta_min]), np.array([140.0, theta_max])),
+            max_nfev=35,
+            ftol=1e-4,
+            xtol=1e-4,
+        )
+    except Exception:
+        return None, "unavailable"
+
+    v0_opt = float(sol.x[0])
+    th_opt = float(sol.x[1])
+    rx_f, rz_f, z_net_f = _integrate_shuttle_2d(
+        v0_opt, math.radians(th_opt), z_start, dt_flight, x_net_m=x_net_m, step_s=0.005
+    )
+    end_err = math.hypot(rx_f - d_eff, rz_f - z_end)
+    if not math.isfinite(end_err) or end_err > 0.35:
+        return None, "unavailable"
+
+    # Reject clearly impossible net-penetrating arcs unless hit occurred very close to the tape
+    if (
+        x_net_m is not None
+        and z_net_f is not None
+        and min(x_net_m, d_eff - x_net_m) > 0.8
+        and z_net_f < 1.48
+    ):
+        return None, "unavailable"
+
+    speed_kmh = round(max(15.0, min(500.0, v0_opt * 3.6)), 1)
+    return speed_kmh, "drag_launch_est"
+
+
+def _validate_and_refine_shot_types(
+    deduped: List[Dict],
+    match_format: str,
+) -> List[Dict]:
+    """
+    Apply deterministic badminton geometry/timing guardrails so obvious misclassifications
+    (Lift↔Drop, Drive↔Lift, Clear↔Smash, non-Serve shot #1) are cleanly corrected.
+    Each item must already carry start_x_m, start_y_m, landing_x_m, landing_y_m, dt_next, dist_m.
+    """
+    n = len(deduped)
+    for i, s in enumerate(deduped):
+        st = s["shot_type"]
+        posture = s["contact_posture"]
+        sy = float(s["start_y_m"])
+        ly = float(s["landing_y_m"])
+        dist_m = float(s["dist_m"])
+        dt = s.get("dt_next")
+        start_zone = _court_zone_for_y(sy)
+        land_zone = _court_zone_for_y(ly)
+        side_cur = _side_of_player(s["player_label"], match_format)
+        is_opp = (i + 1 < n) and (_side_of_player(deduped[i + 1]["player_label"], match_format) != side_cur)
+
+        # 1) Opening shot #1 rule: normalize to Serve unless clearly mid-rally overhead smash
+        if i == 0 and abs(sy - NET_Y_M) >= 1.6 and st in ("Drop", "Lift", "Drive", "Clear", "Net"):
+            s["shot_type"] = "Serve"
+            continue
+
+        if not is_opp or dt is None:
+            continue
+
+        # 2) Lift vs Drop disambiguation
+        if (
+            st == "Drop"
+            and (
+                (posture == "underhand" and start_zone == "front" and land_zone == "rear")
+                or (dt >= 0.85 and abs(ly - NET_Y_M) >= 4.0 and posture != "overhead")
+            )
+        ):
+            s["shot_type"] = "Lift"
+            continue
+
+        if (
+            st == "Lift"
+            and posture == "overhead"
+            and start_zone in ("mid", "rear")
+            and land_zone == "front"
+            and abs(ly - NET_Y_M) <= 2.6
+        ):
+            s["shot_type"] = "Drop"
+            continue
+
+        # 3) Drive vs Lift/Clear disambiguation (fast flat mid-court exchange cannot be a high lift/clear)
+        if st in ("Lift", "Clear") and posture == "mid" and dt <= 0.62 and dist_m >= 4.0:
+            s["shot_type"] = "Drive"
+            continue
+
+        # 4) Net disambiguation
+        if start_zone == "front" and land_zone == "front" and dist_m <= 4.3 and st in ("Lift", "Clear", "Smash"):
+            s["shot_type"] = "Net"
+            continue
+
+        # 5) Clear vs Smash disambiguation (a smash cannot hang in the air >= 0.95s to the back baseline)
+        if st == "Smash" and dt >= 0.95 and land_zone == "rear" and abs(ly - NET_Y_M) >= 4.2:
+            s["shot_type"] = "Clear"
+            continue
+
+    return deduped
+
+
 def build_shots_and_speeds(
     gemini_result: Dict,
     player_tracks: List[Dict[str, Dict]],
@@ -568,7 +1142,7 @@ def build_shots_and_speeds(
 ) -> Tuple[List, float, float]:
     """
     Validate Gemini shot events, snap timestamps to nearby acoustic peaks,
-    and compute AVG HORIZONTAL EST. speeds between consecutive opposite-side contacts.
+    apply shot-type guardrails, and compute 2D aerodynamic drag ODE launch speeds.
     """
     duration_sec = total_frames / max(1.0, float(fps))
     valid_labels = {"P1", "P2"} if match_format == "singles" else {"P1", "P2", "P3", "P4"}
@@ -589,10 +1163,10 @@ def build_shots_and_speeds(
             continue
         t_sec = max(0.0, min(duration_sec, t_sec))
 
-        # Snap to nearest unused acoustic peak within +-0.22s
+        # Snap to nearest unused acoustic peak within +-0.20s
         if peak_times:
             best_p_idx = -1
-            best_dt = 0.221
+            best_dt = 0.201
             for p_i, pt in enumerate(peak_times):
                 if p_i in used_peaks:
                     continue
@@ -631,50 +1205,35 @@ def build_shots_and_speeds(
 
     cleaned.sort(key=lambda s: s["timestamp_sec"])
 
-    # Drop duplicate hits closer than 0.25s
+    # Drop duplicate hits closer than 0.20s
     deduped: List[Dict] = []
     for s in cleaned:
-        if deduped and (s["timestamp_sec"] - deduped[-1]["timestamp_sec"]) < 0.25:
+        if deduped and (s["timestamp_sec"] - deduped[-1]["timestamp_sec"]) < 0.20:
             continue
         deduped.append(s)
 
-    shot_events = []
+    # Pre-populate start/landing coordinates and flight intervals for guardrails + ODE solver
     n = len(deduped)
     for i, s in enumerate(deduped):
-        t_i = s["timestamp_sec"]
-        f_i = max(0, min(max(0, total_frames - 1), int(round(t_i * fps))))
-        p_i = s["player_label"]
-        side_i = _side_of_player(p_i, match_format)
-        sx, sy = _player_court_pos_at_frame(player_tracks, f_i, p_i, match_format)
-
-        speed_kmh: Optional[float] = None
-        speed_mph: Optional[float] = None
-        speed_prov = "unavailable"
-        end_f = min(max(0, total_frames - 1), f_i + int(round(0.9 * fps)))
-
+        f_i = max(0, min(max(0, total_frames - 1), int(round(s["timestamp_sec"] * fps))))
+        sx, sy = _player_court_pos_at_frame(player_tracks, f_i, s["player_label"], match_format)
+        s["hit_frame"] = f_i
+        s["start_x_m"] = sx
+        s["start_y_m"] = sy
         if i + 1 < n:
             nxt = deduped[i + 1]
-            t_next = nxt["timestamp_sec"]
-            dt = t_next - t_i
-            p_next = nxt["player_label"]
-            side_next = _side_of_player(p_next, match_format)
-            f_next = max(0, min(max(0, total_frames - 1), int(round(t_next * fps))))
-            ex, ey = _player_court_pos_at_frame(player_tracks, f_next, p_next, match_format)
-            lx, ly = ex, ey
-            end_f = f_next
-            if side_next != side_i and 0.15 <= dt <= 3.5:
-                dist_m = math.hypot(ex - sx, ey - sy)
-                if dist_m >= 1.2:
-                    raw_kmh = (dist_m / dt) * 3.6
-                    speed_kmh = round(max(8.0, min(180.0, raw_kmh)), 1)
-                    speed_mph = round(speed_kmh * 0.621371, 1)
-                    speed_prov = "avg_horizontal_est"
+            f_next = max(0, min(max(0, total_frames - 1), int(round(nxt["timestamp_sec"] * fps))))
+            ex, ey = _player_court_pos_at_frame(player_tracks, f_next, nxt["player_label"], match_format)
+            s["end_frame"] = f_next
+            s["landing_x_m"] = ex
+            s["landing_y_m"] = ey
+            s["dt_next"] = float(nxt["timestamp_sec"] - s["timestamp_sec"])
+            s["dist_m"] = math.hypot(ex - sx, ey - sy)
         else:
-            # Final shot: landing estimated at opponent side active player centroid
+            side_i = _side_of_player(s["player_label"], match_format)
+            end_f = min(max(0, total_frames - 1), f_i + int(round(0.9 * fps)))
             opp_labels = [
-                lbl
-                for lbl in valid_labels
-                if _side_of_player(lbl, match_format) != side_i
+                lbl for lbl in valid_labels if _side_of_player(lbl, match_format) != side_i
             ]
             opp_pts = []
             if player_tracks:
@@ -687,26 +1246,57 @@ def build_shots_and_speeds(
                 )
             else:
                 lx, ly = (3.05, 3.0 if side_i == "near" else 10.4)
+            s["end_frame"] = end_f
+            s["landing_x_m"] = lx
+            s["landing_y_m"] = ly
+            s["dt_next"] = None
+            s["dist_m"] = math.hypot(lx - sx, ly - sy)
+
+    # Apply deterministic badminton shot-type guardrails before solving physics
+    _validate_and_refine_shot_types(deduped, match_format)
+
+    shot_events = []
+    for i, s in enumerate(deduped):
+        side_i = _side_of_player(s["player_label"], match_format)
+        speed_kmh: Optional[float] = None
+        speed_mph: Optional[float] = None
+        speed_prov = "unavailable"
+
+        if i + 1 < n:
+            nxt = deduped[i + 1]
+            side_next = _side_of_player(nxt["player_label"], match_format)
+            if side_next != side_i and s["dt_next"] is not None:
+                speed_kmh, speed_prov = solve_shuttle_launch_speed_kmh(
+                    dist_m=float(s["dist_m"]),
+                    dt_flight=float(s["dt_next"]),
+                    shot_type=s["shot_type"],
+                    start_posture=s["contact_posture"],
+                    end_posture=nxt["contact_posture"],
+                    sy_m=float(s["start_y_m"]),
+                    ey_m=float(s["landing_y_m"]),
+                )
+                if speed_kmh is not None:
+                    speed_mph = round(speed_kmh * 0.621371, 1)
 
         shot_events.append(
             shot_event_cls(
                 shot_number=i + 1,
-                player_label=p_i,
+                player_label=s["player_label"],
                 shot_type=s["shot_type"],
                 speed_kmh=speed_kmh,
                 speed_mph=speed_mph,
                 quality_score=s["quality_score"],
-                landing_x_m=lx,
-                landing_y_m=ly,
-                timestamp_sec=round(t_i, 3),
+                landing_x_m=s["landing_x_m"],
+                landing_y_m=s["landing_y_m"],
+                timestamp_sec=round(s["timestamp_sec"], 3),
                 is_unforced_error=s["is_unforced_error"],
                 notes=s["notes"],
-                hit_frame=f_i,
-                end_frame=end_f,
-                start_x_m=sx,
-                start_y_m=sy,
+                hit_frame=int(s["hit_frame"]),
+                end_frame=int(s["end_frame"]),
+                start_x_m=float(s["start_x_m"]),
+                start_y_m=float(s["start_y_m"]),
                 contact_posture=s["contact_posture"],
-                court_zone=_court_zone_for_y(sy),
+                court_zone=_court_zone_for_y(float(s["start_y_m"])),
                 speed_provenance=speed_prov,
             )
         )

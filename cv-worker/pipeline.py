@@ -624,13 +624,14 @@ def draw_hud(
     rally_end_sec: float,
     player_observed: Optional[Dict[str, bool]] = None,
     player_heads_px: Optional[Dict[str, Tuple[float, float]]] = None,
+    recent_shots: Optional[List[ShotEvent]] = None,
 ) -> np.ndarray:
     """
-    Render clean @badmintines-style HUD (with Shot Types replacing Distance Covered):
+    Render clean @badmintines-style HUD (with live SHOT FLOW feed replacing Shot Types):
       - Grounded foot ellipses + overhead dark P1-P4 badges with colored left stripe
       - Top-left: RALLY / INSIGHTS tag + SHUTTLE SPEED card + active SHOT TYPE badge
       - Top-right: SHOT COUNT / RALLY TOTAL card
-      - Bottom-left: SHOT TYPES live tally card (all players)
+      - Bottom-left: SHOT FLOW live rally feed (latest 5 shots, newest on top)
       - Bottom-right: COURT MAP with 4 colored numbered player dots (no shuttle dot)
     """
     h, w = frame.shape[:2]
@@ -804,7 +805,7 @@ def draw_hud(
         )
     cv2.putText(
         frame,
-        "AVG HORIZONTAL  EST.",
+        "EST. LAUNCH SPEED",
         (m + int(round(14 * s)), tl_y0 + int(round(86 * s))),
         cv2.FONT_HERSHEY_DUPLEX,
         0.33 * s,
@@ -897,96 +898,163 @@ def draw_hud(
     box_x0 = w - m - box_w
     box_y0 = h - m - box_h
 
-    # 6. Bottom-Left Card: SHOT TYPES (replaces Distance Covered)
-    max_bl_w = max(180, box_x0 - m - int(round(12 * s)))
-    bl_w = min(int(round(284 * s)), max_bl_w)
-    bl_s = min(s, bl_w / 284.0)
-    bl_h = int(round(176 * bl_s))
+    # 6. Bottom-Left Card: SHOT FLOW (live reverse-chronological feed of latest 5 shots)
+    max_bl_w = max(210, box_x0 - m - int(round(12 * s)))
+    bl_w = min(int(round(308 * s)), max_bl_w)
+    bl_s = min(s, bl_w / 308.0)
+    bl_h = int(round(182 * bl_s))
     bl_x0 = m
     bl_y0 = h - m - bl_h - int(round(16 * s))
-    _draw_glass_card(frame, bl_x0, bl_y0, bl_x0 + bl_w, bl_y0 + bl_h, alpha=0.72, radius=rad)
+    _draw_glass_card(frame, bl_x0, bl_y0, bl_x0 + bl_w, bl_y0 + bl_h, alpha=0.74, radius=rad)
+
+    hdr_y = bl_y0 + int(round(24 * bl_s))
     cv2.putText(
         frame,
-        "SHOT TYPES",
-        (bl_x0 + int(round(14 * bl_s)), bl_y0 + int(round(24 * bl_s))),
+        "SHOT FLOW",
+        (bl_x0 + int(round(14 * bl_s)), hdr_y),
         cv2.FONT_HERSHEY_DUPLEX,
         0.43 * bl_s,
         HUD_TEXT_WHITE,
         1,
         cv2.LINE_AA,
     )
-    cv2.putText(
-        frame,
-        "RALLY  ALL PLAYERS",
-        (bl_x0 + int(round(14 * bl_s)), bl_y0 + int(round(40 * bl_s))),
-        cv2.FONT_HERSHEY_DUPLEX,
-        0.31 * bl_s,
-        HUD_TEXT_MUTED,
-        1,
-        cv2.LINE_AA,
-    )
+    if active_shot is not None and not rally_over:
+        cv2.circle(
+            frame,
+            (bl_x0 + bl_w - int(round(16 * bl_s)), bl_y0 + int(round(19 * bl_s))),
+            max(3, int(round(3.2 * bl_s))),
+            HUD_LIME_ACCENT,
+            -1,
+            cv2.LINE_AA,
+        )
+    else:
+        cv2.circle(
+            frame,
+            (bl_x0 + bl_w - int(round(16 * bl_s)), bl_y0 + int(round(19 * bl_s))),
+            max(2, int(round(2.8 * bl_s))),
+            HUD_TEXT_MUTED,
+            -1,
+            cv2.LINE_AA,
+        )
+
     cv2.line(
         frame,
-        (bl_x0 + int(round(14 * bl_s)), bl_y0 + int(round(48 * bl_s))),
-        (bl_x0 + bl_w - int(round(14 * bl_s)), bl_y0 + int(round(48 * bl_s))),
+        (bl_x0 + int(round(14 * bl_s)), bl_y0 + int(round(34 * bl_s))),
+        (bl_x0 + bl_w - int(round(14 * bl_s)), bl_y0 + int(round(34 * bl_s))),
         (68, 72, 76),
         1,
         cv2.LINE_AA,
     )
 
-    col_w = (bl_w - int(round(28 * bl_s))) // 2
-    for idx_t, stype in enumerate(ALL_SHOT_TYPES):
-        col_i = 0 if idx_t < 4 else 1
-        row_i = idx_t if idx_t < 4 else idx_t - 4
-        rx0 = bl_x0 + int(round(16 * bl_s)) + col_i * col_w
-        ry0 = bl_y0 + int(round((70 + row_i * 23) * bl_s))
-        cnt = int(shot_type_counts.get(stype, 0))
-        dot_col = SHOT_TYPE_COLORS.get(stype, HUD_TEXT_WHITE)
-        cv2.circle(
-            frame,
-            (rx0 + int(round(4 * bl_s)), ry0 - int(round(4 * bl_s))),
-            max(3, int(round(3.6 * bl_s))),
-            dot_col,
-            -1,
-            cv2.LINE_AA,
-        )
-        code = SHOT_SHORT_CODE[stype]
+    feed_shots: List[ShotEvent] = list(recent_shots) if recent_shots is not None else (
+        [active_shot] if active_shot is not None else []
+    )
+    feed_shots = feed_shots[-5:][::-1]  # newest on top, up to 5 rows
+
+    if not feed_shots:
+        wait_txt = "WAITING FOR SERVE..."
+        (ww, _), _ = cv2.getTextSize(wait_txt, cv2.FONT_HERSHEY_DUPLEX, 0.40 * bl_s, 1)
         cv2.putText(
             frame,
-            code,
-            (rx0 + int(round(14 * bl_s)), ry0),
+            wait_txt,
+            (bl_x0 + (bl_w - ww) // 2, bl_y0 + int(round(102 * bl_s))),
             cv2.FONT_HERSHEY_DUPLEX,
-            0.39 * bl_s,
-            HUD_TEXT_WHITE if cnt > 0 else HUD_TEXT_MUTED,
+            0.40 * bl_s,
+            HUD_TEXT_MUTED,
             1,
             cv2.LINE_AA,
         )
-        val_str = f"{cnt:02d}"
-        (vw, _), _ = cv2.getTextSize(val_str, cv2.FONT_HERSHEY_DUPLEX, 0.42 * bl_s, 1)
-        cv2.putText(
-            frame,
-            val_str,
-            (rx0 + col_w - int(round(16 * bl_s)) - vw, ry0),
-            cv2.FONT_HERSHEY_DUPLEX,
-            0.42 * bl_s,
-            dot_col if cnt > 0 else HUD_TEXT_MUTED,
-            1,
-            cv2.LINE_AA,
-        )
+    else:
+        row_h = int(round(24 * bl_s))
+        row_top_0 = bl_y0 + int(round(41 * bl_s))
+        col_num_x = bl_x0 + int(round(16 * bl_s))
+        col_plr_x = bl_x0 + int(round(62 * bl_s))
+        col_typ_x = bl_x0 + int(round(104 * bl_s))
+        right_edge_x = bl_x0 + bl_w - int(round(14 * bl_s))
+
+        for row_i, sh in enumerate(feed_shots):
+            ry_top = row_top_0 + row_i * row_h
+            ry_bot = ry_top + int(round(20 * bl_s))
+            ry_txt = ry_top + int(round(14 * bl_s))
+            is_latest = row_i == 0
+            s_col = SHOT_TYPE_COLORS.get(sh.shot_type, HUD_LIME_ACCENT)
+            p_col = PLAYER_COLORS.get(sh.player_label, HUD_TEXT_WHITE)
+
+            if is_latest:
+                hi_roi = frame[ry_top:ry_bot, bl_x0 + int(round(10 * bl_s)) : bl_x0 + bl_w - int(round(10 * bl_s))]
+                if hi_roi.size > 0:
+                    hi_bg = np.full_like(hi_roi, (54, 58, 62))
+                    cv2.addWeighted(hi_bg, 0.68, hi_roi, 0.32, 0, hi_roi)
+                cv2.rectangle(
+                    frame,
+                    (bl_x0 + int(round(10 * bl_s)), ry_top),
+                    (bl_x0 + int(round(10 * bl_s)) + max(2, int(round(3 * bl_s))), ry_bot),
+                    s_col,
+                    -1,
+                )
+
+            f_row = 0.39 * bl_s if is_latest else 0.36 * bl_s
+            num_col = HUD_TEXT_WHITE if is_latest else HUD_TEXT_MUTED
+            spd_col = HUD_TEXT_WHITE if is_latest else (188, 190, 194)
+
+            cv2.putText(
+                frame,
+                f"#{sh.shot_number:02d}",
+                (col_num_x, ry_txt),
+                cv2.FONT_HERSHEY_DUPLEX,
+                f_row,
+                num_col,
+                1,
+                cv2.LINE_AA,
+            )
+            cv2.putText(
+                frame,
+                sh.player_label,
+                (col_plr_x, ry_txt),
+                cv2.FONT_HERSHEY_DUPLEX,
+                f_row,
+                p_col,
+                1,
+                cv2.LINE_AA,
+            )
+            cv2.putText(
+                frame,
+                sh.shot_type.upper(),
+                (col_typ_x, ry_txt),
+                cv2.FONT_HERSHEY_DUPLEX,
+                f_row,
+                s_col,
+                1,
+                cv2.LINE_AA,
+            )
+
+            has_sh_spd = sh.speed_kmh is not None and sh.speed_provenance != "unavailable"
+            spd_txt = f"{int(round(sh.speed_kmh))} km/h" if (has_sh_spd and sh.speed_kmh is not None) else "-- km/h"
+            (sv_w, _), _ = cv2.getTextSize(spd_txt, cv2.FONT_HERSHEY_DUPLEX, f_row, 1)
+            cv2.putText(
+                frame,
+                spd_txt,
+                (right_edge_x - sv_w, ry_txt),
+                cv2.FONT_HERSHEY_DUPLEX,
+                f_row,
+                spd_col if has_sh_spd else HUD_TEXT_MUTED,
+                1,
+                cv2.LINE_AA,
+            )
 
     cv2.putText(
         frame,
-        "SAM 2.1 + GEMINI  EST. MOTION",
-        (bl_x0 + int(round(14 * bl_s)), bl_y0 + bl_h - int(round(10 * bl_s))),
+        "SAM 2.1 + GEMINI  DRAG PHYSICS EST.",
+        (bl_x0 + int(round(14 * bl_s)), bl_y0 + bl_h - int(round(9 * bl_s))),
         cv2.FONT_HERSHEY_DUPLEX,
-        0.29 * bl_s,
+        0.28 * bl_s,
         HUD_TEXT_MUTED,
         1,
         cv2.LINE_AA,
     )
     cv2.putText(
         frame,
-        "AUDIO-SYNCED SHOTS  AVG HORIZ. SPEED",
+        "AUDIO-SYNCED SHOTS  LIVE RALLY FEED",
         (bl_x0 + 2, h - m - int(round(2 * s))),
         cv2.FONT_HERSHEY_DUPLEX,
         0.29 * s,
@@ -1618,6 +1686,7 @@ def _render_hud_video(
                     rally_end_sec=rally_end_sec,
                     player_observed=p_obs,
                     player_heads_px=p_heads,
+                    recent_shots=shots[:shot_ptr],
                 )
                 if proc.stdin is not None:
                     try:
@@ -1767,6 +1836,8 @@ def analyze_video(
                 match_format=match_format,
                 players_tracked=players_tracked,
                 audio_peaks=audio_peaks,
+                player_tracks=frame_players,
+                fps=fps,
                 progress_callback=_report,
             )
 
@@ -1802,7 +1873,7 @@ def analyze_video(
         summary = {
             "fps": round(fps, 2),
             "speed_confidence": speed_confidence,
-            "speed_method": "avg_horizontal_est",
+            "speed_method": "drag_launch_est",
             "engine": engine_label,
             "shuttle_tracker": engine_label,
             "total_shots": len(shots),
