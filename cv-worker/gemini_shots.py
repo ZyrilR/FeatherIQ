@@ -537,7 +537,21 @@ def _enrich_peaks_with_zones(
     return enriched
 
 
+def _is_daily_quota_error(exc: Exception) -> bool:
+    """Return True if the error indicates an exhausted daily/plan quota (do not retry same model)."""
+    msg = str(exc).lower()
+    if any(tok in msg for tok in ("requests per day", "per day on free tier", "daily quota", "per day")):
+        return True
+    if re.search(r"retry in\s+\d+\s*(?:h|hr|hours?|m|min|minutes?)\b", msg):
+        return True
+    if re.search(r"retry in\s+\d+h\d+m", msg):
+        return True
+    return False
+
+
 def _is_transient_gemini_error(exc: Exception) -> bool:
+    if _is_daily_quota_error(exc):
+        return False
     msg = str(exc).lower()
     tokens = (
         "503",
@@ -565,15 +579,19 @@ def _call_gemini_with_retries(
     schema: Dict,
     video_fps: float,
     label: str = "shot classifier",
+    exhausted_models: Optional[set[str]] = None,
 ) -> Tuple[Dict, str]:
-    backoffs = (2.5, 6.0, 12.0)
+    backoffs = (2.0, 5.0)
     last_exc: Optional[Exception] = None
     for model_name in models_to_try:
+        if exhausted_models is not None and model_name in exhausted_models:
+            continue
         for attempt in range(len(backoffs) + 1):
             try:
                 print(
                     f"[FeatherIQ] Querying Gemini {label} ({model_name}, "
-                    f"fps={video_fps:.1f}, attempt {attempt + 1}/{len(backoffs) + 1})..."
+                    f"fps={video_fps:.1f}, attempt {attempt + 1}/{len(backoffs) + 1})...",
+                    flush=True,
                 )
                 interaction = client.interactions.create(
                     model=model_name,
@@ -601,17 +619,28 @@ def _call_gemini_with_retries(
                 return parsed, model_name
             except Exception as exc:
                 last_exc = exc
+                if _is_daily_quota_error(exc):
+                    if exhausted_models is not None:
+                        exhausted_models.add(model_name)
+                    print(
+                        f"[FeatherIQ] Quota exhausted on {model_name} ({exc}); "
+                        f"skipping directly to next fallback model.",
+                        flush=True,
+                    )
+                    break
                 if attempt < len(backoffs) and _is_transient_gemini_error(exc):
                     wait_s = backoffs[attempt]
                     print(
                         f"[FeatherIQ] Transient error on {model_name} ({exc}); "
-                        f"retrying in {wait_s:.1f}s..."
+                        f"retrying in {wait_s:.1f}s...",
+                        flush=True,
                     )
                     time.sleep(wait_s)
                     continue
                 print(
                     f"[FeatherIQ] Gemini model {model_name} failed ({exc}); "
-                    f"trying fallback if available."
+                    f"trying fallback if available.",
+                    flush=True,
                 )
                 break
     raise RuntimeError(f"All Gemini {label} models failed: {last_exc}")
@@ -742,7 +771,7 @@ def analyze_shots_with_gemini(
     if env_fps > 0.0:
         video_fps = max(2.0, min(10.0, env_fps))
     else:
-        video_fps = 7.0 if duration_sec <= 35.0 else 6.0
+        video_fps = 5.5 if duration_sec <= 35.0 else 5.0
 
     prompt = f"""You are a precise badminton video analyst reviewing a {duration_sec:.1f}-second {match_format} rally clip.
 
@@ -780,7 +809,12 @@ Return ONLY valid JSON matching the required schema."""
     if progress_callback is not None:
         progress_callback(56, "Uploading preview clip to Gemini AI")
 
-    client = genai.Client(api_key=api_key)
+    try:
+        timeout_sec = max(15.0, float(os.getenv("GEMINI_TIMEOUT_SEC", "60") or 60.0))
+    except Exception:
+        timeout_sec = 60.0
+    client = genai.Client(api_key=api_key, http_options={"timeout": int(round(timeout_sec * 1000))})
+    exhausted_models: set[str] = set()
     uploaded = None
     try:
         uploaded = client.files.upload(
@@ -817,6 +851,7 @@ Return ONLY valid JSON matching the required schema."""
             schema=SHOTS_SCHEMA,
             video_fps=video_fps,
             label="shot classifier",
+            exhausted_models=exhausted_models,
         )
         parsed["_model_used"] = model_used
 
@@ -854,8 +889,9 @@ Return ONLY hits that truly occurred INSIDE the listed `[start_sec, end_sec]` wi
                     video_uri=uploaded.uri,
                     prompt=pass2_prompt,
                     schema=PASS2_SCHEMA,
-                    video_fps=8.0,
+                    video_fps=6.5,
                     label="Pass 2 gap recovery",
+                    exhausted_models=exhausted_models,
                 )
                 missed = p2_parsed.get("missed_shots") if isinstance(p2_parsed.get("missed_shots"), list) else []
                 added = 0
