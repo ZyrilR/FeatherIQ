@@ -549,8 +549,14 @@ def _is_daily_quota_error(exc: Exception) -> bool:
     return False
 
 
+def _is_timeout_error(exc: Exception) -> bool:
+    """Return True if the request hit a client/server timeout (fail over without retrying)."""
+    msg = str(exc).lower()
+    return any(tok in msg for tok in ("timed out", "timeout", "deadline_exceeded"))
+
+
 def _is_transient_gemini_error(exc: Exception) -> bool:
-    if _is_daily_quota_error(exc):
+    if _is_daily_quota_error(exc) or _is_timeout_error(exc):
         return False
     msg = str(exc).lower()
     tokens = (
@@ -561,9 +567,6 @@ def _is_transient_gemini_error(exc: Exception) -> bool:
         "504",
         "unavailable",
         "resource_exhausted",
-        "deadline_exceeded",
-        "timeout",
-        "timed out",
         "overloaded",
         "high demand",
         "temporarily",
@@ -627,6 +630,13 @@ def _call_gemini_with_retries(
                     print(
                         f"[FeatherIQ] Quota exhausted on {model_name} ({exc}); "
                         f"skipping directly to next fallback model.",
+                        flush=True,
+                    )
+                    break
+                if _is_timeout_error(exc):
+                    print(
+                        f"[FeatherIQ] Timeout on {model_name} ({exc}); "
+                        f"failing over immediately to next fallback model.",
                         flush=True,
                     )
                     break
@@ -839,9 +849,9 @@ Return ONLY valid JSON matching the required schema."""
         if progress_callback is not None:
             progress_callback(60, "Classifying shots with Gemini AI")
 
-        primary_model = os.getenv("GEMINI_SHOT_MODEL", "gemini-4-hydrogen").strip() or "gemini-4-hydrogen"
+        primary_model = os.getenv("GEMINI_SHOT_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
         models_to_try: List[str] = [primary_model]
-        for fb in ("gemini-4-neon", "gemini-3.5-flash-lite"):
+        for fb in ("gemini-3.1-flash-lite", "gemini-4-hydrogen"):
             if fb not in models_to_try:
                 models_to_try.append(fb)
 
