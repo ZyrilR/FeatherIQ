@@ -646,7 +646,7 @@ def _call_gemini_with_retries(
     exhausted_models: Optional[set[str]] = None,
     timeout_sec: float = 60.0,
 ) -> Tuple[Dict, str]:
-    backoffs = (2.0, 5.0)
+    backoffs = (1.5,)
     last_exc: Optional[Exception] = None
     for model_name in models_to_try:
         if exhausted_models is not None and model_name in exhausted_models:
@@ -695,6 +695,8 @@ def _call_gemini_with_retries(
                     )
                     break
                 if _is_timeout_error(exc):
+                    if exhausted_models is not None:
+                        exhausted_models.add(model_name)
                     print(
                         f"[FeatherIQ] Timeout on {model_name} ({exc}); "
                         f"failing over immediately to next fallback model.",
@@ -710,6 +712,8 @@ def _call_gemini_with_retries(
                     )
                     time.sleep(wait_s)
                     continue
+                if exhausted_models is not None:
+                    exhausted_models.add(model_name)
                 print(
                     f"[FeatherIQ] Gemini model {model_name} failed ({exc}); "
                     f"trying fallback if available.",
@@ -915,9 +919,9 @@ Return ONLY valid JSON matching the required schema."""
         progress_callback(56, "Uploading preview clip to Gemini AI")
 
     try:
-        timeout_sec = max(15.0, float(os.getenv("GEMINI_TIMEOUT_SEC", "60") or 60.0))
+        timeout_sec = max(15.0, float(os.getenv("GEMINI_TIMEOUT_SEC", "45") or 45.0))
     except Exception:
-        timeout_sec = 60.0
+        timeout_sec = 45.0
     client = genai.Client(api_key=api_key, http_options={"timeout": int(round(timeout_sec * 1000))})
     exhausted_models: set[str] = set()
     uploaded = None
