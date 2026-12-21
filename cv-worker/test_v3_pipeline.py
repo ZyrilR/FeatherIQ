@@ -18,6 +18,7 @@ from google import genai
 from gemini_shots import (
     _apply_pose_hitter_tiebreaker,
     _call_gemini_with_retries,
+    _find_suspicious_gap_windows,
     _is_timeout_error,
     _prune_same_side_ghosts,
     _resolve_audit_timestamp,
@@ -444,21 +445,23 @@ class TestV33AccuracyUpgrades(unittest.TestCase):
             "sampled_hz": 10.0,
             "players": {
                 "P1": [
-                    {"t_sec": 1.0, "swing_score": 0.08, "pose_posture": "mid"},
-                    {"t_sec": 2.0, "swing_score": 1.45, "pose_posture": "overhead"},
-                    {"t_sec": 3.0, "swing_score": 0.12, "pose_posture": "mid"},
-                    {"t_sec": 3.1, "swing_score": 1.15, "pose_posture": "underhand"},
-                    {"t_sec": 3.2, "swing_score": 0.15, "pose_posture": "mid"},
+                    {"t_sec": 1.0, "swing_score": 0.08, "wrist_speed": 0.1, "lunge_impulse": 0.1, "pose_posture": "mid"},
+                    {"t_sec": 2.0, "swing_score": 1.45, "wrist_speed": 2.0, "lunge_impulse": 0.5, "pose_posture": "overhead"},
+                    {"t_sec": 2.5, "swing_score": 0.90, "wrist_speed": 0.4, "lunge_impulse": 0.6, "pose_posture": "mid"},  # footwork bump
+                    {"t_sec": 3.0, "swing_score": 0.12, "wrist_speed": 0.2, "lunge_impulse": 0.1, "pose_posture": "mid"},
+                    {"t_sec": 3.1, "swing_score": 1.65, "wrist_speed": 2.1, "lunge_impulse": 1.5, "pose_posture": "underhand"},
+                    {"t_sec": 3.2, "swing_score": 0.15, "wrist_speed": 0.2, "lunge_impulse": 0.1, "pose_posture": "mid"},
                 ],
                 "P2": [
-                    {"t_sec": 1.0, "swing_score": 0.05, "pose_posture": "mid"},
-                    {"t_sec": 2.0, "swing_score": 0.18, "pose_posture": "mid"},
+                    {"t_sec": 1.0, "swing_score": 0.05, "wrist_speed": 0.1, "lunge_impulse": 0.1, "pose_posture": "mid"},
+                    {"t_sec": 2.0, "swing_score": 0.18, "wrist_speed": 0.2, "lunge_impulse": 0.1, "pose_posture": "mid"},
                 ],
             },
         }
         out = gate_and_augment_candidates_with_pose(audio_peaks, swing_kin, None, fps=30.0, match_format="doubles")
         times = [round(c["t_sec"], 2) for c in out]
         self.assertNotIn(1.0, times)
+        self.assertNotIn(2.5, times)
         self.assertIn(2.0, times)
         self.assertIn(3.1, times)
         p20 = next(c for c in out if abs(c["t_sec"] - 2.0) < 0.05)
@@ -467,6 +470,71 @@ class TestV33AccuracyUpgrades(unittest.TestCase):
         p31 = next(c for c in out if abs(c["t_sec"] - 3.1) < 0.05)
         self.assertEqual(p31["source"], "visual_swing")
         self.assertEqual(p31["pose_posture"], "underhand")
+
+    def test_visual_only_candidates_and_gap_windows_without_audio(self) -> None:
+        swing_kin = {
+            "fps": 30.0,
+            "sampled_hz": 10.0,
+            "players": {
+                "P1": [
+                    {"t_sec": 1.8, "swing_score": 0.10, "wrist_speed": 0.1, "lunge_impulse": 0.1, "pose_posture": "mid"},
+                    {"t_sec": 1.9, "swing_score": 1.72, "wrist_speed": 2.4, "lunge_impulse": 0.8, "pose_posture": "overhead"},
+                    {"t_sec": 2.0, "swing_score": 0.15, "wrist_speed": 0.2, "lunge_impulse": 0.1, "pose_posture": "mid"},
+                    {"t_sec": 4.0, "swing_score": 0.90, "wrist_speed": 0.3, "lunge_impulse": 0.2, "pose_posture": "mid"},  # ignored footwork
+                ],
+            },
+        }
+        vis_only = gate_and_augment_candidates_with_pose([], swing_kin, None, fps=30.0, match_format="doubles")
+        self.assertEqual(len(vis_only), 1)
+        self.assertEqual(vis_only[0]["source"], "visual_swing")
+        self.assertAlmostEqual(vis_only[0]["t_sec"], 1.9, places=2)
+
+        # Without audio peaks, missing opening Serve and >=1.55s mid-rally gap still generate audit windows
+        raw_shots = [
+            {"shot_number": 1, "timestamp_sec": 3.0, "player_label": "P3", "shot_type": "Lift"},
+            {"shot_number": 2, "timestamp_sec": 5.0, "player_label": "P1", "shot_type": "Smash"},
+        ]
+        windows = _find_suspicious_gap_windows(raw_shots, [], duration_sec=8.0, match_format="doubles")
+        reasons = " | ".join(w["reason"] for w in windows)
+        self.assertIn("opening Serve", reasons)
+        self.assertIn("long visual gap", reasons)
+
+    def test_mid_rally_tracked_ode_handles_crosscourt_azimuth_offset(self) -> None:
+        w, h = 1280, 720
+        _, H_inv = self._make_sample_homography(w, h)
+        # True Smash launched 15 deg cross-court from hitter (2.4, 10.6) relative to opponent foot (3.0, 2.5)
+        sx, sy, ex, ey = 2.4, 10.6, 3.0, 2.5
+        base_ang = np.arctan2(ey - sy, ex - sx)
+        true_ang = base_ang + np.radians(15.0)
+        ux, uy = float(np.cos(true_ang)), float(np.sin(true_ang))
+        t_arr, s_arr, z_arr, _ = _integrate_trajectory_2d(64.0, np.radians(-8.0), 2.55, 0.55, step_s=0.005)
+        obs = []
+        for t_s in np.linspace(0.03, 0.26, 8):
+            s_i = float(np.interp(t_s, t_arr, s_arr))
+            z_i = float(np.interp(t_s, t_arr, z_arr))
+            proj = project_3d_court_to_image(H_inv, sx + s_i * ux, sy + s_i * uy, z_i)
+            self.assertIsNotNone(proj)
+            obs.append((float(t_s), float(proj[0]), float(proj[1]), 0.85))
+        spd, prov = solve_shuttle_speed_from_observations(
+            obs=obs,
+            H_inv_list=[H_inv],
+            fps=30.0,
+            hit_frame=0,
+            sx_m=sx,
+            sy_m=sy,
+            ex_m=ex,
+            ey_m=ey,
+            shot_type="Smash",
+            dt_flight=0.28,
+            start_posture="overhead",
+            end_posture="underhand",
+            has_opp_endpoint=True,
+            shot_label="#1 Smash",
+        )
+        self.assertEqual(prov, "tracked_drag_ode")
+        self.assertIsNotNone(spd)
+        self.assertGreater(spd, 175.0)
+        self.assertLess(spd, 320.0)
 
     def test_resolve_audit_timestamp_protects_orig_time(self) -> None:
         wmap = [
