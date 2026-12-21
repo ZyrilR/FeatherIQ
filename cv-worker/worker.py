@@ -194,7 +194,8 @@ The match summary (including shot_type_counts, players_tracked, rally_active_sec
 When evaluating {target_player}'s shots, reference concrete shot telemetry where relevant:
 - Shot placement: start_x_m/start_y_m -> landing_x_m/landing_y_m (court width 0..6.1m, far baseline 0m, net 6.7m, near baseline 13.4m)
 - Contact posture & zone: contact_posture (overhead / mid / underhand) and court_zone (front / mid / rear) to identify late underhand retrievals or poor shot selection
-- Shot speed provenance: speed_kmh uses `tracked_drag_ode` (windowed TrackNetV3/motion-blob shuttle tracking anchored to the Cohen & Clanet 2D feather-shuttlecock drag ODE) or `drag_launch_est` (endpoint 2D drag ODE fallback from court positions and audio-snapped flight time), NOT radar-measured, and may be null when speed_provenance is "unavailable" (do not treat null speed as a slow shot)
+- Shot detection: shots are detected visually using SAM 2.1 player tracking, Gemini Video, and windowed TrackNetV3 shuttle tracking (original audio is preserved in the output video only).
+- Shot speed provenance: speed_kmh uses `tracked_drag_ode` (windowed TrackNetV3/motion-blob shuttle tracking anchored to the Cohen & Clanet 2D feather-shuttlecock drag ODE) or `drag_launch_est` (endpoint 2D drag ODE fallback from court positions and flight time), NOT radar-measured, and may be null when speed_provenance is "unavailable" (do not treat null speed as a slow shot)
 - Doubles spacing (if present in summary): doubles_formation_pct (front_back_pct vs side_by_side_pct vs bunched_pct) to advise on doubles rotation
 
 Return ONLY valid JSON with keys: "summary" (string), "strengths" (list of 2-3 strings),
@@ -204,9 +205,9 @@ All-court match summary: {json.dumps(summary)}
 Player {target_player} shots: {json.dumps(player_shots[:60])}
 """
     try:
-        timeout_sec = max(15.0, float(os.getenv("GEMINI_TIMEOUT_SEC", "45") or 45.0))
+        timeout_sec = max(30.0, float(os.getenv("GEMINI_TIMEOUT_SEC", "90") or 90.0))
     except Exception:
-        timeout_sec = 45.0
+        timeout_sec = 90.0
 
     primary_model = (
         os.getenv("GEMINI_COACHING_MODEL", "gemini-3.5-flash").strip()

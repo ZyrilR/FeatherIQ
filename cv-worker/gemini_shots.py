@@ -359,8 +359,9 @@ def render_labeled_preview_video(
     out_preview_path: Path,
     target_fps: float = 15.0,
     max_long_edge: int = 960,
+    include_audio: bool = False,
 ) -> None:
-    """Render a compact H.264 preview clip with P1-P4 pills, timer watermark, and audio."""
+    """Render a compact H.264 preview clip with P1-P4 pills, timer watermark, and optional audio."""
     cap = cv2.VideoCapture(str(video_path))
     if not cap.isOpened():
         raise RuntimeError(f"Could not open video for Gemini preview: {video_path}")
@@ -376,7 +377,7 @@ def render_labeled_preview_video(
     out_fps = min(float(target_fps), max(1.0, float(fps)))
     step = max(1, int(round(float(fps) / out_fps)))
     eff_fps = float(fps) / float(step)
-    with_audio = _has_audio_stream(video_path)
+    with_audio = bool(include_audio) and _has_audio_stream(video_path)
 
     out_preview_path.parent.mkdir(parents=True, exist_ok=True)
     cmd = [
@@ -613,14 +614,14 @@ def gate_and_augment_candidates_with_pose(
     player_tracks: Optional[List[Dict[str, Dict]]],
     fps: float,
     match_format: str = "doubles",
-    min_audio_swing: float = 0.35,
+    min_audio_swing: float = 0.50,
     high_snr_bypass: float = 9.0,
-    visual_peak_thresh: float = 0.78,
+    visual_peak_thresh: float = 1.45,
+    max_visual_candidates: int = 24,
 ) -> List[Dict]:
     """
-    Gate raw audio impact peaks using on-court player pose swing scores (rejecting
-    neighboring-court pops, hall music, and shouting), and discover quiet visual
-    swings/lunges (low serves, net touches, defensive blocks) missed by audio DSP.
+    Gate raw audio impact peaks (when provided) using on-court player pose swing scores,
+    and discover sharp visual swings/lunges while filtering out plain running/footwork.
     Falls back cleanly to _enrich_peaks_with_zones when swing_kinematics is empty.
     """
     players_kin = (
@@ -664,7 +665,7 @@ def gate_and_augment_candidates_with_pose(
         kept.append(item)
         kept_times.append(t_sec)
 
-    # Discover quiet visual hits (local maxima of max-slot swing_score without audio peak)
+    # Discover sharp visual swings/lunges (filter out plain walking/running)
     all_visual_events: List[Tuple[float, str, float, str]] = []
     for slot, samples in players_kin.items():
         if len(samples) < 3:
@@ -674,6 +675,11 @@ def gate_and_augment_candidates_with_pose(
             v = float(cur.get("swing_score", 0.0))
             if v < visual_peak_thresh:
                 continue
+            if "wrist_speed" in cur or "lunge_impulse" in cur:
+                ws = float(cur.get("wrist_speed", 0.0))
+                li = float(cur.get("lunge_impulse", 0.0))
+                if ws < 1.2 and li < 1.4:
+                    continue
             v_prev = float(samples[k - 1].get("swing_score", 0.0))
             v_next = float(samples[k + 1].get("swing_score", 0.0))
             if v >= v_prev and v >= v_next:
@@ -685,9 +691,11 @@ def gate_and_augment_candidates_with_pose(
     added_visual: List[Dict] = []
     vis_times: List[float] = []
     for t_v, slot_v, sc_v, pos_v in all_visual_events:
+        if len(added_visual) >= max_visual_candidates:
+            break
         if any(abs(t_v - kt) <= 0.22 for kt in kept_times):
             continue
-        if any(abs(t_v - vt) < 0.25 for vt in vis_times):
+        if any(abs(t_v - vt) < 0.30 for vt in vis_times):
             continue
         act_v = query_swing_activity(swing_kinematics, t_v, half_win_before=0.14, half_win_after=0.14)
         scores_v = {lbl: round(float(d["swing_score"]), 2) for lbl, d in sorted(act_v.items())}
@@ -710,11 +718,18 @@ def gate_and_augment_candidates_with_pose(
     combined = kept + added_visual
     combined.sort(key=lambda x: float(x["t_sec"]))
     combined = _enrich_peaks_with_zones(combined, player_tracks, fps)
-    print(
-        f"[FeatherIQ] Pose peak gating: kept {len(kept)}/{len(audio_peaks or [])} audio peaks "
-        f"(rejected {rejected_cnt} off-court/noise), +{len(added_visual)} quiet visual swing(s).",
-        flush=True,
-    )
+    if not audio_peaks:
+        print(
+            f"[FeatherIQ] Pose visual-swing candidates: {len(added_visual)} peak(s) "
+            f"(thresh={visual_peak_thresh:.2f}, cap={max_visual_candidates}).",
+            flush=True,
+        )
+    else:
+        print(
+            f"[FeatherIQ] Pose peak gating: kept {len(kept)}/{len(audio_peaks)} audio peaks "
+            f"(rejected {rejected_cnt} off-court/noise), +{len(added_visual)} quiet visual swing(s).",
+            flush=True,
+        )
     return combined
 
 
@@ -766,10 +781,12 @@ def _call_gemini_with_retries(
     video_fps: float,
     label: str = "shot classifier",
     exhausted_models: Optional[set[str]] = None,
-    timeout_sec: float = 60.0,
+    timeout_sec: float = 120.0,
+    include_audio: bool = False,
 ) -> Tuple[Dict, str]:
     backoffs = (1.5,)
     last_exc: Optional[Exception] = None
+    layers = ["frames", "audio"] if include_audio else ["frames"]
     for model_name in models_to_try:
         if exhausted_models is not None and model_name in exhausted_models:
             continue
@@ -778,7 +795,7 @@ def _call_gemini_with_retries(
             try:
                 print(
                     f"[FeatherIQ] Querying Gemini {label} ({model_name}, "
-                    f"fps={video_fps:.1f}, attempt {attempt + 1}/{len(backoffs) + 1})...",
+                    f"fps={video_fps:.1f}, layers={layers}, attempt {attempt + 1}/{len(backoffs) + 1})...",
                     flush=True,
                 )
                 interaction = client.interactions.create(
@@ -792,7 +809,7 @@ def _call_gemini_with_retries(
                             "processing": {
                                 "type": "static",
                                 "fps": float(video_fps),
-                                "content_layers": ["frames", "audio"],
+                                "content_layers": layers,
                             },
                         },
                         {"type": "text", "text": prompt},
@@ -894,21 +911,21 @@ def _find_suspicious_gap_windows(
 
     windows: List[Dict] = []
 
-    # 1) Missing serve before first shot
+    # 1) Missing serve before first shot (works in both visual-only and audio modes)
     first = sorted_shots[0]
     first_t = float(first.get("timestamp_sec", 0.0))
     first_type = _normalize_shot_type(str(first.get("shot_type", "")))
-    if first_type != "Serve":
+    if first_type != "Serve" and first_t >= 1.2:
         early_peaks = [p for p in unused_peaks if max(0.0, first_t - 2.2) <= p["t_sec"] <= (first_t - 0.35)]
-        if early_peaks:
-            windows.append(
-                {
-                    "start_sec": round(max(0.0, early_peaks[0]["t_sec"] - 0.25), 2),
-                    "end_sec": round(min(duration_sec, first_t - 0.10), 2),
-                    "reason": "possible missed opening Serve",
-                    "unused_peaks": early_peaks,
-                }
-            )
+        w_start = max(0.0, early_peaks[0]["t_sec"] - 0.25) if early_peaks else max(0.0, first_t - 2.2)
+        windows.append(
+            {
+                "start_sec": round(w_start, 2),
+                "end_sec": round(min(duration_sec, first_t - 0.10), 2),
+                "reason": "possible missed opening Serve",
+                "unused_peaks": early_peaks,
+            }
+        )
 
     # 2) Same-side consecutive shots & long gaps with unused audio/visual-pose peaks
     for i in range(len(sorted_shots) - 1):
@@ -951,12 +968,17 @@ def _find_suspicious_gap_windows(
                     "unused_peaks": mid_peaks,
                 }
             )
-        elif dt >= 1.05 and mid_peaks:
+        elif (dt >= 1.05 and mid_peaks) or dt >= 1.55:
+            reason_gap = (
+                f"gap of {dt:.2f}s containing {len(mid_peaks)} unused candidate peak(s)"
+                if mid_peaks
+                else f"long visual gap of {dt:.2f}s — verify no missed hit(s)"
+            )
             windows.append(
                 {
                     "start_sec": round(max(0.0, t_a + 0.10), 2),
                     "end_sec": round(min(duration_sec, t_b - 0.10), 2),
-                    "reason": f"gap of {dt:.2f}s containing {len(mid_peaks)} unused candidate peak(s)",
+                    "reason": reason_gap,
                     "unused_peaks": mid_peaks,
                 }
             )
@@ -998,7 +1020,7 @@ def _find_suspicious_gap_windows(
         (float(p.get("strength", 0.0)) for p in (audio_peaks or []) if abs(float(p.get("t_sec", -99.0)) - last_t) <= 0.25),
         default=0.0,
     )
-    if (duration_sec - last_t) <= 1.6 or (dt_prev >= 1.5 and last_peak_strength < 5.0):
+    if (duration_sec - last_t) <= 1.6 or dt_prev >= 1.6:
         windows.append(
             {
                 "start_sec": round(max(0.0, last_t - 0.4), 2),
@@ -1075,11 +1097,12 @@ def render_contact_audit_reel(
     duration_sec: float,
     target_fps: float = 15.0,
     max_long_edge: int = 768,
+    include_audio: bool = False,
 ) -> List[Dict]:
     """
     Render a single compact 15 fps stitched audit reel where each suspicious window
     is zoomed/cropped onto the active players with a high-contrast `ORIG t = XX.XXXs`
-    watermark, dark window slates, P1-P4 pills, and synchronized window audio.
+    watermark, dark window slates, P1-P4 pills, and optional synchronized window audio.
     Returns window_map mapping each window_id between original and reel timestamps.
     """
     if not gap_windows:
@@ -1176,7 +1199,7 @@ def render_contact_audit_reel(
         )
         cur_reel_t = reel_end
 
-    with_audio = _has_audio_stream(video_path)
+    with_audio = bool(include_audio) and _has_audio_stream(video_path)
     out_audit_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_audio_path: Optional[Path] = None
 
@@ -1393,11 +1416,12 @@ def analyze_shots_with_gemini(
     source_video_path: Optional[Path] = None,
     swing_kinematics: Optional[Dict] = None,
     gated_candidates: Optional[List[Dict]] = None,
+    visual_only: bool = True,
 ) -> Dict:
     """
     Upload preview clip once to Gemini Files API, run high-FPS Pass 1 shot detection
-    with pose-gated candidate cues, then run Pass 2 on a stitched 15 fps zoomed
-    contact-audit reel (with strict original-timestamp validation & fallback).
+    (visual-only by default so adjacent-court audio never creates ghost hits), then run
+    Pass 2 on a stitched 15 fps zoomed contact-audit reel with strict ORIG timestamp checks.
     """
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
     if not api_key:
@@ -1418,7 +1442,7 @@ def analyze_shots_with_gemini(
     peaks_str = (
         json.dumps(enriched_peaks)
         if enriched_peaks
-        else "[] (no pose-confirmed peaks detected; rely on visual swings and shuttle motion)"
+        else "[] (no strong pose-swing peaks flagged; rely entirely on visible swings and shuttle reversals)"
     )
 
     try:
@@ -1430,6 +1454,25 @@ def analyze_shots_with_gemini(
     else:
         video_fps = 7.0 if duration_sec <= 25.0 else (6.0 if duration_sec <= 35.0 else 5.0)
 
+    include_audio = not bool(visual_only)
+    if visual_only:
+        cand_block = f"""**VISUAL-ONLY ANALYSIS (no audio track):** Rely strictly on visible racket swings, player lunges, and shuttlecock direction reversals on THIS court ({', '.join(valid_players)}). Ignore players on adjacent courts.
+
+Optional pose-detected visual-swing helper cues (NOT exhaustive — still detect soft serves, net dribbles, gentle drops, and compact defensive blocks even if absent here):
+{peaks_str}"""
+        noise_rule = (
+            "- Treat `visual_swing` cues as optional hints only — ignore shadow swings/footwork that do NOT contact the shuttle, "
+            "and DO include subtle real contacts (low serves, net touches, compact blocks) that were not listed."
+        )
+    else:
+        cand_block = f"""Pose-gated candidate racket-impact & visual-swing peaks (timestamp, audio strength/tier or `visual_swing`, `likely_hitter`, `pose_posture`, per-player `swing_scores`, and court `zones`):
+{peaks_str}"""
+        noise_rule = (
+            "- IGNORE off-court pops, shoe squeaks, or music swells unless a player on THIS court "
+            f"({', '.join(valid_players)}) visibly swings and contacts the shuttle at that exact timestamp.\n"
+            '- STILL include quiet visual hits (low serves, net dribbles, fast defensive blocks, gentle drops), especially entries with `source: "visual_swing"`.'
+        )
+
     prompt = f"""You are a precise badminton video analyst reviewing a {duration_sec:.1f}-second {match_format} rally clip.
 
 The video already has:
@@ -1438,15 +1481,13 @@ The video already has:
    - Far side of the net: {', '.join(far_side)}.
 2. A live clock watermark at top-center (`t = XX.XXs`) matching the exact timestamp in seconds.
 
-Pose-gated candidate racket-impact & visual-swing peaks (timestamp, audio strength/tier or `visual_swing`, `likely_hitter`, `pose_posture`, per-player `swing_scores`, and court `zones`):
-{peaks_str}
+{cand_block}
 
 Instructions:
 - Identify EVERY real shuttlecock hit in the main rally, from the opening **Serve** (`rally_start_sec`) through the final hit (`rally_end_sec`).
 - Shot #1 MUST be the `Serve` that starts the rally (do NOT skip the serve!).
-- Use `swing_scores` and `likely_hitter` to credit the player who ACTUALLY swings or lunges at contact rather than their partner on the same side.
-- IGNORE off-court pops, shoe squeaks, or music swells unless a player on THIS court ({', '.join(valid_players)}) visibly swings and contacts the shuttle at that exact timestamp.
-- STILL include quiet visual hits (low serves, net dribbles, fast defensive blocks, gentle drops), especially entries with `source: "visual_swing"`.
+- Use visible racket contact (and `swing_scores` / `likely_hitter` when present) to credit the player who ACTUALLY swings or lunges at contact rather than their partner on the same side.
+{noise_rule}
 - STOP immediately at dead ball — once the shuttle hits the floor or net, or players stop tracking the shuttle and walk out of ready stance. Do NOT include warm-up bounces or picking up the shuttle.
 - Enforce realistic badminton alternation: consecutive shots MUST alternate between the near side ({'/'.join(near_side)}) and the far side ({'/'.join(far_side)}).
 - Choose `player_label` strictly matching the badge of the player who actually swings and contacts the shuttle on the side where the shuttle currently is (ONLY from {valid_players}).
@@ -1468,9 +1509,9 @@ Return ONLY valid JSON matching the required schema."""
         progress_callback(56, "Uploading preview clip to Gemini AI")
 
     try:
-        timeout_sec = max(15.0, float(os.getenv("GEMINI_TIMEOUT_SEC", "45") or 45.0))
+        timeout_sec = max(30.0, float(os.getenv("GEMINI_TIMEOUT_SEC", "120") or 120.0))
     except Exception:
-        timeout_sec = 45.0
+        timeout_sec = 120.0
     client = genai.Client(
         api_key=api_key,
         http_options={
@@ -1530,6 +1571,7 @@ Return ONLY valid JSON matching the required schema."""
             label="shot classifier",
             exhausted_models=exhausted_models,
             timeout_sec=timeout_sec,
+            include_audio=include_audio,
         )
         parsed["_model_used"] = model_used
 
@@ -1567,6 +1609,7 @@ Return ONLY valid JSON matching the required schema."""
                             duration_sec=duration_sec,
                             target_fps=15.0,
                             max_long_edge=768,
+                            include_audio=include_audio,
                         )
                         if window_map and audit_path.exists():
                             audit_uploaded = client.files.upload(
@@ -1606,7 +1649,12 @@ Return ONLY valid JSON matching the required schema."""
             annotated_windows = [
                 {**gw, "window_id": idx_w} for idx_w, gw in enumerate(gap_windows, start=1)
             ]
-            pass2_prompt = f"""Inspect ONLY these specific time windows of the {match_format} badminton clip (look closely at contact frames and listen for racket pops).
+            inspect_hint = (
+                "VISUAL-ONLY — look closely at racket contact frames, wrist swings, and shuttle reversals (no audio track)."
+                if visual_only
+                else "look closely at contact frames and listen for racket pops."
+            )
+            pass2_prompt = f"""Inspect ONLY these specific time windows of the {match_format} badminton clip ({inspect_hint}).
 Valid player IDs: {', '.join(valid_players)} (near: {', '.join(near_side)}, far: {', '.join(far_side)}).
 {ts_rule}
 Suspicious windows to audit (missed hits, rapid same-side pairs/blocks, hitter-pose conflicts, or trailing dead ball):
@@ -1636,6 +1684,7 @@ Return JSON with:
                     label=f"Pass 2 audit/repair ({'15fps zoom reel' if use_reel else '7.5fps preview'})",
                     exhausted_models=exhausted_models,
                     timeout_sec=timeout_sec,
+                    include_audio=include_audio,
                 )
                 valid_player_set = set(valid_players)
                 drop_nums = {
@@ -1729,15 +1778,16 @@ Return JSON with:
                         if isinstance(s_obj, dict):
                             s_obj["shot_number"] = re_i + 1
                     parsed["shots"] = pass1_shots
-                    parsed["_pass2_added"] = added
-                    parsed["_pass2_dropped"] = dropped
-                    parsed["_pass2_fixed"] = fixed
-                    print(
-                        f"[FeatherIQ] Pass 2 ({p2_model}): +{added} missed, "
-                        f"-{dropped} dropped, ~{fixed} fixed."
-                    )
+                parsed["_pass2_added"] = added
+                parsed["_pass2_dropped"] = dropped
+                parsed["_pass2_fixed"] = fixed
+                print(
+                    f"[FeatherIQ] Pass 2 ({p2_model}): +{added} missed, "
+                    f"-{dropped} dropped, ~{fixed} fixed.",
+                    flush=True,
+                )
             except Exception as exc:
-                print(f"[FeatherIQ] Pass 2 audit/repair skipped ({exc}).")
+                print(f"[FeatherIQ] Pass 2 audit/repair skipped ({exc}).", flush=True)
 
         return parsed
     finally:
@@ -2320,6 +2370,7 @@ def build_shots_and_speeds(
                     start_posture=s["contact_posture"],
                     end_posture=end_posture,
                     has_opp_endpoint=has_opp_next,
+                    shot_label=f"#{i + 1} {s['shot_type']}",
                 )
 
         # 2) Fallback to endpoint-only 2D drag ODE

@@ -1568,7 +1568,7 @@ def draw_hud(
     )
     cv2.putText(
         frame,
-        "AUDIO-SYNCED SHOTS  LIVE RALLY FEED",
+        "VISUAL-TRACKED SHOTS  LIVE RALLY FEED",
         (bl_x0 + 2, h - m - int(round(2 * s))),
         cv2.FONT_HERSHEY_DUPLEX,
         0.29 * s,
@@ -2281,8 +2281,9 @@ def analyze_video(
     sam_imgsz: Optional[int] = None,
     sam_hz: Optional[float] = None,
     cache_json_path: Optional[Path] = None,
+    use_audio_peaks: bool = False,
 ) -> Dict:
-    """Run the decoupled v3 pipeline: SAM 2.1 + Audio DSP + Gemini Video/Audio."""
+    """Run the decoupled v3.4 pipeline (visual-only shot detection by default)."""
     def _report(pct: int, stage: str) -> None:
         if progress_callback is not None:
             progress_callback(max(0, min(100, int(pct))), stage)
@@ -2374,9 +2375,15 @@ def analyze_video(
             )
         f_px, z_far_m = calibrate_camera_pinhole(H_inv, width)
 
-        # Stage 2 (46% - 54%): Audio Impact DSP + Player Pose Swing Gating + Preview
-        _report(47, "Extracting audio & pose swing signals")
-        audio_peaks = detect_audio_impact_peaks(work_input_path)
+        # Stage 2 (46% - 54%): Visual-Only Pose Swing Cues (default) or Audio+Pose + Preview
+        use_audio_eff = bool(use_audio_peaks) or os.getenv("FEATHERIQ_USE_AUDIO_PEAKS", "").strip() == "1"
+        if use_audio_eff:
+            _report(47, "Extracting audio & pose swing signals")
+            audio_peaks = detect_audio_impact_peaks(work_input_path)
+        else:
+            _report(47, "Extracting visual pose swing signals")
+            audio_peaks = []
+
         swing_kinematics = extract_player_swing_kinematics(
             video_path=work_input_path,
             frame_players=frame_players,
@@ -2391,10 +2398,16 @@ def analyze_video(
             fps=fps,
             match_format=match_format,
         )
-        print(
-            f"[FeatherIQ] Audio peaks: {len(audio_peaks)} raw -> "
-            f"{len(gated_candidates)} pose-gated/augmented candidate(s)."
-        )
+        if use_audio_eff:
+            print(
+                f"[FeatherIQ] Audio peaks: {len(audio_peaks)} raw -> "
+                f"{len(gated_candidates)} pose-gated/augmented candidate(s)."
+            )
+        else:
+            print(
+                f"[FeatherIQ] Shot detection mode: visual_only "
+                f"({len(gated_candidates)} pose swing hint(s); audio DSP disabled)."
+            )
 
         with tempfile.TemporaryDirectory(prefix="feiq_gem_") as tmpdir:
             preview_path = Path(tmpdir) / "preview_labeled.mp4"
@@ -2403,6 +2416,7 @@ def analyze_video(
                 player_tracks=frame_players,
                 fps=fps,
                 out_preview_path=preview_path,
+                include_audio=use_audio_eff,
             )
 
             # Stage 3 (54% - 65%): Gemini Multimodal Pass 1 + 15 fps Zoomed Audit Pass 2
@@ -2419,6 +2433,7 @@ def analyze_video(
                 source_video_path=work_input_path,
                 swing_kinematics=swing_kinematics,
                 gated_candidates=gated_candidates,
+                visual_only=not use_audio_eff,
             )
 
         # Stage 3b (65% - 72%): Pose Tie-Breaker + Windowed Shuttle Tracking + 2D Drag ODE
@@ -2499,6 +2514,7 @@ def analyze_video(
             "players_tracked": players_tracked,
             "player_observed_pct": observed_pct,
             "audio_peaks_count": len(audio_peaks),
+            "shot_detection_mode": "audio_plus_pose" if use_audio_eff else "visual_only",
             "pose_gated_peaks_count": len(gated_candidates),
             "camera_stabilized": bool(cam_stats.get("camera_stabilized", False)),
             "camera_median_shift_px": float(cam_stats.get("median_shift_px", 0.0)),
@@ -2723,6 +2739,11 @@ if __name__ == "__main__":
         default="",
         help="Re-render HUD video from a cached JSON file without re-running SAM 2.1 or Gemini.",
     )
+    parser.add_argument(
+        "--use-audio-peaks",
+        action="store_true",
+        help="Re-enable audio impact peak DSP alongside visual pose cues (disabled by default).",
+    )
     args = parser.parse_args()
 
     in_path = Path(args.video)
@@ -2753,6 +2774,7 @@ if __name__ == "__main__":
             sam_imgsz=args.sam_imgsz or None,
             sam_hz=args.sam_hz or None,
             cache_json_path=cache_path,
+            use_audio_peaks=bool(args.use_audio_peaks),
         )
 
     print("\n=== FeatherIQ Analysis Summary ===")
