@@ -10,7 +10,13 @@ from pathlib import Path
 
 import numpy as np
 
+from types import SimpleNamespace
+
+from google import genai
+
 from gemini_shots import (
+    _call_gemini_with_retries,
+    _is_timeout_error,
     _prune_same_side_ghosts,
     _validate_and_refine_shot_types,
     detect_audio_impact_peaks,
@@ -278,6 +284,51 @@ class TestGeminiShotsV32(unittest.TestCase):
             spd, prov = solve_shuttle_launch_speed_kmh(8.0, bad_dt, "Smash", "overhead", "mid", 11.0, 3.0)
             self.assertIsNone(spd)
             self.assertEqual(prov, "unavailable")
+
+    def test_genai_client_disables_hidden_sdk_retries(self) -> None:
+        client = genai.Client(
+            api_key="dummy",
+            http_options={"timeout": 45000, "retry_options": {"attempts": 1}},
+        )
+        self.assertEqual(client.interactions.sdk_configuration.retry_config.max_retries, 0)
+
+    def test_is_timeout_error_detects_types_and_messages(self) -> None:
+        class DummyTimeoutError(Exception):
+            pass
+
+        self.assertTrue(_is_timeout_error(TimeoutError()))
+        self.assertTrue(_is_timeout_error(DummyTimeoutError("opaque")))
+        self.assertTrue(_is_timeout_error(RuntimeError("DEADLINE_EXCEEDED")))
+        self.assertFalse(_is_timeout_error(RuntimeError("503 overloaded")))
+
+    def test_call_gemini_with_retries_fails_over_immediately_on_timeout(self) -> None:
+        calls = []
+
+        def _fake_create(**kwargs):
+            calls.append(kwargs)
+            if kwargs["model"] == "gemini-3.5-flash":
+                raise TimeoutError("request stalled")
+            return SimpleNamespace(output_text='{"shots": []}')
+
+        stub_client = SimpleNamespace(interactions=SimpleNamespace(create=_fake_create))
+        exhausted: set[str] = set()
+        parsed, model_used = _call_gemini_with_retries(
+            client=stub_client,
+            models_to_try=["gemini-3.5-flash", "gemini-3.5-flash-lite"],
+            video_uri="https://example.invalid/video.mp4",
+            prompt="test",
+            schema={"type": "object"},
+            video_fps=6.0,
+            exhausted_models=exhausted,
+            timeout_sec=45.0,
+        )
+        self.assertEqual(parsed, {"shots": []})
+        self.assertEqual(model_used, "gemini-3.5-flash-lite")
+        self.assertEqual([c["model"] for c in calls], ["gemini-3.5-flash", "gemini-3.5-flash-lite"])
+        self.assertIn("gemini-3.5-flash", exhausted)
+        for call in calls:
+            self.assertEqual(call["timeout"], 45.0)
+            self.assertIs(call["automatic_continuation"], False)
 
 
 class TestHudRenderingV32(unittest.TestCase):

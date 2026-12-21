@@ -612,6 +612,8 @@ def _is_daily_quota_error(exc: Exception) -> bool:
 
 def _is_timeout_error(exc: Exception) -> bool:
     """Return True if the request hit a client/server timeout (fail over without retrying)."""
+    if isinstance(exc, TimeoutError) or "timeout" in type(exc).__name__.lower():
+        return True
     msg = str(exc).lower()
     return any(tok in msg for tok in ("timed out", "timeout", "deadline_exceeded"))
 
@@ -652,6 +654,7 @@ def _call_gemini_with_retries(
         if exhausted_models is not None and model_name in exhausted_models:
             continue
         for attempt in range(len(backoffs) + 1):
+            t0 = time.monotonic()
             try:
                 print(
                     f"[FeatherIQ] Querying Gemini {label} ({model_name}, "
@@ -680,16 +683,23 @@ def _call_gemini_with_retries(
                         "schema": schema,
                     },
                     timeout=float(timeout_sec),
+                    automatic_continuation=False,
                 )
+                elapsed = time.monotonic() - t0
                 parsed = _parse_json_response(interaction.output_text or "")
+                print(
+                    f"[FeatherIQ] Gemini {label} ({model_name}) succeeded in {elapsed:.1f}s.",
+                    flush=True,
+                )
                 return parsed, model_name
             except Exception as exc:
+                elapsed = time.monotonic() - t0
                 last_exc = exc
                 if _is_daily_quota_error(exc):
                     if exhausted_models is not None:
                         exhausted_models.add(model_name)
                     print(
-                        f"[FeatherIQ] Quota exhausted on {model_name} ({exc}); "
+                        f"[FeatherIQ] Quota exhausted on {model_name} after {elapsed:.1f}s ({exc}); "
                         f"skipping directly to next fallback model.",
                         flush=True,
                     )
@@ -698,7 +708,7 @@ def _call_gemini_with_retries(
                     if exhausted_models is not None:
                         exhausted_models.add(model_name)
                     print(
-                        f"[FeatherIQ] Timeout on {model_name} ({exc}); "
+                        f"[FeatherIQ] Timeout on {model_name} after {elapsed:.1f}s ({exc}); "
                         f"failing over immediately to next fallback model.",
                         flush=True,
                     )
@@ -706,7 +716,7 @@ def _call_gemini_with_retries(
                 if attempt < len(backoffs) and _is_transient_gemini_error(exc):
                     wait_s = backoffs[attempt]
                     print(
-                        f"[FeatherIQ] Transient error on {model_name} ({exc}); "
+                        f"[FeatherIQ] Transient error on {model_name} after {elapsed:.1f}s ({exc}); "
                         f"retrying in {wait_s:.1f}s...",
                         flush=True,
                     )
@@ -715,7 +725,7 @@ def _call_gemini_with_retries(
                 if exhausted_models is not None:
                     exhausted_models.add(model_name)
                 print(
-                    f"[FeatherIQ] Gemini model {model_name} failed ({exc}); "
+                    f"[FeatherIQ] Gemini model {model_name} failed after {elapsed:.1f}s ({exc}); "
                     f"trying fallback if available.",
                     flush=True,
                 )
@@ -922,7 +932,13 @@ Return ONLY valid JSON matching the required schema."""
         timeout_sec = max(15.0, float(os.getenv("GEMINI_TIMEOUT_SEC", "45") or 45.0))
     except Exception:
         timeout_sec = 45.0
-    client = genai.Client(api_key=api_key, http_options={"timeout": int(round(timeout_sec * 1000))})
+    client = genai.Client(
+        api_key=api_key,
+        http_options={
+            "timeout": int(round(timeout_sec * 1000)),
+            "retry_options": {"attempts": 1},
+        },
+    )
     exhausted_models: set[str] = set()
     uploaded = None
     try:
@@ -941,7 +957,19 @@ Return ONLY valid JSON matching the required schema."""
             if time.monotonic() > deadline:
                 raise TimeoutError("Timed out waiting for Gemini video processing.")
             time.sleep(1.5)
-            uploaded = client.files.get(name=uploaded.name)
+            try:
+                uploaded = client.files.get(name=uploaded.name)
+            except Exception as poll_exc:
+                if (
+                    (_is_transient_gemini_error(poll_exc) or _is_timeout_error(poll_exc))
+                    and time.monotonic() < deadline
+                ):
+                    print(
+                        f"[FeatherIQ] Transient error polling Gemini file status ({poll_exc}); retrying...",
+                        flush=True,
+                    )
+                    continue
+                raise
 
         if progress_callback is not None:
             progress_callback(60, "Classifying shots with Gemini AI")

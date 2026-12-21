@@ -65,6 +65,50 @@ interface ObjectDetectorLike {
   };
 }
 
+const BENIGN_TFLITE_INFO_RE = /^INFO:\s+.*(?:TensorFlow Lite|XNNPACK|delegate)/i;
+
+function isBenignTfliteInfoLog(args: unknown[]): boolean {
+  return typeof args[0] === "string" && BENIGN_TFLITE_INFO_RE.test(args[0]);
+}
+
+function withFilteredTfliteConsoleError<T>(fn: () => T): T {
+  const originalError = console.error;
+  const filteredError: typeof console.error = (...args: unknown[]) => {
+    if (isBenignTfliteInfoLog(args)) {
+      return;
+    }
+    originalError.apply(console, args);
+  };
+  console.error = filteredError;
+  try {
+    return fn();
+  } finally {
+    if (console.error === filteredError) {
+      console.error = originalError;
+    }
+  }
+}
+
+async function withFilteredTfliteConsoleErrorAsync<T>(
+  fn: () => Promise<T>
+): Promise<T> {
+  const originalError = console.error;
+  const filteredError: typeof console.error = (...args: unknown[]) => {
+    if (isBenignTfliteInfoLog(args)) {
+      return;
+    }
+    originalError.apply(console, args);
+  };
+  console.error = filteredError;
+  try {
+    return await fn();
+  } finally {
+    if (console.error === filteredError) {
+      console.error = originalError;
+    }
+  }
+}
+
 let detectorPromise: Promise<ObjectDetectorLike> | null = null;
 
 async function getPersonObjectDetector(): Promise<ObjectDetectorLike> {
@@ -72,15 +116,20 @@ async function getPersonObjectDetector(): Promise<ObjectDetectorLike> {
     detectorPromise = (async () => {
       const vision = await import("@mediapipe/tasks-vision");
       const fileset = await vision.FilesetResolver.forVisionTasks(MEDIAPIPE_WASM_BASE);
-      const detector = await vision.ObjectDetector.createFromOptions(fileset, {
-        baseOptions: {
-          modelAssetPath: OBJECT_DETECTOR_MODEL_URL,
-        },
-        runningMode: "IMAGE",
-        scoreThreshold: 0.14,
-        maxResults: 16,
-        categoryAllowlist: ["person"],
-      });
+      // Emscripten binds `var err = console.error.bind(console)` during initialization,
+      // so wrap createFromOptions so TFLite's benign `INFO:` logs never trigger Next.js's
+      // dev error overlay while restoring the global console.error right after init.
+      const detector = await withFilteredTfliteConsoleErrorAsync(async () =>
+        vision.ObjectDetector.createFromOptions(fileset, {
+          baseOptions: {
+            modelAssetPath: OBJECT_DETECTOR_MODEL_URL,
+          },
+          runningMode: "IMAGE",
+          scoreThreshold: 0.14,
+          maxResults: 16,
+          categoryAllowlist: ["person"],
+        })
+      );
       return detector as unknown as ObjectDetectorLike;
     })().catch((err) => {
       detectorPromise = null;
@@ -414,141 +463,154 @@ export async function detectPlayersOnCalibrationFrame(params: {
     };
   }
 
-  // 1) Near-court foreground detections (crop tightly around court band so portrait ceiling doesn't dilute detector)
-  const nearY0 = Math.max(0, Math.floor(farFloorNy * h - Math.max(2.6 * hAtNet, 0.22 * h)));
-  const nearCanvas = document.createElement("canvas");
-  nearCanvas.width = w;
-  nearCanvas.height = Math.max(64, h - nearY0);
-  const nearCtx = nearCanvas.getContext("2d");
-  nearCtx?.drawImage(fullCanvas, 0, nearY0, w, h - nearY0, 0, 0, w, nearCanvas.height);
-
-  const nearResult = detector.detect(nearCanvas);
   const nearDets: RawPersonDet[] = [];
   const nearFgBoxes: [number, number, number, number][] = [];
-  const minNearBh = Math.max(26, 0.66 * hAtNet);
-  const minJumpBh = Math.max(36, 0.88 * hAtNet);
-  const nearTopMargin = Math.max(0.015, (0.16 * hAtNet) / h);
-
-  for (const det of nearResult.detections) {
-    const bb = det.boundingBox;
-    if (!bb) continue;
-    const score = det.categories?.[0]?.score ?? 0.4;
-    const nx1 = clamp01(bb.originX / w);
-    const ny1 = clamp01((bb.originY + nearY0) / h);
-    const nx2 = clamp01((bb.originX + bb.width) / w);
-    const ny2 = clamp01((bb.originY + bb.height + nearY0) / h);
-    const bhPx = (ny2 - ny1) * h;
-    if (bhPx < minNearBh) continue;
-
-    const footX = 0.5 * (nx1 + nx2);
-    const footY = ny2;
-    if (footY >= netFloorNy - (0.52 * bhPx) / h) {
-      nearFgBoxes.push([nx1, ny1, nx2, ny2]);
-    }
-
-    const mappedRaw = projectPoint(H_imgToCourt, footX, footY);
-    const isGroundedNear =
-      footY >= netFloorNy - nearTopMargin &&
-      mappedRaw !== null &&
-      mappedRaw[1] >= NET_Y_M - 0.35;
-    const isJumpingNear = bhPx >= minJumpBh && footY >= netFloorNy - (0.48 * bhPx) / h;
-    if (!isGroundedNear && !isJumpingNear) continue;
-
-    const effFootY = footY < netFloorNy ? Math.min(1, footY + (0.25 * bhPx) / h) : footY;
-    const mapped = projectPoint(H_imgToCourt, footX, effFootY);
-    if (!mapped) continue;
-    const cyM = Math.max(NET_Y_M + 0.25, Math.min(COURT_LENGTH_M - 0.05, mapped[1]));
-    const slL = projectPointInFront(H_courtToImg, 0, cyM);
-    const slR = projectPointInFront(H_courtToImg, COURT_WIDTH_M, cyM);
-    const cxM =
-      slL && slR && (slR[0] - slL[0]) * w > 40
-        ? (COURT_WIDTH_M * (footX - slL[0])) / (slR[0] - slL[0])
-        : mapped[0];
-    if (cxM < -1.2 || cxM > COURT_WIDTH_M + 1.2) continue;
-
-    nearDets.push({
-      boxNorm: [nx1, ny1, nx2, ny2],
-      footNorm: [Number(footX.toFixed(4)), Number(effFootY.toFixed(4))],
-      headNorm: [Number(footX.toFixed(4)), Number(ny1.toFixed(4))],
-      courtM: [
-        Number(Math.max(0.05, Math.min(COURT_WIDTH_M - 0.05, cxM)).toFixed(2)),
-        Number(cyM.toFixed(2)),
-      ],
-      conf: score,
-      bhPx,
-      torsoLab: sampleTorsoLab(fullCtx, w, h, [nx1, ny1, nx2, ny2]),
-    });
-  }
-
-  // 2) Far-court zoomed detection (opponents behind the net)
-  const midW = Math.max(0.08, netR[0] - netL[0]);
-  const fx0 = Math.max(0, Math.floor((Math.min(farL[0], netL[0]) - 0.05 * midW) * w));
-  const fx1 = Math.min(w, Math.ceil((Math.max(farR[0], netR[0]) + 0.05 * midW) * w));
-  const fy0 = Math.max(0, Math.floor(farFloorNy * h - Math.max(1.65 * hAtNet, 0.1 * h)));
-  const fy1 = Math.min(h, Math.ceil(netFloorNy * h + Math.max(0.28 * hAtNet, 0.02 * h)));
-
   const farDets: RawPersonDet[] = [];
-  const cropW = fx1 - fx0;
-  const cropH = fy1 - fy0;
-  if (cropW >= 48 && cropH >= 48) {
-    const zoom = cropW < 640 ? 2 : 1;
-    const farCanvas = document.createElement("canvas");
-    farCanvas.width = cropW * zoom;
-    farCanvas.height = cropH * zoom;
-    const farCtx = farCanvas.getContext("2d");
-    farCtx?.drawImage(fullCanvas, fx0, fy0, cropW, cropH, 0, 0, farCanvas.width, farCanvas.height);
 
-    const farResult = detector.detect(farCanvas);
-    const farTopTol = Math.max(10 / h, (0.22 * hAtFar) / h);
-    const farBotTol = Math.max(14 / h, (0.25 * hAtNet) / h);
+  try {
+    // 1) Near-court foreground detections (crop tightly around court band so portrait ceiling doesn't dilute detector)
+    const nearY0 = Math.max(0, Math.floor(farFloorNy * h - Math.max(2.6 * hAtNet, 0.22 * h)));
+    const nearCanvas = document.createElement("canvas");
+    nearCanvas.width = w;
+    nearCanvas.height = Math.max(64, h - nearY0);
+    const nearCtx = nearCanvas.getContext("2d");
+    nearCtx?.drawImage(fullCanvas, 0, nearY0, w, h - nearY0, 0, 0, w, nearCanvas.height);
 
-    for (const det of farResult.detections) {
+    const nearResult = withFilteredTfliteConsoleError(() => detector.detect(nearCanvas));
+    const minNearBh = Math.max(26, 0.66 * hAtNet);
+    const minJumpBh = Math.max(36, 0.88 * hAtNet);
+    const nearTopMargin = Math.max(0.015, (0.16 * hAtNet) / h);
+
+    for (const det of nearResult.detections) {
       const bb = det.boundingBox;
       if (!bb) continue;
-      const score = det.categories?.[0]?.score ?? 0.35;
-      const nx1 = clamp01((bb.originX / zoom + fx0) / w);
-      const ny1 = clamp01((bb.originY / zoom + fy0) / h);
-      const nx2 = clamp01(((bb.originX + bb.width) / zoom + fx0) / w);
-      const ny2 = clamp01(((bb.originY + bb.height) / zoom + fy0) / h);
+      const score = det.categories?.[0]?.score ?? 0.4;
+      const nx1 = clamp01(bb.originX / w);
+      const ny1 = clamp01((bb.originY + nearY0) / h);
+      const nx2 = clamp01((bb.originX + bb.width) / w);
+      const ny2 = clamp01((bb.originY + bb.height + nearY0) / h);
       const bhPx = (ny2 - ny1) * h;
+      if (bhPx < minNearBh) continue;
 
       const footX = 0.5 * (nx1 + nx2);
       const footY = ny2;
-      if (footY < farFloorNy - farTopTol || footY > netFloorNy + farBotTol) continue;
-
-      const mapped = projectPoint(H_imgToCourt, footX, footY);
-      if (!mapped) continue;
-      const [mx, my] = mapped;
-      if (mx < -0.45 || mx > COURT_WIDTH_M + 0.45 || my < -0.45 || my > NET_Y_M + 0.35) {
-        continue;
+      if (footY >= netFloorNy - (0.52 * bhPx) / h) {
+        nearFgBoxes.push([nx1, ny1, nx2, ny2]);
       }
 
-      const cyClamped = Math.max(0, Math.min(NET_Y_M, my));
-      const expBh = 1.65 * pinholePpmAtY(fPx, zFarM, cyClamped);
-      const minBh = Math.max(16, 0.40 * expBh);
-      const maxBh = Math.max(minBh + 20, 1.55 * expBh);
-      if (bhPx < minBh || bhPx > maxBh) continue;
-      if (isOccludedByNear([nx1, ny1, nx2, ny2], nearFgBoxes)) continue;
+      const mappedRaw = projectPoint(H_imgToCourt, footX, footY);
+      const isGroundedNear =
+        footY >= netFloorNy - nearTopMargin &&
+        mappedRaw !== null &&
+        mappedRaw[1] >= NET_Y_M - 0.35;
+      const isJumpingNear = bhPx >= minJumpBh && footY >= netFloorNy - (0.48 * bhPx) / h;
+      if (!isGroundedNear && !isJumpingNear) continue;
 
-      const cyM = Math.max(0.2, Math.min(NET_Y_M - 0.2, my));
+      const effFootY = footY < netFloorNy ? Math.min(1, footY + (0.25 * bhPx) / h) : footY;
+      const mapped = projectPoint(H_imgToCourt, footX, effFootY);
+      if (!mapped) continue;
+      const cyM = Math.max(NET_Y_M + 0.25, Math.min(COURT_LENGTH_M - 0.05, mapped[1]));
       const slL = projectPointInFront(H_courtToImg, 0, cyM);
       const slR = projectPointInFront(H_courtToImg, COURT_WIDTH_M, cyM);
-      const rawCx =
-        slL && slR && (slR[0] - slL[0]) * w > 35
+      const cxM =
+        slL && slR && (slR[0] - slL[0]) * w > 40
           ? (COURT_WIDTH_M * (footX - slL[0])) / (slR[0] - slL[0])
-          : mx;
-      const cxM = Math.max(0.15, Math.min(COURT_WIDTH_M - 0.15, rawCx));
+          : mapped[0];
+      if (cxM < -1.2 || cxM > COURT_WIDTH_M + 1.2) continue;
 
-      farDets.push({
+      nearDets.push({
         boxNorm: [nx1, ny1, nx2, ny2],
-        footNorm: [Number(footX.toFixed(4)), Number(footY.toFixed(4))],
+        footNorm: [Number(footX.toFixed(4)), Number(effFootY.toFixed(4))],
         headNorm: [Number(footX.toFixed(4)), Number(ny1.toFixed(4))],
-        courtM: [Number(cxM.toFixed(2)), Number(cyM.toFixed(2))],
+        courtM: [
+          Number(Math.max(0.05, Math.min(COURT_WIDTH_M - 0.05, cxM)).toFixed(2)),
+          Number(cyM.toFixed(2)),
+        ],
         conf: score,
         bhPx,
         torsoLab: sampleTorsoLab(fullCtx, w, h, [nx1, ny1, nx2, ny2]),
       });
     }
+
+    // 2) Far-court zoomed detection (opponents behind the net)
+    const midW = Math.max(0.08, netR[0] - netL[0]);
+    const fx0 = Math.max(0, Math.floor((Math.min(farL[0], netL[0]) - 0.05 * midW) * w));
+    const fx1 = Math.min(w, Math.ceil((Math.max(farR[0], netR[0]) + 0.05 * midW) * w));
+    const fy0 = Math.max(0, Math.floor(farFloorNy * h - Math.max(1.65 * hAtNet, 0.1 * h)));
+    const fy1 = Math.min(h, Math.ceil(netFloorNy * h + Math.max(0.28 * hAtNet, 0.02 * h)));
+
+    const cropW = fx1 - fx0;
+    const cropH = fy1 - fy0;
+    if (cropW >= 48 && cropH >= 48) {
+      const zoom = cropW < 640 ? 2 : 1;
+      const farCanvas = document.createElement("canvas");
+      farCanvas.width = cropW * zoom;
+      farCanvas.height = cropH * zoom;
+      const farCtx = farCanvas.getContext("2d");
+      farCtx?.drawImage(fullCanvas, fx0, fy0, cropW, cropH, 0, 0, farCanvas.width, farCanvas.height);
+
+      const farResult = withFilteredTfliteConsoleError(() => detector.detect(farCanvas));
+      const farTopTol = Math.max(10 / h, (0.22 * hAtFar) / h);
+      const farBotTol = Math.max(14 / h, (0.25 * hAtNet) / h);
+
+      for (const det of farResult.detections) {
+        const bb = det.boundingBox;
+        if (!bb) continue;
+        const score = det.categories?.[0]?.score ?? 0.35;
+        const nx1 = clamp01((bb.originX / zoom + fx0) / w);
+        const ny1 = clamp01((bb.originY / zoom + fy0) / h);
+        const nx2 = clamp01(((bb.originX + bb.width) / zoom + fx0) / w);
+        const ny2 = clamp01(((bb.originY + bb.height) / zoom + fy0) / h);
+        const bhPx = (ny2 - ny1) * h;
+
+        const footX = 0.5 * (nx1 + nx2);
+        const footY = ny2;
+        if (footY < farFloorNy - farTopTol || footY > netFloorNy + farBotTol) continue;
+
+        const mapped = projectPoint(H_imgToCourt, footX, footY);
+        if (!mapped) continue;
+        const [mx, my] = mapped;
+        if (mx < -0.45 || mx > COURT_WIDTH_M + 0.45 || my < -0.45 || my > NET_Y_M + 0.35) {
+          continue;
+        }
+
+        const cyClamped = Math.max(0, Math.min(NET_Y_M, my));
+        const expBh = 1.65 * pinholePpmAtY(fPx, zFarM, cyClamped);
+        const minBh = Math.max(16, 0.40 * expBh);
+        const maxBh = Math.max(minBh + 20, 1.55 * expBh);
+        if (bhPx < minBh || bhPx > maxBh) continue;
+        if (isOccludedByNear([nx1, ny1, nx2, ny2], nearFgBoxes)) continue;
+
+        const cyM = Math.max(0.2, Math.min(NET_Y_M - 0.2, my));
+        const slL = projectPointInFront(H_courtToImg, 0, cyM);
+        const slR = projectPointInFront(H_courtToImg, COURT_WIDTH_M, cyM);
+        const rawCx =
+          slL && slR && (slR[0] - slL[0]) * w > 35
+            ? (COURT_WIDTH_M * (footX - slL[0])) / (slR[0] - slL[0])
+            : mx;
+        const cxM = Math.max(0.15, Math.min(COURT_WIDTH_M - 0.15, rawCx));
+
+        farDets.push({
+          boxNorm: [nx1, ny1, nx2, ny2],
+          footNorm: [Number(footX.toFixed(4)), Number(footY.toFixed(4))],
+          headNorm: [Number(footX.toFixed(4)), Number(ny1.toFixed(4))],
+          courtM: [Number(cxM.toFixed(2)), Number(cyM.toFixed(2))],
+          conf: score,
+          bhPx,
+          torsoLab: sampleTorsoLab(fullCtx, w, h, [nx1, ny1, nx2, ny2]),
+        });
+      }
+    }
+  } catch {
+    return {
+      anchors: slots.map((lbl) =>
+        buildFallbackSlot(lbl, matchFormat, H_courtToImg, fPx, zFarM, h)
+      ),
+      detectedCount: 0,
+      usedModel: false,
+      warning:
+        "Auto-player detection failed on this frame. You can drag the P1–P4 badges onto the players or select your slot below.",
+    };
   }
 
   const pickDistinct = (cands: RawPersonDet[], count: number): RawPersonDet[] => {
