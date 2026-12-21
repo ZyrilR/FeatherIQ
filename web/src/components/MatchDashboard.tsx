@@ -63,6 +63,58 @@ const ANALYSIS_MILESTONES = [
   { label: "Coaching & Save", minPct: 86 },
 ] as const;
 
+function formatMatchErrorMessage(raw?: string): { title: string; message: string; isTechnical: boolean } {
+  const text = (raw || "").trim();
+  const lower = text.toLowerCase();
+
+  if (!text) {
+    return {
+      title: "Analysis Failed",
+      message: "Something went wrong while analyzing this clip. Please try uploading again.",
+      isTechnical: false,
+    };
+  }
+  if (
+    lower.includes("requests per day") ||
+    lower.includes("daily quota") ||
+    lower.includes("per day on free tier") ||
+    lower.includes("resource_exhausted") ||
+    lower.includes("429")
+  ) {
+    return {
+      title: "AI Limit Reached",
+      message: "The AI analysis service has temporarily reached its request limit. Please try again later.",
+      isTechnical: true,
+    };
+  }
+  if (
+    lower.includes("503") ||
+    lower.includes("service_unavailable") ||
+    lower.includes("high demand") ||
+    lower.includes("overloaded") ||
+    lower.includes("unavailable") ||
+    lower.includes("all gemini")
+  ) {
+    return {
+      title: "AI Service Temporarily Busy",
+      message: "We tried multiple times, but the AI analysis service is currently overloaded. Please try again in a few minutes.",
+      isTechnical: true,
+    };
+  }
+  if (lower.includes("timed out") || lower.includes("timeout") || lower.includes("deadline_exceeded")) {
+    return {
+      title: "Analysis Timed Out",
+      message: "The AI service took too long to respond after multiple attempts. Please try again later.",
+      isTechnical: true,
+    };
+  }
+  return {
+    title: "Analysis Failed",
+    message: text,
+    isTechnical: false,
+  };
+}
+
 export default function MatchDashboard({
   matchId,
   onDeleted,
@@ -283,12 +335,21 @@ export default function MatchDashboard({
   }
 
   if (match.status === "failed") {
+    const errInfo = formatMatchErrorMessage(match.error_message);
     return (
       <div className="rounded-2xl border border-rose-500/40 bg-rose-950/20 p-6 text-rose-200">
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div>
-            <h3 className="font-semibold">Analysis Failed — {match.title}</h3>
-            <p className="mt-1 text-sm text-rose-300">{match.error_message || "Unknown error."}</p>
+            <h3 className="font-semibold">{errInfo.title} — {match.title}</h3>
+            <p className="mt-1 text-sm text-rose-300">{errInfo.message}</p>
+            {errInfo.isTechnical && match.error_message && (
+              <details className="mt-2 text-xs text-rose-300/70">
+                <summary className="cursor-pointer select-none hover:text-rose-200">
+                  Technical details
+                </summary>
+                <p className="mt-1 break-words font-mono text-[11px]">{match.error_message}</p>
+              </details>
+            )}
           </div>
           {renderDeleteControl()}
         </div>
