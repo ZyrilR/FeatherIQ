@@ -580,6 +580,7 @@ def _call_gemini_with_retries(
     video_fps: float,
     label: str = "shot classifier",
     exhausted_models: Optional[set[str]] = None,
+    timeout_sec: float = 60.0,
 ) -> Tuple[Dict, str]:
     backoffs = (2.0, 5.0)
     last_exc: Optional[Exception] = None
@@ -614,6 +615,7 @@ def _call_gemini_with_retries(
                         "mime_type": "application/json",
                         "schema": schema,
                     },
+                    timeout=float(timeout_sec),
                 )
                 parsed = _parse_json_response(interaction.output_text or "")
                 return parsed, model_name
@@ -852,6 +854,7 @@ Return ONLY valid JSON matching the required schema."""
             video_fps=video_fps,
             label="shot classifier",
             exhausted_models=exhausted_models,
+            timeout_sec=timeout_sec,
         )
         parsed["_model_used"] = model_used
 
@@ -892,6 +895,7 @@ Return ONLY hits that truly occurred INSIDE the listed `[start_sec, end_sec]` wi
                     video_fps=6.5,
                     label="Pass 2 gap recovery",
                     exhausted_models=exhausted_models,
+                    timeout_sec=timeout_sec,
                 )
                 missed = p2_parsed.get("missed_shots") if isinstance(p2_parsed.get("missed_shots"), list) else []
                 added = 0
