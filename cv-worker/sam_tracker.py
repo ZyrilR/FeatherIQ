@@ -41,8 +41,14 @@ def _resolve_weights_path(model_name: str) -> str:
     p = Path(model_name)
     if p.is_absolute() or p.parent != Path("."):
         return str(p)
+    in_weights = WEIGHTS_DIR / p.name
+    if in_weights.exists():
+        return str(in_weights)
+    in_root = Path(__file__).resolve().parent / p.name
+    if in_root.exists():
+        return str(in_root)
     WEIGHTS_DIR.mkdir(parents=True, exist_ok=True)
-    return str(WEIGHTS_DIR / p.name)
+    return str(in_weights)
 
 
 DEFAULT_SLOT_COURT_POS: Dict[str, Dict[str, Tuple[float, float]]] = {
@@ -1319,15 +1325,37 @@ def _interpolate_and_smooth_tracks(
             dtype=np.float64,
         )
 
-        # Despike + light smoothing for tight video foot rings and head pills
+        # Extract keyframe bboxes (fall back to tight box from foot/head/mask_h if omitted)
+        bx1 = np.empty(len(slot_frames), dtype=np.float64)
+        by1 = np.empty(len(slot_frames), dtype=np.float64)
+        bx2 = np.empty(len(slot_frames), dtype=np.float64)
+        by2 = np.empty(len(slot_frames), dtype=np.float64)
+        for i, f in enumerate(slot_frames):
+            bb = observations[f][slot].get("bbox")
+            if isinstance(bb, (list, tuple)) and len(bb) == 4:
+                bx1[i], by1[i], bx2[i], by2[i] = float(bb[0]), float(bb[1]), float(bb[2]), float(bb[3])
+            else:
+                half_w = max(8.0, 0.19 * mh[i])
+                bx1[i] = fx[i] - half_w
+                bx2[i] = fx[i] + half_w
+                by1[i] = hy[i]
+                by2[i] = max(hy[i] + 8.0, fy[i])
+
+        # Despike + light smoothing for tight video foot rings, head pills, and bboxes
         med_my = float(np.median(my)) if len(my) > 0 else NET_Y_M
         max_px_speed = (MAX_HUMAN_SPEED_MPS + 1.8) * _pinhole_ppm_at_y(f_px_val, z_far_val, med_my)
         fx_d, fy_d = _despike_pixel_keyframes(kf, fx, fy, fps, max_px_speed)
         hx_d, hy_d = _despike_pixel_keyframes(kf, hx, hy, fps, max_px_speed)
+        bx1_d, by1_d = _despike_pixel_keyframes(kf, bx1, by1, fps, max_px_speed)
+        bx2_d, by2_d = _despike_pixel_keyframes(kf, bx2, by2, fps, max_px_speed)
         fx_s = _smooth_series(np.interp(all_f, kf, fx_d), fps, window_sec=0.16)
         fy_s = _smooth_series(np.interp(all_f, kf, fy_d), fps, window_sec=0.16)
         hx_s = _smooth_series(np.interp(all_f, kf, hx_d), fps, window_sec=0.16)
         hy_s = _smooth_series(np.interp(all_f, kf, hy_d), fps, window_sec=0.16)
+        bx1_s = _smooth_series(np.interp(all_f, kf, bx1_d), fps, window_sec=0.16)
+        by1_s = _smooth_series(np.interp(all_f, kf, by1_d), fps, window_sec=0.16)
+        bx2_s = _smooth_series(np.interp(all_f, kf, bx2_d), fps, window_sec=0.16)
+        by2_s = _smooth_series(np.interp(all_f, kf, by2_d), fps, window_sec=0.16)
 
         # Dedicated kinematic court-map filter for minimap & physics speed coordinates
         exp_side = _expected_side_for_slot(slot, match_format)
@@ -1348,6 +1376,7 @@ def _interpolate_and_smooth_tracks(
         obs_arr = np.array(slot_frames, dtype=np.int64)
         insert_pos = np.searchsorted(obs_arr, np.arange(total_frames, dtype=np.int64))
         obs_count = 0
+        fps_safe = max(1.0, float(fps))
         for f in range(total_frames):
             dist = total_frames
             pos = int(insert_pos[f])
@@ -1358,15 +1387,578 @@ def _interpolate_and_smooth_tracks(
             is_obs = dist <= obs_window
             if is_obs:
                 obs_count += 1
+            dist_sec = float(dist) / fps_safe
+            if dist_sec <= 0.35:
+                alpha_val = 1.0
+            else:
+                alpha_val = max(0.45, 1.0 - ((dist_sec - 0.35) / 0.25) * 0.55)
+            x1_v = float(bx1_s[f])
+            y1_v = float(by1_s[f])
+            x2_v = max(x1_v + 4.0, float(bx2_s[f]))
+            y2_v = max(y1_v + 8.0, float(by2_s[f]))
             frame_players[f][slot] = {
                 "foot_px": (float(fx_s[f]), float(fy_s[f])),
                 "head_px": (float(hx_s[f]), float(hy_s[f])),
                 "court_m": (float(mx_s[f]), float(my_s[f])),
+                "bbox": (x1_v, y1_v, x2_v, y2_v),
                 "observed": bool(is_obs),
+                "obs_alpha": round(float(alpha_val), 3),
             }
         observed_pct[slot] = round(100.0 * obs_count / max(1, total_frames), 1)
 
     return frame_players, players_tracked, observed_pct
+
+
+def reproject_tracks_with_homographies(
+    frame_players: List[Dict[str, Dict]],
+    H_list: List[np.ndarray],
+    H_inv_ref: np.ndarray,
+    fps: float,
+    match_format: str = "doubles",
+    orig_w: int = 1080,
+) -> List[Dict[str, Dict]]:
+    """
+    Re-project each tracked player's pixel foot positions through per-frame stabilized
+    homographies H_list[f] and re-run the kinematic court-map filter.
+    """
+    total_frames = len(frame_players)
+    if total_frames == 0 or not H_list:
+        return frame_players
+
+    f_px, z_far_m = _calibrate_pinhole(H_inv_ref, orig_w)
+    slots = sorted({lbl for pdata in frame_players for lbl in pdata.keys()})
+
+    for slot in slots:
+        slot_frames = [f for f in range(total_frames) if slot in frame_players[f]]
+        if not slot_frames:
+            continue
+        kf = np.array(slot_frames, dtype=np.float64)
+        mx_arr = np.empty(len(slot_frames), dtype=np.float64)
+        my_arr = np.empty(len(slot_frames), dtype=np.float64)
+        fy_arr = np.empty(len(slot_frames), dtype=np.float64)
+        hy_arr = np.empty(len(slot_frames), dtype=np.float64)
+        mh_arr = np.empty(len(slot_frames), dtype=np.float64)
+
+        for i, f in enumerate(slot_frames):
+            d = frame_players[f][slot]
+            fx, fy = float(d["foot_px"][0]), float(d["foot_px"][1])
+            hx, hy = float(d["head_px"][0]), float(d["head_px"][1])
+            H_f = H_list[min(f, len(H_list) - 1)]
+            pt = _project_to_court_safe(H_f, fx, fy)
+            if pt is None:
+                pt = (float(d["court_m"][0]), float(d["court_m"][1]))
+            mx_arr[i] = max(-1.0, min(7.1, float(pt[0])))
+            my_arr[i] = max(-0.5, min(14.5, float(pt[1])))
+            fy_arr[i] = fy
+            hy_arr[i] = hy
+            if "bbox" in d and len(d["bbox"]) == 4:
+                mh_arr[i] = max(10.0, float(d["bbox"][3]) - float(d["bbox"][1]))
+            else:
+                mh_arr[i] = max(10.0, fy - hy)
+
+        exp_side = _expected_side_for_slot(slot, match_format)
+        mx_s, my_s = _filter_court_map_track(
+            kf=kf,
+            mx_kf=mx_arr,
+            my_kf=my_arr,
+            foot_y_kf=fy_arr,
+            head_y_kf=hy_arr,
+            mask_h_kf=mh_arr,
+            total_frames=total_frames,
+            fps=fps,
+            expected_side=exp_side,
+            f_px=f_px,
+            z_far_m=z_far_m,
+        )
+        for f in slot_frames:
+            frame_players[f][slot]["court_m"] = (float(mx_s[f]), float(my_s[f]))
+
+    return frame_players
+
+
+def _derive_player_bbox_from_obs(d: Dict, orig_w: int, orig_h: int) -> Tuple[float, float, float, float]:
+    bb = d.get("bbox")
+    if isinstance(bb, (list, tuple)) and len(bb) == 4:
+        return (
+            max(0.0, min(float(orig_w - 2), float(bb[0]))),
+            max(0.0, min(float(orig_h - 2), float(bb[1]))),
+            max(2.0, min(float(orig_w - 1), float(bb[2]))),
+            max(2.0, min(float(orig_h - 1), float(bb[3]))),
+        )
+    fx, fy = float(d["foot_px"][0]), float(d["foot_px"][1])
+    hy = float(d.get("head_px", (fx, fy - 120.0))[1])
+    mh = max(32.0, fy - hy)
+    hw = 0.22 * mh
+    return (
+        max(0.0, fx - hw),
+        max(0.0, hy),
+        min(float(orig_w - 1), fx + hw),
+        min(float(orig_h - 1), fy),
+    )
+
+
+def _select_pose_sample_frames(
+    video_path: Path,
+    frame_players: List[Dict[str, Dict]],
+    fps: float,
+    total_frames: int,
+    audio_peaks: Optional[List[Dict]],
+    device: str,
+) -> Tuple[List[int], float, Dict[str, Dict[int, float]]]:
+    """
+    Pick frames for pose inference.
+    - CUDA (<= 60s): uniform 15 Hz.
+    - CPU (or > 60s): cheap sequential 10 Hz upper-body ROI diff burst scan,
+      unioned with +-0.45s windows around all raw audio peaks.
+    """
+    fps_safe = max(1.0, float(fps))
+    duration_sec = float(total_frames) / fps_safe
+    motion_energy: Dict[str, Dict[int, float]] = {}
+
+    if total_frames <= 0:
+        return [], 10.0, motion_energy
+
+    if device == "cuda" and duration_sec <= 60.0:
+        target_hz = 15.0
+        step = max(1, int(round(fps_safe / target_hz)))
+        return list(range(0, total_frames, step)), fps_safe / float(step), motion_energy
+
+    target_hz = 15.0 if device == "cuda" else 10.0
+    step = max(1, int(round(fps_safe / target_hz)))
+    eff_hz = fps_safe / float(step)
+    scan_frames = list(range(0, total_frames, step))
+
+    # Sequential cheap upper-body frame-diff scan to discover quiet visual swings/lunges
+    cap = cv2.VideoCapture(str(video_path))
+    prev_patches: Dict[str, np.ndarray] = {}
+    raw_motion: Dict[str, List[Tuple[int, float]]] = {}
+    if cap.isOpened():
+        orig_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+        orig_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+        f_idx = 0
+        try:
+            while f_idx < total_frames:
+                ok, frame = cap.read()
+                if not ok or frame is None:
+                    break
+                if f_idx % step == 0:
+                    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+                    pdata = frame_players[f_idx] if f_idx < len(frame_players) else {}
+                    for slot, d in pdata.items():
+                        x1, y1, x2, y2 = _derive_player_bbox_from_obs(d, orig_w, orig_h)
+                        bh = max(8.0, y2 - y1)
+                        # Upper 72% captures racket arm, torso, and lunge
+                        ix0 = max(0, min(orig_w - 1, int(round(x1))))
+                        ix1 = max(ix0 + 1, min(orig_w, int(round(x2))))
+                        iy0 = max(0, min(orig_h - 1, int(round(y1))))
+                        iy1 = max(iy0 + 1, min(orig_h, int(round(y1 + 0.72 * bh))))
+                        crop = gray[iy0:iy1, ix0:ix1]
+                        if crop.size == 0:
+                            continue
+                        patch = cv2.resize(crop, (32, 32), interpolation=cv2.INTER_AREA).astype(np.float32)
+                        prev = prev_patches.get(slot)
+                        if prev is not None:
+                            diff = float(np.mean(np.abs(patch - prev)))
+                        else:
+                            diff = 0.0
+                        prev_patches[slot] = patch
+                        raw_motion.setdefault(slot, []).append((f_idx, diff))
+                f_idx += 1
+        finally:
+            cap.release()
+
+    burst_times: List[float] = []
+    for slot, seq in raw_motion.items():
+        if not seq:
+            continue
+        vals = np.array([v for _, v in seq], dtype=np.float64)
+        med = float(np.median(vals))
+        scale_den = max(6.0, med)
+        slot_map: Dict[int, float] = {}
+        for f_i, v in seq:
+            slot_map[f_i] = v / scale_den
+        motion_energy[slot] = slot_map
+
+        thresh = max(1.8 * med, 6.0)
+        last_burst_k = -10
+        for k in range(1, len(seq) - 1):
+            v = vals[k]
+            if v >= thresh and v >= vals[k - 1] and v >= vals[k + 1] and (k - last_burst_k) >= 3:
+                burst_times.append(float(seq[k][0]) / fps_safe)
+                last_burst_k = k
+
+    center_times: List[float] = [float(p["t_sec"]) for p in (audio_peaks or []) if "t_sec" in p]
+    center_times.extend(burst_times)
+
+    if not center_times:
+        # Uniform fallback if no audio peaks and no strong diff bursts were found
+        if len(scan_frames) > 220:
+            idx_pick = np.linspace(0, len(scan_frames) - 1, 220, dtype=int)
+            return [scan_frames[int(i)] for i in idx_pick], eff_hz, motion_energy
+        return scan_frames, eff_hz, motion_energy
+
+    selected_set: set[int] = set()
+    half_win_f = int(round(0.45 * fps_safe))
+    for t_c in center_times:
+        f_c = int(round(t_c * fps_safe))
+        f_lo = max(0, ((f_c - half_win_f) // step) * step)
+        f_hi = min(total_frames - 1, f_c + half_win_f)
+        for f_s in range(f_lo, f_hi + 1, step):
+            selected_set.add(f_s)
+
+    selected = sorted(selected_set)
+    # Keep CPU wall-time bounded while preserving frames nearest audio peaks & bursts
+    max_frames = 450 if device == "cpu" else 900
+    if len(selected) > max_frames:
+        scored = [
+            (min(abs(float(f) / fps_safe - t_c) for t_c in center_times), f)
+            for f in selected
+        ]
+        scored.sort(key=lambda item: item[0])
+        selected = sorted(f for _, f in scored[:max_frames])
+
+    return selected, eff_hz, motion_energy
+
+
+def extract_player_swing_kinematics(
+    video_path: Path,
+    frame_players: List[Dict[str, Dict]],
+    fps: float,
+    total_frames: int,
+    audio_peaks: Optional[List[Dict]] = None,
+    device: Optional[str] = None,
+    pose_model_path: Optional[str] = None,
+) -> Dict:
+    """
+    Run Ultralytics pose (yolo11m-pose.pt on CUDA / yolo11n-pose.pt on CPU) on padded
+    P1-P4 bounding boxes to measure scale-normalized wrist/arm swing acceleration,
+    arm extension deltas, lunge impulses, contact posture, and active wrist pixels.
+    """
+    fps_safe = max(1.0, float(fps))
+    empty_res: Dict = {"fps": fps_safe, "sampled_hz": 0.0, "players": {}}
+    if not frame_players or total_frames <= 0:
+        return empty_res
+
+    dev = device or ("cuda" if torch.cuda.is_available() else "cpu")
+    model_name = pose_model_path or ("yolo11m-pose.pt" if dev == "cuda" else "yolo11n-pose.pt")
+    resolved_weights = _resolve_weights_path(model_name)
+
+    try:
+        pose_model = YOLO(resolved_weights)
+    except Exception as exc:
+        print(f"[FeatherIQ] Warning: could not load pose model {resolved_weights} ({exc}); skipping pose kinematics.")
+        return empty_res
+
+    sample_frames, eff_hz, motion_energy = _select_pose_sample_frames(
+        video_path=video_path,
+        frame_players=frame_players,
+        fps=fps_safe,
+        total_frames=total_frames,
+        audio_peaks=audio_peaks,
+        device=dev,
+    )
+    if not sample_frames:
+        return empty_res
+
+    print(
+        f"[FeatherIQ] Pose swing kinematics: model={Path(resolved_weights).name}, "
+        f"device={dev}, frames={len(sample_frames)} @ ~{eff_hz:.1f} Hz",
+        flush=True,
+    )
+
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        return empty_res
+
+    orig_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+    orig_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+    sample_set = set(sample_frames)
+    batch_size = 32 if dev == "cuda" else 16
+
+    crop_imgs: List[np.ndarray] = []
+    crop_meta: List[Tuple[int, str, int, int, float]] = []
+    raw_kps: Dict[str, List[Dict]] = {}
+
+    def _flush_batch() -> None:
+        if not crop_imgs:
+            return
+        try:
+            results = pose_model.predict(
+                crop_imgs,
+                imgsz=256,
+                conf=0.20,
+                verbose=False,
+                device=dev,
+            )
+        except Exception as exc:
+            print(f"[FeatherIQ] Warning: pose batch failed ({exc}); skipping batch.")
+            crop_imgs.clear()
+            crop_meta.clear()
+            return
+
+        for res, (f_i, slot, ox, oy, h_box) in zip(results, crop_meta):
+            kp_data = None
+            if res.keypoints is not None and res.keypoints.xy is not None and len(res.keypoints.xy) > 0:
+                xy_all = res.keypoints.xy.cpu().numpy()
+                if res.keypoints.conf is not None:
+                    cf_all = res.keypoints.conf.cpu().numpy()
+                else:
+                    cf_all = np.ones(xy_all.shape[:2], dtype=np.float32)
+
+                ch_c, cw_c = res.orig_shape if hasattr(res, "orig_shape") else (256, 256)
+                cx_ref, cy_ref = 0.5 * float(cw_c), 0.5 * float(ch_c)
+                best_p = -1
+                best_d = float("inf")
+                for p_i in range(len(xy_all)):
+                    valid = cf_all[p_i] >= 0.20
+                    if int(np.count_nonzero(valid)) < 3:
+                        continue
+                    pts = xy_all[p_i][valid]
+                    d_c = math.hypot(float(pts[:, 0].mean()) - cx_ref, float(pts[:, 1].mean()) - cy_ref)
+                    if d_c < best_d:
+                        best_d = d_c
+                        best_p = p_i
+                if best_p >= 0:
+                    pts_xy = xy_all[best_p].copy()
+                    pts_xy[:, 0] += float(ox)
+                    pts_xy[:, 1] += float(oy)
+                    kp_data = (pts_xy, cf_all[best_p].copy())
+
+            m_en = float(motion_energy.get(slot, {}).get(f_i, 0.0))
+            raw_kps.setdefault(slot, []).append(
+                {
+                    "frame": int(f_i),
+                    "t_sec": float(f_i) / fps_safe,
+                    "h_box": float(h_box),
+                    "kp": kp_data,
+                    "motion_norm": m_en,
+                }
+            )
+        crop_imgs.clear()
+        crop_meta.clear()
+
+    max_sample_f = sample_frames[-1]
+    try:
+        f_idx = 0
+        while f_idx <= max_sample_f:
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                break
+            if f_idx in sample_set:
+                pdata = frame_players[f_idx] if f_idx < len(frame_players) else {}
+                for slot in sorted(pdata.keys()):
+                    x1, y1, x2, y2 = _derive_player_bbox_from_obs(pdata[slot], orig_w, orig_h)
+                    bw = max(12.0, x2 - x1)
+                    bh = max(24.0, y2 - y1)
+                    cx0 = max(0, int(round(x1 - 0.35 * bw)))
+                    cx1 = min(orig_w, int(round(x2 + 0.35 * bw)))
+                    cy0 = max(0, int(round(y1 - 0.25 * bh)))
+                    cy1 = min(orig_h, int(round(y2 + 0.15 * bh)))
+                    if (cx1 - cx0) < 12 or (cy1 - cy0) < 16:
+                        continue
+                    crop = frame[cy0:cy1, cx0:cx1]
+                    crop_imgs.append(crop.copy())
+                    crop_meta.append((f_idx, slot, cx0, cy0, bh))
+                    if len(crop_imgs) >= batch_size:
+                        _flush_batch()
+            f_idx += 1
+        _flush_batch()
+    finally:
+        cap.release()
+
+    def _kp_pt(kp_tuple, idx: int, min_conf: float = 0.25) -> Optional[Tuple[float, float]]:
+        if kp_tuple is None:
+            return None
+        xy, cf = kp_tuple
+        if idx >= len(xy) or float(cf[idx]) < min_conf:
+            return None
+        x, y = float(xy[idx, 0]), float(xy[idx, 1])
+        if not (math.isfinite(x) and math.isfinite(y)):
+            return None
+        return (x, y)
+
+    players_out: Dict[str, List[Dict]] = {}
+    for slot, seq in raw_kps.items():
+        seq.sort(key=lambda item: item["frame"])
+        n = len(seq)
+        out_list: List[Dict] = []
+        prev_wrist_speed = 0.0
+        prev_arm_ext: Optional[float] = None
+        prev_hip_center: Optional[Tuple[float, float]] = None
+        prev_sh_center: Optional[Tuple[float, float]] = None
+        prev_wrists: Tuple[Optional[Tuple[float, float]], Optional[Tuple[float, float]]] = (None, None)
+        prev_t: Optional[float] = None
+
+        for i in range(n):
+            item = seq[i]
+            t_cur = float(item["t_sec"])
+            h_box = max(24.0, float(item["h_box"]))
+            kp = item["kp"]
+            m_norm = float(item["motion_norm"])
+
+            lw = _kp_pt(kp, 9, 0.25)
+            rw = _kp_pt(kp, 10, 0.25)
+            ls = _kp_pt(kp, 5, 0.22)
+            rs = _kp_pt(kp, 6, 0.22)
+            lh = _kp_pt(kp, 11, 0.22)
+            rh = _kp_pt(kp, 12, 0.22)
+            nose = _kp_pt(kp, 0, 0.22)
+
+            # Max shoulder-to-wrist reach normalized by bbox height
+            exts: List[float] = []
+            if ls is not None and lw is not None:
+                exts.append(math.hypot(lw[0] - ls[0], lw[1] - ls[1]) / h_box)
+            if rs is not None and rw is not None:
+                exts.append(math.hypot(rw[0] - rs[0], rw[1] - rs[1]) / h_box)
+            cur_arm_ext = max(exts) if exts else None
+
+            hip_pts = [p for p in (lh, rh) if p is not None]
+            cur_hip = (
+                (sum(p[0] for p in hip_pts) / len(hip_pts), sum(p[1] for p in hip_pts) / len(hip_pts))
+                if hip_pts
+                else None
+            )
+            sh_pts = [p for p in (ls, rs) if p is not None]
+            cur_sh = (
+                (sum(p[0] for p in sh_pts) / len(sh_pts), sum(p[1] for p in sh_pts) / len(sh_pts))
+                if sh_pts
+                else None
+            )
+
+            wrist_speed = 0.0
+            wrist_accel = 0.0
+            arm_ext_delta = 0.0
+            lunge_impulse = 0.0
+            active_wrist: Optional[Tuple[float, float]] = None
+
+            if prev_t is not None and 1e-3 < (t_cur - prev_t) <= 0.28:
+                dt = t_cur - prev_t
+                w_speeds: List[Tuple[float, Tuple[float, float]]] = []
+                if lw is not None and prev_wrists[0] is not None:
+                    sp_l = math.hypot(lw[0] - prev_wrists[0][0], lw[1] - prev_wrists[0][1]) / (h_box * dt)
+                    w_speeds.append((min(20.0, sp_l), lw))
+                if rw is not None and prev_wrists[1] is not None:
+                    sp_r = math.hypot(rw[0] - prev_wrists[1][0], rw[1] - prev_wrists[1][1]) / (h_box * dt)
+                    w_speeds.append((min(20.0, sp_r), rw))
+                if w_speeds:
+                    w_speeds.sort(key=lambda x: x[0], reverse=True)
+                    wrist_speed, active_wrist = w_speeds[0]
+                    wrist_accel = min(60.0, abs(wrist_speed - prev_wrist_speed) / dt)
+                if cur_arm_ext is not None and prev_arm_ext is not None:
+                    arm_ext_delta = min(10.0, abs(cur_arm_ext - prev_arm_ext) / dt)
+
+                l_vals: List[float] = []
+                if cur_hip is not None and prev_hip_center is not None:
+                    d_hip = math.hypot(cur_hip[0] - prev_hip_center[0], cur_hip[1] - prev_hip_center[1]) / (h_box * dt)
+                    drop_hip = max(0.0, cur_hip[1] - prev_hip_center[1]) / (h_box * dt)
+                    l_vals.append(min(10.0, d_hip + 0.6 * drop_hip))
+                if cur_sh is not None and prev_sh_center is not None:
+                    d_sh = math.hypot(cur_sh[0] - prev_sh_center[0], cur_sh[1] - prev_sh_center[1]) / (h_box * dt)
+                    l_vals.append(min(10.0, d_sh))
+                if l_vals:
+                    lunge_impulse = max(l_vals)
+            else:
+                if rw is not None:
+                    active_wrist = rw
+                elif lw is not None:
+                    active_wrist = lw
+
+            if active_wrist is None:
+                active_wrist = rw if rw is not None else lw
+
+            # Composite normalized swing score (with small ROI-motion fallback if wrists are occluded)
+            wrist_visible = (lw is not None) or (rw is not None)
+            swing_score = (
+                0.40 * (wrist_accel / 12.0)
+                + 0.30 * (wrist_speed / 2.2)
+                + 0.15 * (arm_ext_delta / 1.4)
+                + 0.15 * (lunge_impulse / 1.5)
+            )
+            if not wrist_visible:
+                swing_score += 0.15 * min(4.0, m_norm)
+            else:
+                swing_score += 0.05 * min(3.0, m_norm)
+
+            # Classify contact posture from active wrist vs shoulders/hips
+            pose_posture = "mid"
+            if active_wrist is not None:
+                wy = active_wrist[1]
+                sh_y_vals = [p[1] for p in (ls, rs) if p is not None]
+                hip_y_vals = [p[1] for p in (lh, rh) if p is not None]
+                if (sh_y_vals and wy < min(sh_y_vals) - 0.05 * h_box) or (nose is not None and wy < nose[1]):
+                    pose_posture = "overhead"
+                elif hip_y_vals and wy > max(hip_y_vals) - 0.05 * h_box:
+                    pose_posture = "underhand"
+
+            out_list.append(
+                {
+                    "frame": int(item["frame"]),
+                    "t_sec": round(t_cur, 4),
+                    "swing_score": round(float(swing_score), 3),
+                    "wrist_speed": round(float(wrist_speed), 3),
+                    "wrist_accel": round(float(wrist_accel), 3),
+                    "lunge_impulse": round(float(lunge_impulse), 3),
+                    "pose_posture": pose_posture,
+                    "wrist_px": (round(active_wrist[0], 1), round(active_wrist[1], 1)) if active_wrist is not None else None,
+                }
+            )
+
+            prev_wrist_speed = wrist_speed
+            prev_arm_ext = cur_arm_ext
+            prev_hip_center = cur_hip
+            prev_sh_center = cur_sh
+            prev_wrists = (lw, rw)
+            prev_t = t_cur
+
+        players_out[slot] = out_list
+
+    return {
+        "fps": fps_safe,
+        "sampled_hz": round(eff_hz, 2),
+        "players": players_out,
+    }
+
+
+def query_swing_activity(
+    swing_kinematics: Optional[Dict],
+    t_sec: float,
+    half_win_before: float = 0.18,
+    half_win_after: float = 0.14,
+) -> Dict[str, Dict]:
+    """Return peak swing activity per player inside [t_sec - half_win_before, t_sec + half_win_after]."""
+    out: Dict[str, Dict] = {}
+    if not isinstance(swing_kinematics, dict):
+        return out
+    players_map = swing_kinematics.get("players")
+    if not isinstance(players_map, dict):
+        return out
+    t_lo = float(t_sec) - float(half_win_before)
+    t_hi = float(t_sec) + float(half_win_after)
+
+    for slot, samples in players_map.items():
+        if not samples:
+            continue
+        best: Optional[Dict] = None
+        for s in samples:
+            ts = float(s.get("t_sec", -99.0))
+            if t_lo <= ts <= t_hi:
+                if best is None or float(s.get("swing_score", 0.0)) > float(best.get("swing_score", 0.0)):
+                    best = s
+        if best is not None:
+            out[slot] = {
+                "swing_score": float(best.get("swing_score", 0.0)),
+                "pose_posture": str(best.get("pose_posture", "mid")),
+                "wrist_px": best.get("wrist_px"),
+                "t_peak": float(best.get("t_sec", t_sec)),
+            }
+        else:
+            out[slot] = {
+                "swing_score": 0.0,
+                "pose_posture": "mid",
+                "wrist_px": None,
+                "t_peak": float(t_sec),
+            }
+    return out
 
 
 def _run_bidirectional_sam2(
