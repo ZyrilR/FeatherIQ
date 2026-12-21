@@ -35,9 +35,16 @@ from gemini_shots import (
     analyze_shots_with_gemini,
     build_shots_and_speeds,
     detect_audio_impact_peaks,
+    gate_and_augment_candidates_with_pose,
+    prepare_shot_candidates,
     render_labeled_preview_video,
 )
-from sam_tracker import track_players_sam2
+from sam_tracker import (
+    extract_player_swing_kinematics,
+    reproject_tracks_with_homographies,
+    track_players_sam2,
+)
+from shuttle_window import track_shuttle_post_hit_windows
 
 COURT_WIDTH_M = 6.1
 COURT_LENGTH_M = 13.4
@@ -612,6 +619,470 @@ def _draw_dashed_line(
         pos += dash_px + gap_px
 
 
+def estimate_camera_homographies(
+    video_path: Path,
+    H_ref: np.ndarray,
+    H_inv_ref: np.ndarray,
+    frame_players: List[Dict[str, Dict]],
+    orig_w: int,
+    orig_h: int,
+    ref_frame_idx: int = 0,
+    static_thresh_px: float = 1.0,
+) -> Tuple[List[np.ndarray], List[np.ndarray], Dict]:
+    """
+    Lightweight per-frame background stabilization compensating for camera shake / micro-pan:
+      - Masks out P1-P4 padded SAM boxes
+      - Tracks static court/background Shi-Tomasi corners bidirectionally from ref_frame_idx
+        via forward-backward calcOpticalFlowPyrLK
+      - Fast static-frame bypass (H_t = H_ref) whenever median pixel shift < static_thresh_px
+      - RANSAC homography fit (with similarity/affine partial fallback) & periodic corner refresh
+    """
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        n = max(1, len(frame_players))
+        return (
+            [H_ref.copy() for _ in range(n)],
+            [H_inv_ref.copy() for _ in range(n)],
+            {"camera_stabilized": False, "moved_frames_pct": 0.0, "median_shift_px": 0.0, "max_shift_px": 0.0},
+        )
+
+    grays: List[np.ndarray] = []
+    scale = min(1.0, 640.0 / float(max(1, max(orig_w, orig_h))))
+    sw = max(2, int(round(orig_w * scale)))
+    sh = max(2, int(round(orig_h * scale)))
+    try:
+        while True:
+            ok, fr = cap.read()
+            if not ok or fr is None:
+                break
+            g = cv2.cvtColor(fr, cv2.COLOR_BGR2GRAY)
+            if scale < 0.999:
+                g = cv2.resize(g, (sw, sh), interpolation=cv2.INTER_AREA)
+            grays.append(g)
+    finally:
+        cap.release()
+
+    total = len(grays)
+    if total == 0:
+        return [], [], {"camera_stabilized": False, "moved_frames_pct": 0.0, "median_shift_px": 0.0, "max_shift_px": 0.0}
+
+    ref_idx = max(0, min(total - 1, int(ref_frame_idx)))
+    inv_scale = 1.0 / max(1e-6, scale)
+    lk_params = dict(
+        winSize=(21, 21),
+        maxLevel=3,
+        criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 20, 0.03),
+    )
+
+    def _build_static_mask(f_i: int) -> np.ndarray:
+        mask = np.full((sh, sw), 255, dtype=np.uint8)
+        pdata = frame_players[f_i] if f_i < len(frame_players) else {}
+        for d in pdata.values():
+            bb = d.get("bbox")
+            if isinstance(bb, (list, tuple)) and len(bb) == 4:
+                x1, y1, x2, y2 = float(bb[0]), float(bb[1]), float(bb[2]), float(bb[3])
+            else:
+                fx, fy = float(d["foot_px"][0]), float(d["foot_px"][1])
+                hy = float(d.get("head_px", (fx, fy - 120.0))[1])
+                mh = max(30.0, fy - hy)
+                x1, y1, x2, y2 = fx - 0.25 * mh, hy, fx + 0.25 * mh, fy
+            bw = max(6.0, x2 - x1)
+            bh = max(12.0, y2 - y1)
+            ix0 = max(0, min(sw - 1, int(round((x1 - 0.15 * bw) * scale))))
+            ix1 = max(ix0 + 1, min(sw, int(round((x2 + 0.15 * bw) * scale))))
+            iy0 = max(0, min(sh - 1, int(round((y1 - 0.15 * bh) * scale))))
+            iy1 = max(iy0 + 1, min(sh, int(round((y2 + 0.10 * bh) * scale))))
+            mask[iy0:iy1, ix0:ix1] = 0
+        return mask
+
+    def _detect_corners(gray_img: np.ndarray, mask: np.ndarray) -> Optional[np.ndarray]:
+        pts = cv2.goodFeaturesToTrack(
+            gray_img,
+            maxCorners=250,
+            qualityLevel=0.01,
+            minDistance=12,
+            mask=mask,
+            blockSize=5,
+        )
+        return pts
+
+    def _fit_transform_to_ref(cur_full: np.ndarray, ref_full: np.ndarray) -> Optional[np.ndarray]:
+        if len(cur_full) < 8:
+            return None
+        M_h, inl = cv2.findHomography(cur_full, ref_full, cv2.RANSAC, 2.5)
+        if M_h is not None and inl is not None and np.all(np.isfinite(M_h)):
+            n_inl = int(np.count_nonzero(inl))
+            ratio = float(n_inl) / float(max(1, len(cur_full)))
+            det2 = float(np.linalg.det(M_h[:2, :2]))
+            if (
+                n_inl >= 10
+                and ratio >= 0.45
+                and 0.75 <= det2 <= 1.35
+                and abs(float(M_h[2, 0])) < 1e-4
+                and abs(float(M_h[2, 1])) < 1e-4
+            ):
+                return M_h.astype(np.float64)
+        M_aff, inl_a = cv2.estimateAffinePartial2D(
+            cur_full, ref_full, method=cv2.RANSAC, ransacReprojThreshold=2.5
+        )
+        if M_aff is not None and inl_a is not None and int(np.count_nonzero(inl_a)) >= 6:
+            M3 = np.eye(3, dtype=np.float64)
+            M3[:2, :] = M_aff
+            if np.all(np.isfinite(M3)):
+                return M3
+        return None
+
+    M_list: List[np.ndarray] = [np.eye(3, dtype=np.float64) for _ in range(total)]
+    shifts_px: List[float] = [0.0 for _ in range(total)]
+
+    def _track_direction(indices: List[int]) -> None:
+        if not indices:
+            return
+        prev_gray = grays[ref_idx]
+        ref_mask = _build_static_mask(ref_idx)
+        cur_pts = _detect_corners(prev_gray, ref_mask)
+        if cur_pts is None or len(cur_pts) < 8:
+            return
+        ref_pts_full = cur_pts.reshape(-1, 2).astype(np.float64) * inv_scale
+        cur_M = np.eye(3, dtype=np.float64)
+
+        for f_i in indices:
+            g_cur = grays[f_i]
+            mask_cur = _build_static_mask(f_i)
+            nxt_pts, st_f, _ = cv2.calcOpticalFlowPyrLK(prev_gray, g_cur, cur_pts, None, **lk_params)
+            if nxt_pts is None or st_f is None:
+                prev_gray = g_cur
+                cur_pts = _detect_corners(g_cur, mask_cur)
+                if cur_pts is None:
+                    break
+                cur_full_new = cur_pts.reshape(-1, 2).astype(np.float64) * inv_scale
+                ones = np.ones((len(cur_full_new), 1), dtype=np.float64)
+                hom = (cur_M @ np.hstack([cur_full_new, ones]).T).T
+                denom = np.where(np.abs(hom[:, 2]) < 1e-6, 1.0, hom[:, 2])
+                ref_pts_full = hom[:, :2] / denom[:, None]
+                M_list[f_i] = cur_M.copy()
+                continue
+
+            bwd_pts, st_b, _ = cv2.calcOpticalFlowPyrLK(g_cur, prev_gray, nxt_pts, None, **lk_params)
+            if bwd_pts is None or st_b is None:
+                prev_gray = g_cur
+                M_list[f_i] = cur_M.copy()
+                continue
+
+            p_prev = cur_pts.reshape(-1, 2)
+            p_nxt = nxt_pts.reshape(-1, 2)
+            p_bwd = bwd_pts.reshape(-1, 2)
+            fb_err = np.hypot(p_bwd[:, 0] - p_prev[:, 0], p_bwd[:, 1] - p_prev[:, 1])
+            ok_mask = (st_f.reshape(-1) == 1) & (st_b.reshape(-1) == 1) & (fb_err < 1.5)
+
+            # Exclude points inside foreground player boxes in current frame
+            for k in range(len(p_nxt)):
+                if not ok_mask[k]:
+                    continue
+                ix = int(round(p_nxt[k, 0]))
+                iy = int(round(p_nxt[k, 1]))
+                if ix < 0 or ix >= sw or iy < 0 or iy >= sh or mask_cur[iy, ix] == 0:
+                    ok_mask[k] = False
+
+            if int(np.count_nonzero(ok_mask)) >= 8:
+                kept_nxt = p_nxt[ok_mask]
+                kept_ref_full = ref_pts_full[ok_mask]
+                kept_cur_full = kept_nxt.astype(np.float64) * inv_scale
+                med_shift = float(
+                    np.median(np.hypot(kept_cur_full[:, 0] - kept_ref_full[:, 0], kept_cur_full[:, 1] - kept_ref_full[:, 1]))
+                )
+                shifts_px[f_i] = med_shift
+                if med_shift < static_thresh_px:
+                    cur_M = np.eye(3, dtype=np.float64)
+                else:
+                    fit = _fit_transform_to_ref(kept_cur_full, kept_ref_full)
+                    if fit is not None:
+                        cur_M = fit
+
+                cur_pts = kept_nxt.reshape(-1, 1, 2).astype(np.float32)
+                ref_pts_full = kept_ref_full
+            else:
+                cur_pts = np.empty((0, 1, 2), dtype=np.float32)
+                ref_pts_full = np.empty((0, 2), dtype=np.float64)
+
+            M_list[f_i] = cur_M.copy()
+
+            # Refresh static corners when track count drops below 45
+            if len(cur_pts) < 45:
+                fresh = _detect_corners(g_cur, mask_cur)
+                if fresh is not None and len(fresh) >= 8:
+                    fresh_full = fresh.reshape(-1, 2).astype(np.float64) * inv_scale
+                    ones = np.ones((len(fresh_full), 1), dtype=np.float64)
+                    hom = (cur_M @ np.hstack([fresh_full, ones]).T).T
+                    denom = np.where(np.abs(hom[:, 2]) < 1e-6, 1.0, hom[:, 2])
+                    cur_pts = fresh.astype(np.float32)
+                    ref_pts_full = hom[:, :2] / denom[:, None]
+
+            prev_gray = g_cur
+
+    _track_direction(list(range(ref_idx + 1, total)))
+    _track_direction(list(range(ref_idx - 1, -1, -1)))
+
+    moved_flags = [s >= static_thresh_px for s in shifts_px]
+    any_moved = any(moved_flags)
+    moved_pct = round(100.0 * sum(1 for m in moved_flags if m) / max(1, total), 1)
+    med_shift_all = round(float(np.median(shifts_px)), 2)
+    max_shift_all = round(float(np.max(shifts_px)), 2)
+
+    if not any_moved:
+        print(
+            f"[FeatherIQ] Camera stabilization: static bypass (median={med_shift_all:.2f}px, "
+            f"max={max_shift_all:.2f}px < {static_thresh_px:.1f}px).",
+            flush=True,
+        )
+        return (
+            [H_ref.copy() for _ in range(total)],
+            [H_inv_ref.copy() for _ in range(total)],
+            {
+                "camera_stabilized": False,
+                "moved_frames_pct": 0.0,
+                "median_shift_px": med_shift_all,
+                "max_shift_px": max_shift_all,
+            },
+        )
+
+    # Light EMA smoothing strictly on moving segments (leave static frames exact I)
+    M_smooth = [m.copy() for m in M_list]
+    for f_i in range(1, total):
+        if moved_flags[f_i] and moved_flags[f_i - 1]:
+            M_smooth[f_i] = 0.65 * M_list[f_i] + 0.35 * M_smooth[f_i - 1]
+
+    H_list: List[np.ndarray] = []
+    H_inv_list: List[np.ndarray] = []
+    cx_m, cy_m = COURT_WIDTH_M * 0.5, COURT_LENGTH_M * 0.5
+    for f_i in range(total):
+        if not moved_flags[f_i]:
+            H_list.append(H_ref.copy())
+            H_inv_list.append(H_inv_ref.copy())
+            continue
+        M_f = M_smooth[f_i]
+        try:
+            M_inv = np.linalg.inv(M_f)
+            H_t = H_ref @ M_f
+            H_inv_t = M_inv @ H_inv_ref
+            if (H_inv_t[2, 0] * cx_m + H_inv_t[2, 1] * cy_m + H_inv_t[2, 2]) < 0.0:
+                H_inv_t = -H_inv_t
+            if not (np.all(np.isfinite(H_t)) and np.all(np.isfinite(H_inv_t))):
+                raise ValueError("non-finite")
+        except Exception:
+            H_t = H_ref.copy()
+            H_inv_t = H_inv_ref.copy()
+        H_list.append(H_t)
+        H_inv_list.append(H_inv_t)
+
+    print(
+        f"[FeatherIQ] Camera stabilization ACTIVE: {moved_pct:.1f}% frames moved "
+        f"(median={med_shift_all:.2f}px, max={max_shift_all:.2f}px).",
+        flush=True,
+    )
+    return (
+        H_list,
+        H_inv_list,
+        {
+            "camera_stabilized": True,
+            "moved_frames_pct": moved_pct,
+            "median_shift_px": med_shift_all,
+            "max_shift_px": max_shift_all,
+        },
+    )
+
+
+def _stabilize_hud_player_tracks(
+    frame_players: List[Dict[str, Dict]],
+    fps: float,
+    max_hold_sec: float = 0.35,
+) -> List[Dict[str, Dict]]:
+    """
+    Bridge brief missing player-slot dropouts (<= max_hold_sec) via linear interpolation
+    (or boundary hold) and ensure every player entry carries a smooth `obs_alpha` in [0.42, 1.0].
+    """
+    n_frames = len(frame_players)
+    if n_frames == 0:
+        return frame_players
+    max_hold_f = max(6, int(round(max_hold_sec * max(1.0, float(fps)))))
+    slots = sorted({lbl for pdata in frame_players for lbl in pdata.keys()})
+    out = [dict(pdata) for pdata in frame_players]
+
+    for sl in slots:
+        present = [f for f in range(n_frames) if sl in out[f]]
+        if not present:
+            continue
+
+        # Normalize obs_alpha on existing frames
+        for f in present:
+            d = dict(out[f][sl])
+            if "obs_alpha" not in d:
+                d["obs_alpha"] = 1.0 if bool(d.get("observed", True)) else 0.45
+            out[f][sl] = d
+
+        # Bridge internal short gaps (<= max_hold_f)
+        for i in range(len(present) - 1):
+            f_a = present[i]
+            f_b = present[i + 1]
+            gap = f_b - f_a - 1
+            if 1 <= gap <= max_hold_f:
+                da = out[f_a][sl]
+                db = out[f_b][sl]
+                for f in range(f_a + 1, f_b):
+                    u = float(f - f_a) / float(f_b - f_a)
+                    interp: Dict = {
+                        "foot_px": (
+                            da["foot_px"][0] + u * (db["foot_px"][0] - da["foot_px"][0]),
+                            da["foot_px"][1] + u * (db["foot_px"][1] - da["foot_px"][1]),
+                        ),
+                        "court_m": (
+                            da["court_m"][0] + u * (db["court_m"][0] - da["court_m"][0]),
+                            da["court_m"][1] + u * (db["court_m"][1] - da["court_m"][1]),
+                        ),
+                        "observed": True,
+                        "obs_alpha": round(
+                            max(0.45, float(da.get("obs_alpha", 1.0)) * (1.0 - u) + float(db.get("obs_alpha", 1.0)) * u),
+                            3,
+                        ),
+                    }
+                    if "head_px" in da and "head_px" in db:
+                        interp["head_px"] = (
+                            da["head_px"][0] + u * (db["head_px"][0] - da["head_px"][0]),
+                            da["head_px"][1] + u * (db["head_px"][1] - da["head_px"][1]),
+                        )
+                    if "bbox" in da and "bbox" in db:
+                        interp["bbox"] = tuple(
+                            float(da["bbox"][k]) + u * (float(db["bbox"][k]) - float(da["bbox"][k]))
+                            for k in range(4)
+                        )
+                    out[f][sl] = interp
+
+        # Brief leading/trailing edge hold for single-frame dropouts at clip edges
+        f_first = present[0]
+        if 1 <= f_first <= min(6, max_hold_f):
+            for f in range(0, f_first):
+                out[f][sl] = dict(out[f_first][sl])
+        f_last = present[-1]
+        if 1 <= (n_frames - 1 - f_last) <= min(6, max_hold_f):
+            for f in range(f_last + 1, n_frames):
+                out[f][sl] = dict(out[f_last][sl])
+
+    return out
+
+
+def _rects_overlap_area(
+    a: Tuple[int, int, int, int],
+    b: Tuple[int, int, int, int],
+    pad: int = 0,
+) -> int:
+    ix0 = max(a[0] - pad, b[0] - pad)
+    iy0 = max(a[1] - pad, b[1] - pad)
+    ix1 = min(a[2] + pad, b[2] + pad)
+    iy1 = min(a[3] + pad, b[3] + pad)
+    if ix1 <= ix0 or iy1 <= iy0:
+        return 0
+    return (ix1 - ix0) * (iy1 - iy0)
+
+
+def _resolve_pill_placements(
+    items: List[Dict],
+    frame_w: int,
+    frame_h: int,
+    s: float,
+    exclusion_rects: List[Tuple[int, int, int, int]],
+    prev_offsets: Optional[Dict[str, Tuple[float, float]]] = None,
+) -> Dict[str, Tuple[int, int, int, int, bool]]:
+    """
+    2D horizontal + vertical collision-avoidance solver for P1-P4 overhead pills.
+    Avoids pill-to-pill stacking AND top HUD card exclusion zones.
+    """
+    placed: List[Tuple[int, int, int, int]] = []
+    result: Dict[str, Tuple[int, int, int, int, bool]] = {}
+    pad_pill = 5
+
+    # Process far players first (smaller foot_y) so foreground pills tuck cleanly beside/above
+    ordered = sorted(items, key=lambda d: (d["foot_y"], d["label"]))
+    for it in ordered:
+        lbl = it["label"]
+        hx = float(it["hx"])
+        hy = float(it["hy"])
+        pw = int(it["pw"])
+        ph = int(it["ph"])
+
+        def _clamp_rect(ox: float, oy: float) -> Tuple[int, int, int, int]:
+            bx0 = int(round(max(6.0, min(float(frame_w - pw - 6), hx - 0.5 * pw + ox))))
+            by0 = int(round(max(6.0, min(float(frame_h - ph - 6), hy + oy))))
+            return (bx0, by0, bx0 + pw, by0 + ph)
+
+        cand_offsets = [
+            (0.0, -ph - 8.0 * s),
+            (-0.78 * pw, -ph - 8.0 * s),
+            (0.78 * pw, -ph - 8.0 * s),
+            (-1.18 * pw, -0.5 * ph),
+            (1.18 * pw, -0.5 * ph),
+            (-0.45 * pw, -2.1 * ph - 10.0 * s),
+            (0.45 * pw, -2.1 * ph - 10.0 * s),
+            (0.0, -2.2 * ph - 10.0 * s),
+            (-1.25 * pw, -1.6 * ph - 6.0 * s),
+            (1.25 * pw, -1.6 * ph - 6.0 * s),
+            (0.0, -3.3 * ph - 12.0 * s),
+            (-1.18 * pw, 0.45 * ph),
+            (1.18 * pw, 0.45 * ph),
+            (-1.85 * pw, -ph - 8.0 * s),
+            (1.85 * pw, -ph - 8.0 * s),
+        ]
+
+        chosen: Optional[Tuple[int, int, int, int]] = None
+        chosen_offset = cand_offsets[0]
+        best_cost = float("inf")
+        best_rect = _clamp_rect(*cand_offsets[0])
+        best_off = cand_offsets[0]
+
+        for ox, oy in cand_offsets:
+            rect = _clamp_rect(ox, oy)
+            ov_p = sum(_rects_overlap_area(rect, r, pad=pad_pill) for r in placed)
+            ov_e = sum(_rects_overlap_area(rect, er, pad=4) for er in exclusion_rects)
+            total_ov = ov_p + ov_e
+            dist = math.hypot((rect[0] + 0.5 * pw) - hx, (rect[1] + ph) - hy)
+            if total_ov == 0:
+                chosen = rect
+                chosen_offset = (ox, oy)
+                break
+            cost = 100.0 * float(total_ov) + dist
+            if cost < best_cost:
+                best_cost = cost
+                best_rect = rect
+                best_off = (ox, oy)
+
+        if chosen is None:
+            chosen = best_rect
+            chosen_offset = best_off
+
+        # Gentle EMA temporal damping if smoothed position remains collision-free
+        if prev_offsets is not None and lbl in prev_offsets:
+            px_o, py_o = prev_offsets[lbl]
+            sm_ox = 0.60 * chosen_offset[0] + 0.40 * px_o
+            sm_oy = 0.60 * chosen_offset[1] + 0.40 * py_o
+            sm_rect = _clamp_rect(sm_ox, sm_oy)
+            if (
+                sum(_rects_overlap_area(sm_rect, r, pad=pad_pill) for r in placed) == 0
+                and sum(_rects_overlap_area(sm_rect, er, pad=4) for er in exclusion_rects) == 0
+            ):
+                chosen = sm_rect
+                chosen_offset = (sm_ox, sm_oy)
+            prev_offsets[lbl] = chosen_offset
+        elif prev_offsets is not None:
+            prev_offsets[lbl] = chosen_offset
+
+        cx_p = chosen[0] + 0.5 * pw
+        cy_p = chosen[1] + ph
+        needs_leader = math.hypot(cx_p - hx, cy_p - hy) > (ph * 0.9 + 14.0 * s)
+        placed.append(chosen)
+        result[lbl] = (chosen[0], chosen[1], chosen[2], chosen[3], needs_leader)
+
+    return result
+
+
 def draw_hud(
     frame: np.ndarray,
     H_inv: np.ndarray,
@@ -625,10 +1096,12 @@ def draw_hud(
     player_observed: Optional[Dict[str, bool]] = None,
     player_heads_px: Optional[Dict[str, Tuple[float, float]]] = None,
     recent_shots: Optional[List[ShotEvent]] = None,
+    player_alpha: Optional[Dict[str, float]] = None,
+    prev_pill_offsets: Optional[Dict[str, Tuple[float, float]]] = None,
 ) -> np.ndarray:
     """
     Render clean @badmintines-style HUD (with live SHOT FLOW feed replacing Shot Types):
-      - Grounded foot ellipses + overhead dark P1-P4 badges with colored left stripe
+      - Grounded foot ellipses + 2D collision-avoiding overhead dark P1-P4 badges
       - Top-left: RALLY / INSIGHTS tag + SHUTTLE SPEED card + active SHOT TYPE badge
       - Top-right: SHOT COUNT / RALLY TOTAL card
       - Bottom-left: SHOT FLOW live rally feed (latest 5 shots, newest on top)
@@ -643,12 +1116,45 @@ def draw_hud(
     m = int(round(20 * s))
     rad = max(8, int(round(12 * s)))
 
-    # 1. On-court player foot ellipses + minimal overhead P1-P4 pills
-    placed_pills: List[Tuple[int, int, int, int]] = []
+    # Precompute top HUD card exclusion rectangles so overhead pills never hide behind them
+    tag_y = m + int(round(14 * s))
+    tl_y0 = tag_y + int(round(10 * s))
+    tl_w = int(round(256 * s))
+    tl_h = int(round(98 * s))
+    tr_w = int(round(166 * s))
+    tr_h = int(round(98 * s))
+    tr_x0 = w - m - tr_w
+    rally_over = shot_count > 0 and t_sec >= rally_end_sec
+    show_active_badge = (
+        active_shot is not None
+        and not rally_over
+        and (t_sec - active_shot.timestamp_sec) <= 2.4
+    )
+    tl_excl_y1 = (
+        tl_y0 + tl_h + int(round(10 * s)) + int(round(64 * s))
+        if show_active_badge
+        else tl_y0 + tl_h
+    )
+    exclusion_rects: List[Tuple[int, int, int, int]] = [
+        (m, m, m + tl_w, tl_excl_y1),
+        (tr_x0, tl_y0, w - m, tl_y0 + tr_h),
+    ]
+
+    # 1. On-court player foot ellipses + 2D collision-avoiding overhead P1-P4 pills
     f_scale = max(0.45, 0.46 * s)
     f_thick = max(1, int(round(1.4 * s)))
+    stripe_w = max(3, int(round(3.5 * s)))
+    pad_x = max(5, int(round(6 * s)))
+    pad_y = max(4, int(round(4.5 * s)))
+
+    pill_items: List[Dict] = []
+    player_draw_meta: Dict[str, Dict] = {}
     for label in sorted(player_positions_px.keys()):
         is_obs = True if player_observed is None else bool(player_observed.get(label, True))
+        if player_alpha is not None and label in player_alpha:
+            alpha = max(0.35, min(1.0, float(player_alpha[label])))
+        else:
+            alpha = 1.0 if is_obs else 0.42
         px = int(round(player_positions_px[label][0]))
         py = int(round(player_positions_px[label][1]))
         color = PLAYER_COLORS.get(label, HUD_TEXT_WHITE)
@@ -656,26 +1162,31 @@ def draw_hud(
         ppm = pixels_per_meter_at_court(H_inv, cm[0], cm[1])
         rx = max(14, min(int(64 * s), int(round(ppm * 0.36))))
         ry = max(5, min(int(20 * s), int(round(rx * 0.30))))
-
         (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_DUPLEX, f_scale, f_thick)
-        stripe_w = max(3, int(round(3.5 * s)))
-        pad_x = max(5, int(round(6 * s)))
-        pad_y = max(4, int(round(4.5 * s)))
         pill_w = stripe_w + pad_x + tw + pad_x
         pill_h = th + pad_y * 2
-
         if player_heads_px and label in player_heads_px:
             hx = int(round(player_heads_px[label][0]))
             hy = int(round(player_heads_px[label][1]))
         else:
             hx, hy = px, py - int(round(ry + 20 * s))
+        pill_items.append(
+            {"label": label, "hx": hx, "hy": hy, "pw": pill_w, "ph": pill_h, "foot_y": py}
+        )
+        player_draw_meta[label] = {
+            "px": px, "py": py, "rx": rx, "ry": ry, "hx": hx, "hy": hy,
+            "color": color, "alpha": alpha, "th": th,
+        }
 
-        bx0 = max(6, min(w - pill_w - 6, int(round(hx - pill_w / 2.0))))
-        by0 = max(6, min(h - pill_h - 6, int(round(hy - pill_h - 8 * s))))
-        for ox0, oy0, ox1, oy1 in placed_pills:
-            if not (bx0 + pill_w + 4 < ox0 or bx0 > ox1 + 4 or by0 + pill_h + 2 < oy0 or by0 > oy1 + 2):
-                by0 = max(6, oy0 - pill_h - 4)
-        placed_pills.append((bx0, by0, bx0 + pill_w, by0 + pill_h))
+    placements = _resolve_pill_placements(
+        pill_items, w, h, s, exclusion_rects=exclusion_rects, prev_offsets=prev_pill_offsets
+    )
+
+    for label in sorted(player_draw_meta.keys()):
+        dm = player_draw_meta[label]
+        px, py, rx, ry = dm["px"], dm["py"], dm["rx"], dm["ry"]
+        hx, hy, color, alpha, th = dm["hx"], dm["hy"], dm["color"], dm["alpha"], dm["th"]
+        bx0, by0, bx1, by1, needs_leader = placements[label]
 
         def _draw_marker(target: np.ndarray) -> None:
             cv2.ellipse(
@@ -690,12 +1201,15 @@ def draw_hud(
                 cv2.LINE_AA,
             )
             cv2.circle(target, (px, py), max(2, int(round(2.5 * s))), color, -1, cv2.LINE_AA)
-            _draw_glass_card(target, bx0, by0, bx0 + pill_w, by0 + pill_h, alpha=0.78, radius=max(4, int(5 * s)))
-            # Colored left accent stripe
+            if needs_leader:
+                ax = int(round(0.5 * (bx0 + bx1)))
+                ay = by1 if by1 < hy else by0
+                cv2.line(target, (ax, ay), (hx, hy), color, 1, cv2.LINE_AA)
+            _draw_glass_card(target, bx0, by0, bx1, by1, alpha=0.78, radius=max(4, int(5 * s)))
             cv2.rectangle(
                 target,
                 (bx0 + 1, by0 + 2),
-                (bx0 + stripe_w, by0 + pill_h - 2),
+                (bx0 + stripe_w, by1 - 2),
                 color,
                 -1,
             )
@@ -710,12 +1224,12 @@ def draw_hud(
                 cv2.LINE_AA,
             )
 
-        if is_obs:
+        if alpha >= 0.98:
             _draw_marker(frame)
         else:
             faded = frame.copy()
             _draw_marker(faded)
-            cv2.addWeighted(faded, 0.42, frame, 0.58, 0, frame)
+            cv2.addWeighted(faded, alpha, frame, 1.0 - alpha, 0, frame)
 
     # 2. Top-Left brand tag: RALLY / INSIGHTS
     tag_y = m + int(round(14 * s))
@@ -1111,11 +1625,16 @@ def draw_hud(
     id_scale = max(0.32, 0.32 * s)
     for label in sorted(player_positions_m.keys()):
         is_obs = True if player_observed is None else bool(player_observed.get(label, True))
+        p_alpha = (
+            max(0.35, min(1.0, float(player_alpha[label])))
+            if (player_alpha is not None and label in player_alpha)
+            else (1.0 if is_obs else 0.42)
+        )
         cx_m, cy_m = player_positions_m[label]
         p_dot = _to_map(cx_m, cy_m)
         col = PLAYER_COLORS.get(label, HUD_TEXT_WHITE)
         p_digit = label[-1] if label else "?"
-        if is_obs:
+        if p_alpha >= 0.72:
             cv2.circle(frame, p_dot, dot_r, col, -1, cv2.LINE_AA)
             cv2.circle(frame, p_dot, dot_r, (255, 255, 255), 1, cv2.LINE_AA)
             (dw, dh), _ = cv2.getTextSize(p_digit, cv2.FONT_HERSHEY_DUPLEX, id_scale, 1)
@@ -1566,9 +2085,11 @@ def _render_hud_video(
     height: int,
     total_frames: int,
     progress_callback: Optional[Callable[[int, str], None]] = None,
+    H_inv_list: Optional[List[np.ndarray]] = None,
 ) -> None:
     output_path.parent.mkdir(parents=True, exist_ok=True)
     src_has_audio = has_audio_track(work_input_path)
+    hud_tracks = _stabilize_hud_player_tracks(frame_players, fps, max_hold_sec=0.35)
 
     def _render_pass(with_audio: bool) -> Tuple[bool, str]:
         cmd = [
@@ -1651,6 +2172,7 @@ def _render_hud_video(
         active_shot: Optional[ShotEvent] = None
         active_shot_count = 0
         running_type_counts: Dict[str, int] = {t: 0 for t in ALL_SHOT_TYPES}
+        prev_pill_offsets: Dict[str, Tuple[float, float]] = {}
         frame_idx = 0
         pipe_broken = False
         try:
@@ -1668,15 +2190,21 @@ def _render_hud_video(
                     )
                     shot_ptr += 1
 
-                p_data = frame_players[frame_idx] if frame_idx < len(frame_players) else {}
+                p_data = hud_tracks[frame_idx] if frame_idx < len(hud_tracks) else {}
                 p_px = {lbl: d["foot_px"] for lbl, d in p_data.items()}
                 p_m = {lbl: d["court_m"] for lbl, d in p_data.items()}
                 p_obs = {lbl: bool(d.get("observed", True)) for lbl, d in p_data.items()}
+                p_alpha = {lbl: float(d.get("obs_alpha", 1.0 if p_obs[lbl] else 0.45)) for lbl, d in p_data.items()}
                 p_heads = {lbl: d["head_px"] for lbl, d in p_data.items() if "head_px" in d}
+                H_inv_f = (
+                    H_inv_list[min(frame_idx, len(H_inv_list) - 1)]
+                    if H_inv_list
+                    else H_inv
+                )
 
                 annotated = draw_hud(
                     frame=frame,
-                    H_inv=H_inv,
+                    H_inv=H_inv_f,
                     player_positions_px=p_px,
                     player_positions_m=p_m,
                     shot_type_counts=running_type_counts,
@@ -1687,6 +2215,8 @@ def _render_hud_video(
                     player_observed=p_obs,
                     player_heads_px=p_heads,
                     recent_shots=shots[:shot_ptr],
+                    player_alpha=p_alpha,
+                    prev_pill_offsets=prev_pill_offsets,
                 )
                 if proc.stdin is not None:
                     try:
@@ -1697,7 +2227,7 @@ def _render_hud_video(
                 frame_idx += 1
                 if progress_callback is not None and total_frames > 0 and frame_idx % 15 == 0:
                     progress_callback(
-                        66 + int(round(19.0 * min(1.0, float(frame_idx) / float(total_frames)))),
+                        72 + int(round(13.0 * min(1.0, float(frame_idx) / float(total_frames)))),
                         "Rendering HUD video",
                     )
         finally:
@@ -1797,7 +2327,7 @@ def analyze_video(
         )
         H_inv = invert_homography(H, calibration_preset=calibration_preset, dst_coords=dst_pts)
 
-        # Stage 1 (12% - 46%): SAM 2.1 Video Player Tracking
+        # Stage 1 (12% - 42%): SAM 2.1 Video Player Tracking
         frame_players, players_tracked, observed_pct = track_players_sam2(
             video_path=work_input_path,
             H=H,
@@ -1814,10 +2344,57 @@ def analyze_video(
             progress_callback=_report,
         )
 
-        # Stage 2 (46% - 54%): Audio Impact DSP + Compact Labeled Preview
-        _report(47, "Preparing audio & preview for shot AI")
+        # Stage 1b (42% - 46%): Camera-Shake / Micro-Pan Stabilization
+        _report(43, "Checking camera stability")
+        seek_sec = 0.0
+        if isinstance(player_anchors, dict):
+            try:
+                seek_sec = float(player_anchors.get("seekSec") or 0.0)
+            except Exception:
+                seek_sec = 0.0
+        ref_f_idx = max(0, min(max(0, total_frames - 1), int(round(seek_sec * fps))))
+        H_list, H_inv_list, cam_stats = estimate_camera_homographies(
+            video_path=work_input_path,
+            H_ref=H,
+            H_inv_ref=H_inv,
+            frame_players=frame_players,
+            orig_w=width,
+            orig_h=height,
+            ref_frame_idx=ref_f_idx,
+            static_thresh_px=1.0,
+        )
+        if cam_stats.get("camera_stabilized"):
+            reproject_tracks_with_homographies(
+                frame_players=frame_players,
+                H_list=H_list,
+                H_inv_ref=H_inv,
+                fps=fps,
+                match_format=match_format,
+                orig_w=width,
+            )
+        f_px, z_far_m = calibrate_camera_pinhole(H_inv, width)
+
+        # Stage 2 (46% - 54%): Audio Impact DSP + Player Pose Swing Gating + Preview
+        _report(47, "Extracting audio & pose swing signals")
         audio_peaks = detect_audio_impact_peaks(work_input_path)
-        print(f"[FeatherIQ] Detected {len(audio_peaks)} acoustic impact peak(s).")
+        swing_kinematics = extract_player_swing_kinematics(
+            video_path=work_input_path,
+            frame_players=frame_players,
+            fps=fps,
+            total_frames=total_frames,
+            audio_peaks=audio_peaks,
+        )
+        gated_candidates = gate_and_augment_candidates_with_pose(
+            audio_peaks=audio_peaks,
+            swing_kinematics=swing_kinematics,
+            player_tracks=frame_players,
+            fps=fps,
+            match_format=match_format,
+        )
+        print(
+            f"[FeatherIQ] Audio peaks: {len(audio_peaks)} raw -> "
+            f"{len(gated_candidates)} pose-gated/augmented candidate(s)."
+        )
 
         with tempfile.TemporaryDirectory(prefix="feiq_gem_") as tmpdir:
             preview_path = Path(tmpdir) / "preview_labeled.mp4"
@@ -1828,7 +2405,7 @@ def analyze_video(
                 out_preview_path=preview_path,
             )
 
-            # Stage 3 (54% - 66%): Gemini Multimodal Video+Audio Shot Analysis
+            # Stage 3 (54% - 65%): Gemini Multimodal Pass 1 + 15 fps Zoomed Audit Pass 2
             _report(54, "Analyzing shots with Gemini AI")
             gemini_result = analyze_shots_with_gemini(
                 preview_path=preview_path,
@@ -1839,16 +2416,47 @@ def analyze_video(
                 player_tracks=frame_players,
                 fps=fps,
                 progress_callback=_report,
+                source_video_path=work_input_path,
+                swing_kinematics=swing_kinematics,
+                gated_candidates=gated_candidates,
             )
 
+        # Stage 3b (65% - 72%): Pose Tie-Breaker + Windowed Shuttle Tracking + 2D Drag ODE
+        _report(66, "Tracking post-hit shuttle windows")
+        prepared_shots = prepare_shot_candidates(
+            gemini_result=gemini_result,
+            player_tracks=frame_players,
+            audio_peaks=gated_candidates,
+            fps=fps,
+            total_frames=total_frames,
+            match_format=match_format,
+            swing_kinematics=swing_kinematics,
+        )
+        shuttle_windows = track_shuttle_post_hit_windows(
+            video_path=work_input_path,
+            shots_raw=prepared_shots,
+            player_tracks=frame_players,
+            H_inv_list=H_inv_list,
+            fps=fps,
+            total_frames=total_frames,
+            orig_w=width,
+            orig_h=height,
+            f_px=f_px,
+            z_far_m=z_far_m,
+            swing_kinematics=swing_kinematics,
+        )
         shots, rally_start_sec, rally_end_sec = build_shots_and_speeds(
             gemini_result=gemini_result,
             player_tracks=frame_players,
-            audio_peaks=audio_peaks,
+            audio_peaks=gated_candidates,
             fps=fps,
             total_frames=total_frames,
             match_format=match_format,
             shot_event_cls=ShotEvent,
+            swing_kinematics=swing_kinematics,
+            shuttle_windows=shuttle_windows,
+            H_inv_list=H_inv_list,
+            prepared_shots=prepared_shots,
         )
 
         r_start_f = max(0, min(max(0, total_frames - 1), int(round(rally_start_sec * fps))))
@@ -1867,15 +2475,18 @@ def analyze_video(
             shot_type_counts[s.shot_type] = shot_type_counts.get(s.shot_type, 0) + 1
 
         speeds = [s.speed_kmh for s in shots if s.speed_kmh is not None]
+        tracked_speed_shots = sum(1 for s in shots if s.speed_provenance == "tracked_drag_ode")
+        speed_method = "tracked_drag_ode" if tracked_speed_shots > 0 else "drag_launch_est"
         model_used = gemini_result.get("_model_used") if isinstance(gemini_result, dict) else None
         engine_label = f"SAM 2.1 + {model_used}" if model_used else "SAM 2.1 + Gemini Video"
 
         summary = {
             "fps": round(fps, 2),
             "speed_confidence": speed_confidence,
-            "speed_method": "drag_launch_est",
+            "speed_method": speed_method,
+            "tracked_speed_shots": tracked_speed_shots,
             "engine": engine_label,
-            "shuttle_tracker": engine_label,
+            "shuttle_tracker": "TrackNetV3 Windowed" if tracked_speed_shots > 0 else engine_label,
             "total_shots": len(shots),
             "max_speed_kmh": max(speeds) if speeds else None,
             "avg_quality_score": round(
@@ -1888,6 +2499,9 @@ def analyze_video(
             "players_tracked": players_tracked,
             "player_observed_pct": observed_pct,
             "audio_peaks_count": len(audio_peaks),
+            "pose_gated_peaks_count": len(gated_candidates),
+            "camera_stabilized": bool(cam_stats.get("camera_stabilized", False)),
+            "camera_median_shift_px": float(cam_stats.get("median_shift_px", 0.0)),
             "calibration_preset": calibration_preset,
             "total_frames": total_frames,
             "rally_start_sec": rally_start_sec,
@@ -1897,11 +2511,11 @@ def analyze_video(
             **({"doubles_formation_pct": doubles_formation} if doubles_formation is not None else {}),
         }
 
-        # Stage 4 (66% - 85%): Render HUD video
-        _report(66, "Rendering HUD video")
+        # Stage 4 (72% - 85%): Render HUD video
+        _report(72, "Rendering HUD video")
         print(
-            f"[FeatherIQ] Rendering HUD ({len(shots)} shots, players={players_tracked}, "
-            f"rally={rally_start_sec:.2f}s..{rally_end_sec:.2f}s)..."
+            f"[FeatherIQ] Rendering HUD ({len(shots)} shots, tracked_speeds={tracked_speed_shots}, "
+            f"players={players_tracked}, rally={rally_start_sec:.2f}s..{rally_end_sec:.2f}s)..."
         )
         _render_hud_video(
             work_input_path=work_input_path,
@@ -1916,6 +2530,7 @@ def analyze_video(
             height=height,
             total_frames=total_frames,
             progress_callback=_report,
+            H_inv_list=H_inv_list,
         )
 
         # Optional cache dump for instant shot-edit rerendering
@@ -1977,12 +2592,17 @@ def rerender_from_cache(
     for fdata in frame_players_raw:
         conv = {}
         for lbl, d in fdata.items():
-            conv[lbl] = {
+            entry = {
                 "foot_px": (float(d["foot_px"][0]), float(d["foot_px"][1])),
                 "head_px": (float(d["head_px"][0]), float(d["head_px"][1])),
                 "court_m": (float(d["court_m"][0]), float(d["court_m"][1])),
                 "observed": bool(d.get("observed", True)),
             }
+            if "bbox" in d and isinstance(d["bbox"], (list, tuple)) and len(d["bbox"]) == 4:
+                entry["bbox"] = tuple(float(v) for v in d["bbox"])
+            if "obs_alpha" in d:
+                entry["obs_alpha"] = float(d["obs_alpha"])
+            conv[lbl] = entry
         frame_players.append(conv)
 
     shots: List[ShotEvent] = []
