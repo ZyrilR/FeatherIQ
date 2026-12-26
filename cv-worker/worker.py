@@ -215,18 +215,19 @@ Player {target_player} shots: {json.dumps(player_shots[:60])}
         timeout_sec = 90.0
 
     primary_model = (
-        os.getenv("GEMINI_COACHING_MODEL", "gemini-3.8-flash").strip()
-        or "gemini-3.8-flash"
+        os.getenv("GEMINI_COACHING_MODEL", "gemini-3.6-flash").strip()
+        or "gemini-3.6-flash"
     )
     models_to_try: list[str] = [primary_model]
     for fb in (
-        "gemini-3.6-flash",
         "gemini-3.5-flash",
+        "gemini-3.8-flash",
         "gemini-3.5-flash-lite",
         "gemini-3.1-flash-lite",
     ):
         if fb not in models_to_try:
             models_to_try.append(fb)
+    thinking_level = os.getenv("GEMINI_THINKING_LEVEL", "low").strip().lower() or "low"
 
     client = genai.Client(
         api_key=GEMINI_API_KEY,
@@ -240,17 +241,22 @@ Player {target_player} shots: {json.dumps(player_shots[:60])}
     for model_name in models_to_try:
         for attempt in range(len(backoffs) + 1):
             try:
-                interaction = client.interactions.create(
-                    model=model_name,
-                    input=prompt,
-                    response_format={
+                create_kwargs = {
+                    "model": model_name,
+                    "input": prompt,
+                    "response_format": {
                         "type": "text",
                         "mime_type": "application/json",
                         "schema": COACHING_SCHEMA,
                     },
-                    timeout=float(timeout_sec),
-                    automatic_continuation=False,
-                )
+                    "timeout": float(timeout_sec),
+                    "automatic_continuation": False,
+                }
+                if thinking_level:
+                    create_kwargs["generation_config"] = {
+                        "thinking_level": thinking_level
+                    }
+                interaction = client.interactions.create(**create_kwargs)
                 cleaned = (interaction.output_text or "").strip()
                 if cleaned.startswith("```"):
                     cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)

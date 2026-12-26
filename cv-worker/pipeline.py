@@ -44,10 +44,7 @@ from sam_tracker import (
     reproject_tracks_with_homographies,
     track_players_sam2,
 )
-from shuttle_window import (
-    track_shuttle_full_clip,
-    track_shuttle_post_hit_windows,
-)
+from shuttle_window import track_shuttle_post_hit_windows
 
 COURT_WIDTH_M = 6.1
 COURT_LENGTH_M = 13.4
@@ -2378,32 +2375,10 @@ def analyze_video(
             )
         f_px, z_far_m = calibrate_camera_pinhole(H_inv, width)
 
-        # Stage 2 (46% - 54%): Full-Clip Active-Court TrackNetV3 (CUDA) + Pose Swing Cues + Preview
-        _report(46, "Scanning active-court shuttle arcs (TrackNetV3)")
-        full_clip_tracknet = track_shuttle_full_clip(
-            video_path=work_input_path,
-            player_tracks=frame_players,
-            H_inv_list=H_inv_list,
-            fps=fps,
-            total_frames=total_frames,
-            orig_w=width,
-            orig_h=height,
-            match_format=match_format,
-            f_px=f_px,
-            z_far_m=z_far_m,
-        )
-        shuttle_turnarounds = (
-            full_clip_tracknet.get("turnarounds")
-            if isinstance(full_clip_tracknet, dict)
-            else None
-        )
-        shuttle_moving_times = (
-            full_clip_tracknet.get("moving_times")
-            if isinstance(full_clip_tracknet, dict)
-            else None
-        )
-
+        # Stage 2 (46% - 54%): Pose Swing Signals (for post-audit & tie-breaking) + Preview
         use_audio_eff = bool(use_audio_peaks) or os.getenv("FEATHERIQ_USE_AUDIO_PEAKS", "").strip() == "1"
+        shuttle_turnarounds = None
+        shuttle_moving_times = None
         if use_audio_eff:
             _report(48, "Extracting audio & pose swing signals")
             audio_peaks = detect_audio_impact_peaks(work_input_path)
@@ -2424,17 +2399,16 @@ def analyze_video(
             player_tracks=frame_players,
             fps=fps,
             match_format=match_format,
-            shuttle_turnarounds=shuttle_turnarounds,
         )
         if use_audio_eff:
             print(
                 f"[FeatherIQ] Audio peaks: {len(audio_peaks)} raw -> "
-                f"{len(gated_candidates)} pose/shuttle-gated candidate(s)."
+                f"{len(gated_candidates)} pose-gated candidate(s)."
             )
         else:
             print(
-                f"[FeatherIQ] Shot detection mode: visual_only "
-                f"({len(gated_candidates)} pose/shuttle hint(s); audio DSP disabled)."
+                "[FeatherIQ] Shot detection mode: visual_only "
+                "(clean video pass; pose kinematics used for post-audit & tie-breaking)."
             )
 
         with tempfile.TemporaryDirectory(prefix="feiq_gem_") as tmpdir:
@@ -2465,7 +2439,7 @@ def analyze_video(
                 shuttle_turnarounds=shuttle_turnarounds,
             )
 
-        # Stage 3b (65% - 72%): Pose/Shuttle Tie-Breaker + Post-Hit Shuttle Windows + 2D Drag ODE
+        # Stage 3b (65% - 72%): Pose Tie-Breaker + Post-Hit Shuttle Windows + 2D Drag ODE
         _report(66, "Tracking post-hit shuttle windows")
         prepared_shots = prepare_shot_candidates(
             gemini_result=gemini_result,
@@ -2490,7 +2464,6 @@ def analyze_video(
             f_px=f_px,
             z_far_m=z_far_m,
             swing_kinematics=swing_kinematics,
-            precomputed_tracknet=full_clip_tracknet,
         )
         shots, rally_start_sec, rally_end_sec = build_shots_and_speeds(
             gemini_result=gemini_result,
