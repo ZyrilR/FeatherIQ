@@ -20,6 +20,11 @@ import psycopg2
 from dotenv import load_dotenv
 from google import genai
 
+from gemini_shots import (
+    _is_daily_quota_error,
+    _is_timeout_error,
+    _is_transient_gemini_error,
+)
 from pipeline import analyze_video
 
 _BASE_DIR = Path(__file__).resolve().parent
@@ -210,11 +215,16 @@ Player {target_player} shots: {json.dumps(player_shots[:60])}
         timeout_sec = 90.0
 
     primary_model = (
-        os.getenv("GEMINI_COACHING_MODEL", "gemini-3.5-flash").strip()
-        or "gemini-3.5-flash"
+        os.getenv("GEMINI_COACHING_MODEL", "gemini-3.8-flash").strip()
+        or "gemini-3.8-flash"
     )
     models_to_try: list[str] = [primary_model]
-    for fb in ("gemini-3.5-flash-lite", "gemini-3.1-flash-lite"):
+    for fb in (
+        "gemini-3.6-flash",
+        "gemini-3.5-flash",
+        "gemini-3.5-flash-lite",
+        "gemini-3.1-flash-lite",
+    ):
         if fb not in models_to_try:
             models_to_try.append(fb)
 
@@ -225,32 +235,52 @@ Player {target_player} shots: {json.dumps(player_shots[:60])}
             "retry_options": {"attempts": 1},
         },
     )
+    backoffs = (2.0, 5.0)
     last_exc: Exception | None = None
     for model_name in models_to_try:
-        try:
-            interaction = client.interactions.create(
-                model=model_name,
-                input=prompt,
-                response_format={
-                    "type": "text",
-                    "mime_type": "application/json",
-                    "schema": COACHING_SCHEMA,
-                },
-                timeout=float(timeout_sec),
-                automatic_continuation=False,
-            )
-            cleaned = (interaction.output_text or "").strip()
-            if cleaned.startswith("```"):
-                cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
-                cleaned = re.sub(r"\s*```$", "", cleaned)
-            return json.loads(cleaned)
-        except Exception as exc:
-            last_exc = exc
-            print(
-                f"[FeatherIQ] Gemini coaching failed on {model_name} ({exc}); "
-                f"trying fallback if available.",
-                flush=True,
-            )
+        for attempt in range(len(backoffs) + 1):
+            try:
+                interaction = client.interactions.create(
+                    model=model_name,
+                    input=prompt,
+                    response_format={
+                        "type": "text",
+                        "mime_type": "application/json",
+                        "schema": COACHING_SCHEMA,
+                    },
+                    timeout=float(timeout_sec),
+                    automatic_continuation=False,
+                )
+                cleaned = (interaction.output_text or "").strip()
+                if cleaned.startswith("```"):
+                    cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
+                    cleaned = re.sub(r"\s*```$", "", cleaned)
+                return json.loads(cleaned)
+            except Exception as exc:
+                last_exc = exc
+                if _is_daily_quota_error(exc) or _is_timeout_error(exc):
+                    print(
+                        f"[FeatherIQ] Gemini coaching failed on {model_name} ({exc}); "
+                        f"failing over immediately.",
+                        flush=True,
+                    )
+                    break
+                if attempt < len(backoffs) and _is_transient_gemini_error(exc):
+                    wait_s = backoffs[attempt]
+                    print(
+                        f"[FeatherIQ] Transient Gemini coaching error on {model_name} "
+                        f"(attempt {attempt + 1}/{len(backoffs) + 1}: {exc}); "
+                        f"retrying in {wait_s:.1f}s...",
+                        flush=True,
+                    )
+                    time.sleep(wait_s)
+                    continue
+                print(
+                    f"[FeatherIQ] Gemini coaching failed on {model_name} ({exc}); "
+                    f"trying fallback if available.",
+                    flush=True,
+                )
+                break
 
     print(f"[FeatherIQ] Gemini coaching fallback (error: {last_exc})")
     return {
