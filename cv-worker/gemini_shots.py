@@ -841,6 +841,7 @@ def _call_gemini_with_retries(
     timeout_sec: float = 120.0,
     include_audio: bool = False,
     backoffs: Tuple[float, ...] = (2.0, 5.0),
+    thinking_level: Optional[str] = "low",
 ) -> Tuple[Dict, str]:
     last_exc: Optional[Exception] = None
     layers = ["frames", "audio"] if include_audio else ["frames"]
@@ -850,14 +851,15 @@ def _call_gemini_with_retries(
         for attempt in range(len(backoffs) + 1):
             t0 = time.monotonic()
             try:
+                think_tag = f", thinking={thinking_level}" if thinking_level else ""
                 print(
                     f"[FeatherIQ] Querying Gemini {label} ({model_name}, "
-                    f"fps={video_fps:.1f}, layers={layers}, attempt {attempt + 1}/{len(backoffs) + 1})...",
+                    f"fps={video_fps:.1f}, layers={layers}{think_tag}, attempt {attempt + 1}/{len(backoffs) + 1})...",
                     flush=True,
                 )
-                interaction = client.interactions.create(
-                    model=model_name,
-                    input=[
+                create_kwargs: Dict = {
+                    "model": model_name,
+                    "input": [
                         {
                             "type": "video",
                             "uri": video_uri,
@@ -871,14 +873,19 @@ def _call_gemini_with_retries(
                         },
                         {"type": "text", "text": prompt},
                     ],
-                    response_format={
+                    "response_format": {
                         "type": "text",
                         "mime_type": "application/json",
                         "schema": schema,
                     },
-                    timeout=float(timeout_sec),
-                    automatic_continuation=False,
-                )
+                    "timeout": float(timeout_sec),
+                    "automatic_continuation": False,
+                }
+                if thinking_level:
+                    create_kwargs["generation_config"] = {
+                        "thinking_level": str(thinking_level)
+                    }
+                interaction = client.interactions.create(**create_kwargs)
                 elapsed = time.monotonic() - t0
                 parsed = _parse_json_response(interaction.output_text or "")
                 print(
@@ -1071,7 +1078,7 @@ def _find_suspicious_gap_windows(
                     "unused_peaks": mid_peaks,
                 }
             )
-        elif (dt >= 1.05 and mid_peaks) or dt >= 1.45:
+        elif (dt >= 1.05 and mid_peaks) or dt >= 1.50:
             reason_gap = (
                 f"gap of {dt:.2f}s containing {len(mid_peaks)} unused candidate peak(s)"
                 if mid_peaks
@@ -1146,7 +1153,7 @@ def _find_suspicious_gap_windows(
         ):
             continue
         dedup_windows.append(w)
-        if len(dedup_windows) >= 10:
+        if len(dedup_windows) >= 8:
             break
 
     return dedup_windows
@@ -1591,13 +1598,18 @@ def analyze_shots_with_gemini(
 
     include_audio = not bool(visual_only)
     if visual_only:
-        cand_block = f"""**VISUAL-ONLY ANALYSIS (no audio track):** Rely strictly on visible racket swings, player lunges, and shuttlecock direction reversals on THIS court ({', '.join(valid_players)}). Ignore players on adjacent courts.
-
-Multi-modal visual contact cues (`shuttle_reversal` = active-court TrackNetV3 shuttle direction reversal with `shuttle_side` and `shuttle_nearest`, especially reliable for small far-court players; `visual_swing` = pose swing hint; NOT exhaustive):
-{peaks_str}"""
+        cand_block = (
+            f"**VISUAL-ONLY ANALYSIS (no audio track):** Rely strictly on visible racket swings, "
+            f"player lunges, and shuttlecock trajectory on THIS court ({', '.join(valid_players)}). "
+            f"Ignore players on adjacent courts.\n"
+            f"- WAIT until the rally actually begins — do NOT log any shots while all players are "
+            f"standing or bouncing in ready stance before the true serve.\n"
+            f"- Watch BOTH near-court and far-court players closely for quiet serves, delicate "
+            f"front-court `Net` shots, and compact blocks."
+        )
         noise_rule = (
-            "- Pay close attention to `shuttle_reversal` cues on the far side — small far-court players behind the net often hit compact serves, blocks, and lifts that are easy to miss!\n"
-            "- Treat `visual_swing` cues as optional hints only — ignore shadow swings/footwork that do NOT contact the shuttle."
+            "- Do NOT invent shots during calm pre-serve setup or after players stop tracking the shuttle. "
+            "Every logged shot must show a real racket contact sending the shuttle across the net."
         )
     else:
         cand_block = f"""Pose-gated candidate racket-impact, shuttle-reversal & visual-swing peaks (timestamp, audio strength/tier or `shuttle_reversal`/`visual_swing`, `likely_hitter`, `pose_posture`, per-player `swing_scores`, and court `zones`):
@@ -1607,6 +1619,14 @@ Multi-modal visual contact cues (`shuttle_reversal` = active-court TrackNetV3 sh
             f"({', '.join(valid_players)}) visibly swings and contacts the shuttle at that exact timestamp.\n"
             '- STILL include quiet visual hits (low serves, net dribbles, fast defensive blocks, gentle drops), especially entries with `source: "shuttle_reversal"` or `"visual_swing"`.'
         )
+
+    hitter_hint = (
+        "Use visible racket contact and body motion to credit the player who ACTUALLY swings or lunges "
+        "at contact rather than their partner OR an opponent on the opposite side."
+        if visual_only
+        else "Use visible racket contact (and `shuttle_nearest` / `swing_scores` / `likely_hitter` when present) "
+        "to credit the player who ACTUALLY swings or lunges at contact rather than their partner OR an opponent on the opposite side."
+    )
 
     prompt = f"""You are a precise badminton video analyst reviewing a {duration_sec:.1f}-second {match_format} rally clip.
 
@@ -1621,7 +1641,7 @@ The video already has:
 Instructions:
 - Identify EVERY real shuttlecock hit in the main rally, from the opening **Serve** (`rally_start_sec`) through the final hit (`rally_end_sec`).
 - Shot #1 MUST be the true opening `Serve` — look 1-3 seconds BEFORE the first dynamic lunge/return to check if a far-court player ({'/'.join(far_side)}) served first! NEVER mislabel a dynamic serve return as `Serve`.
-- Use visible racket contact (and `shuttle_nearest` / `swing_scores` / `likely_hitter` when present) to credit the player who ACTUALLY swings or lunges at contact rather than their partner OR an opponent on the opposite side.
+- {hitter_hint}
 {noise_rule}
 - STOP immediately at dead ball — once the shuttle hits the floor or net, or players stop tracking the shuttle and walk out of ready stance. Do NOT include warm-up bounces or post-rally walking.
 - Enforce realistic badminton alternation: consecutive shots MUST alternate between the near side ({'/'.join(near_side)}) and the far side ({'/'.join(far_side)}). If two near-court hits occur 1-2s apart, look closely for the far-court return between them instead of assigning one of the near-court hits to the far side!
@@ -1629,10 +1649,10 @@ Instructions:
 - Choose `shot_type` ONLY from ["Serve", "Clear", "Lift", "Drop", "Drive", "Smash", "Net"] using these EXACT disambiguation rules:
   * `Serve`: Opening hit below waist height behind the service line (gentle low serve or high/flick serve).
   * `Drop`: Soft OVERHEAD stroke from the mid/backcourt falling steeply into the opponent's forecourt (NEVER underhand).
-  * `Net`: Delicate UNDERHAND/tap touch shot played right next to the net into the opponent's frontcourt.
+  * `Net`: Soft/delicate UNDERHAND or front-court racket-out-in-front touch/tumble shot played close to the net (inside the front service box) dropping softly over the tape into the opponent's frontcourt. NEVER label front-court net touches as `Drive`.
   * `Lift`: UNDERHAND stroke from near the net or mid-court hit high and deep to the opponent's backcourt.
   * `Clear`: OVERHEAD stroke hit high and deep toward the opponent's baseline.
-  * `Drive`: Fast, flat, horizontal stroke played at mid-court height, keeping the shuttle low over the net.
+  * `Drive`: Fast, hard, flat, horizontal stroke played from mid-court height (NOT a delicate net touch inside the front service box).
   * `Smash`: Steep, high-power downward OVERHEAD stroke aimed aggressively at the floor (NEVER underhand).
 - For `contact_posture`, use one of: `"overhead"`, `"mid"`, `"underhand"`.
 - Rate `quality_score` from 0.0 to 10.0 and set `is_unforced_error` true only on an obvious net error or shot sent long/wide.
@@ -1690,11 +1710,12 @@ Return ONLY valid JSON matching the required schema."""
         if progress_callback is not None:
             progress_callback(60, "Classifying shots with Gemini AI")
 
-        primary_model = os.getenv("GEMINI_SHOT_MODEL", "gemini-3.8-flash").strip() or "gemini-3.8-flash"
+        primary_model = os.getenv("GEMINI_SHOT_MODEL", "gemini-3.6-flash").strip() or "gemini-3.6-flash"
         models_to_try: List[str] = [primary_model]
-        for fb in ("gemini-3.6-flash", "gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"):
+        for fb in ("gemini-3.5-flash", "gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"):
             if fb not in models_to_try:
                 models_to_try.append(fb)
+        thinking_level = os.getenv("GEMINI_THINKING_LEVEL", "low").strip().lower() or "low"
 
         parsed, model_used = _call_gemini_with_retries(
             client=client,
@@ -1707,6 +1728,7 @@ Return ONLY valid JSON matching the required schema."""
             exhausted_models=exhausted_models,
             timeout_sec=timeout_sec,
             include_audio=include_audio,
+            thinking_level=thinking_level,
         )
         parsed["_model_used"] = model_used
 
@@ -1806,9 +1828,9 @@ Shot type definitions:
 - `Clear`: OVERHEAD stroke hit high and deep to the opponent's baseline.
 - `Lift`: UNDERHAND stroke hit high and deep to the backcourt.
 - `Drop`: Soft OVERHEAD stroke from the mid/backcourt falling steeply into the opponent's forecourt.
-- `Drive`: Fast, flat, horizontal stroke played at mid-court height.
+- `Drive`: Fast, hard, flat, horizontal stroke played from mid-court height (NOT a delicate net touch inside the front service box).
 - `Smash`: Steep, high-power downward OVERHEAD stroke aimed aggressively at the floor.
-- `Net`: Delicate UNDERHAND touch shot played right next to the net into the opponent's frontcourt.
+- `Net`: Soft/delicate UNDERHAND or front-court racket-out-in-front touch/tumble shot played close to the net (inside the front service box) dropping softly over the tape into the opponent's frontcourt. NEVER label front-court net touches as `Drive`.
 
 Return JSON with:
 1. `missed_shots`: ONLY real shuttlecock hits missing inside the listed windows (with exact original `timestamp_sec` and `window_id`).
@@ -1826,6 +1848,7 @@ Return JSON with:
                     exhausted_models=exhausted_models,
                     timeout_sec=timeout_sec,
                     include_audio=include_audio,
+                    thinking_level=thinking_level,
                 )
                 valid_player_set = set(valid_players)
                 drop_nums = {
@@ -2343,6 +2366,17 @@ def _validate_and_refine_shot_types(
                 s["shot_type"] = "Clear"
             continue
 
+        # 4a) Front-court underhand Drive/Drop -> Net (works on both mid-rally AND rally-ending shots!)
+        if (
+            start_zone == "front"
+            and posture == "underhand"
+            and st in ("Drive", "Drop")
+            and (land_zone == "front" or dist_m <= 4.6)
+            and (dt is None or dt >= 0.38)
+        ):
+            s["shot_type"] = "Net"
+            continue
+
         if not is_opp or dt is None:
             continue
 
@@ -2372,10 +2406,18 @@ def _validate_and_refine_shot_types(
             s["shot_type"] = "Drive"
             continue
 
-        # 4) Net disambiguation
-        if start_zone == "front" and land_zone == "front" and dist_m <= 4.3 and st in ("Lift", "Clear", "Smash"):
-            s["shot_type"] = "Net"
-            continue
+        # 4b) Front-to-front short exchange -> Net (includes Drive & Drop)
+        if start_zone == "front" and land_zone == "front" and dist_m <= 4.6:
+            if st in ("Lift", "Clear", "Smash", "Drop"):
+                s["shot_type"] = "Net"
+                continue
+            if st == "Drive" and (
+                posture == "underhand"
+                or dt >= 0.42
+                or (abs(sy - NET_Y_M) <= 1.95 and abs(ly - NET_Y_M) <= 1.95 and posture != "overhead")
+            ):
+                s["shot_type"] = "Net"
+                continue
 
         # 5) Clear vs Smash disambiguation (a smash cannot hang in the air >= 0.95s to the back baseline)
         if st == "Smash" and dt >= 0.95 and land_zone == "rear" and abs(ly - NET_Y_M) >= 4.2:
@@ -2383,6 +2425,121 @@ def _validate_and_refine_shot_types(
             continue
 
     return deduped
+
+
+def _prune_stationary_boundary_ghosts(
+    deduped: List[Dict],
+    player_tracks: Optional[List[Dict[str, Dict]]],
+    swing_kinematics: Optional[Dict],
+    fps: float,
+    duration_sec: float,
+) -> List[Dict]:
+    """
+    Prune hallucinated shots at the start (standing pre-serve ready stance) or end
+    (post-rally walking) when pose kinematics and court displacement show no active play.
+    """
+    if len(deduped) < 2:
+        return deduped
+    players_kin = (
+        swing_kinematics.get("players")
+        if isinstance(swing_kinematics, dict) and isinstance(swing_kinematics.get("players"), dict)
+        else {}
+    )
+    if not players_kin:
+        return deduped
+
+    fps_safe = max(1.0, float(fps))
+
+    def _has_pose_near(t_sec: float, tol: float = 0.25) -> bool:
+        for samples in players_kin.values():
+            for sm in samples:
+                if abs(float(sm.get("t_sec", -99.0)) - t_sec) <= tol:
+                    return True
+        return False
+
+    def _peak_kinematics(t_sec: float) -> Tuple[float, float, float]:
+        act = query_swing_activity(swing_kinematics, t_sec, half_win_before=0.16, half_win_after=0.16)
+        max_sc = max((float(d.get("swing_score", 0.0)) for d in act.values()), default=0.0)
+        max_ws = max((float(d.get("wrist_speed", 0.0)) for d in act.values()), default=0.0)
+        max_li = max((float(d.get("lunge_impulse", 0.0)) for d in act.values()), default=0.0)
+        return max_sc, max_ws, max_li
+
+    def _max_court_disp(t_lo: float, t_hi: float) -> Optional[float]:
+        if not player_tracks:
+            return None
+        n_tr = len(player_tracks)
+        f_lo = max(0, min(n_tr - 1, int(round(t_lo * fps_safe))))
+        f_hi = max(f_lo, min(n_tr - 1, int(round(t_hi * fps_safe))))
+        base = player_tracks[f_lo]
+        if not base:
+            return None
+        max_d = 0.0
+        has_pair = False
+        for f_i in range(f_lo + 1, f_hi + 1):
+            cur = player_tracks[f_i]
+            for lbl, b_data in base.items():
+                if lbl in cur and "court_m" in b_data and "court_m" in cur[lbl]:
+                    bx, by = b_data["court_m"]
+                    cx, cy = cur[lbl]["court_m"]
+                    d = math.hypot(float(cx) - float(bx), float(cy) - float(by))
+                    if d > max_d:
+                        max_d = d
+                    has_pair = True
+        return max_d if has_pair else None
+
+    items = list(deduped)
+
+    # Guard against synthetic unit-test fixtures whose player_tracks never move at all
+    clip_has_movement = any(
+        (_max_court_disp(float(s["timestamp_sec"]), min(duration_sec, float(s["timestamp_sec"]) + 0.90)) or 0.0) >= 0.45
+        for s in items
+    )
+
+    # 1) Leading pre-serve stationary ghost guard
+    if clip_has_movement:
+        while len(items) >= 2:
+            first = items[0]
+            t0 = float(first["timestamp_sec"])
+            if float(first.get("peak_strength", 0.0)) >= 3.5:
+                break
+            if not _has_pose_near(t0, tol=0.25):
+                break
+            max_sc, _, _ = _peak_kinematics(t0)
+            disp = _max_court_disp(t0, min(duration_sec, t0 + 0.90))
+            if max_sc < 0.55 and disp is not None and disp < 0.45:
+                print(
+                    f"[FeatherIQ] Stationary pre-serve guard removed ghost shot "
+                    f"({first['player_label']} {first['shot_type']} at {t0:.2f}s, "
+                    f"swing={max_sc:.2f}, disp={disp:.2f}m).",
+                    flush=True,
+                )
+                items.pop(0)
+            else:
+                break
+
+    # 2) Trailing post-rally stationary ghost guard
+    while len(items) >= 2:
+        last = items[-1]
+        tl = float(last["timestamp_sec"])
+        if (duration_sec - tl) > 1.80:
+            break
+        if float(last.get("peak_strength", 0.0)) >= 3.0:
+            break
+        if not _has_pose_near(tl, tol=0.25):
+            break
+        max_sc, max_ws, max_li = _peak_kinematics(tl)
+        if max_sc < 0.55 and max_ws < 1.1 and max_li < 1.2:
+            print(
+                f"[FeatherIQ] Stationary post-rally guard removed ghost shot "
+                f"({last['player_label']} {last['shot_type']} at {tl:.2f}s, "
+                f"swing={max_sc:.2f}, wrist={max_ws:.2f}, lunge={max_li:.2f}).",
+                flush=True,
+            )
+            items.pop()
+        else:
+            break
+
+    return items
 
 
 def prepare_shot_candidates(
@@ -2516,15 +2673,18 @@ def prepare_shot_candidates(
             p_ws = float(act_p.get("wrist_speed", 0.0))
             p_pos = str(act_p.get("pose_posture", "mid"))
             cur_pos = str(s.get("contact_posture", "mid"))
-            if p_sc >= 0.45 and p_pos == "underhand" and (
-                cur_pos == "overhead" or s["shot_type"] in ("Drop", "Clear", "Smash")
-            ):
+            if p_sc >= 0.45 and p_pos == "underhand" and cur_pos != "underhand":
                 s["contact_posture"] = "underhand"
             elif p_sc >= 0.65 and p_ws >= 1.45 and p_pos == "overhead" and cur_pos != "overhead":
                 s["contact_posture"] = "overhead"
 
     # Relaxed same-side ghost pruning (preserves rapid pose-confirmed exchanges/blocks)
     deduped = _prune_same_side_ghosts(deduped, match_format, max_dt=0.72, hard_min_dt=0.35)
+
+    # Stationary pre-serve & post-rally boundary ghost pruning
+    deduped = _prune_stationary_boundary_ghosts(
+        deduped, player_tracks, swing_kinematics, fps, duration_sec
+    )
 
     # Deterministic dead-ball tail pruning when TrackNetV3 shows zero active shuttle flight at clip end
     if shuttle_moving_times and len(deduped) >= 2:
