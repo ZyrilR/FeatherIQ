@@ -67,6 +67,17 @@ POSTURE_HEIGHT_BANDS: Dict[str, Tuple[float, float]] = {
     "underhand": (0.35, 1.35),
 }
 
+# Physically valid off-racket launch speed envelopes (km/h) per shot type
+SHOT_SPEED_BOUNDS_KMH: Dict[str, Tuple[float, float]] = {
+    "Serve": (25.0, 145.0),
+    "Net": (18.0, 95.0),
+    "Drop": (45.0, 210.0),
+    "Drive": (65.0, 320.0),
+    "Lift": (70.0, 250.0),
+    "Clear": (95.0, 310.0),
+    "Smash": (95.0, 460.0),
+}
+
 
 # ---------------------------------------------------------------------------
 # TrackNetV3 U-Net Architecture (matches weights/TrackNet_best.pt)
@@ -345,6 +356,22 @@ class _TrackNetWindowRunner:
             cv2.resize(cv2.cvtColor(fr, cv2.COLOR_BGR2RGB), (TRACKNET_WIDTH, TRACKNET_HEIGHT), interpolation=cv2.INTER_AREA)
             for fr in frames_bgr
         ]
+        return self.infer_rgb_512_sequence(rgb_list, median_rgb_512, mask_512, orig_w, orig_h, thresh_u8=thresh_u8)
+
+    def infer_rgb_512_sequence(
+        self,
+        rgb_list: List[np.ndarray],
+        median_rgb_512: np.ndarray,
+        mask_512: np.ndarray,
+        orig_w: int,
+        orig_h: int,
+        thresh_u8: int = 36,
+    ) -> List[List[Tuple[float, float, float]]]:
+        n = len(rgb_list)
+        if n == 0:
+            return []
+        w_scaler = float(orig_w) / float(TRACKNET_WIDTH)
+        h_scaler = float(orig_h) / float(TRACKNET_HEIGHT)
         median_chw = np.moveaxis(median_rgb_512, -1, 0)
 
         acc_hm = [np.zeros((TRACKNET_HEIGHT, TRACKNET_WIDTH), dtype=np.float32) for _ in range(n)]
@@ -355,40 +382,49 @@ class _TrackNetWindowRunner:
         if n > self.seq_len and starts[-1] + self.seq_len < n:
             starts.append(n - self.seq_len)
 
+        batch_sz = 8 if self.device.type == "cuda" else 1
         with torch.no_grad():
-            for st in starts:
-                chunk_indices: List[int] = []
-                chunk_rgb: List[np.ndarray] = []
-                for j in range(self.seq_len):
-                    idx = min(n - 1, st + j)
-                    chunk_indices.append(idx)
-                    chunk_rgb.append(rgb_list[idx])
+            for b_i in range(0, len(starts), batch_sz):
+                batch_starts = starts[b_i : b_i + batch_sz]
+                batch_arrs: List[np.ndarray] = []
+                batch_meta: List[Tuple[int, List[int]]] = []
+                for st in batch_starts:
+                    chunk_indices: List[int] = []
+                    chunk_rgb: List[np.ndarray] = []
+                    for j in range(self.seq_len):
+                        idx = min(n - 1, st + j)
+                        chunk_indices.append(idx)
+                        chunk_rgb.append(rgb_list[idx])
 
-                planes: List[np.ndarray] = []
-                if self.bg_mode == "concat":
-                    planes.append(median_chw)
-                for rgb in chunk_rgb:
-                    if self.bg_mode == "subtract":
-                        diff = np.clip(np.sum(np.abs(rgb.astype(np.float32) - median_rgb_512), axis=2), 0.0, 255.0)
-                        planes.append(diff[np.newaxis, :, :])
-                    elif self.bg_mode == "subtract_concat":
-                        diff = np.clip(np.sum(np.abs(rgb.astype(np.float32) - median_rgb_512), axis=2), 0.0, 255.0)
-                        chw = np.moveaxis(rgb.astype(np.float32), -1, 0)
-                        planes.append(np.concatenate([chw, diff[np.newaxis, :, :]], axis=0))
-                    else:
-                        planes.append(np.moveaxis(rgb.astype(np.float32), -1, 0))
+                    planes: List[np.ndarray] = []
+                    if self.bg_mode == "concat":
+                        planes.append(median_chw)
+                    for rgb in chunk_rgb:
+                        if self.bg_mode == "subtract":
+                            diff = np.clip(np.sum(np.abs(rgb.astype(np.float32) - median_rgb_512), axis=2), 0.0, 255.0)
+                            planes.append(diff[np.newaxis, :, :])
+                        elif self.bg_mode == "subtract_concat":
+                            diff = np.clip(np.sum(np.abs(rgb.astype(np.float32) - median_rgb_512), axis=2), 0.0, 255.0)
+                            chw = np.moveaxis(rgb.astype(np.float32), -1, 0)
+                            planes.append(np.concatenate([chw, diff[np.newaxis, :, :]], axis=0))
+                        else:
+                            planes.append(np.moveaxis(rgb.astype(np.float32), -1, 0))
 
-                arr = (np.concatenate(planes, axis=0) / 255.0).astype(np.float32)
-                tensor = torch.from_numpy(arr).unsqueeze(0).to(self.device)
-                preds = self.model(tensor).squeeze(0).detach().cpu().numpy()
+                    batch_arrs.append((np.concatenate(planes, axis=0) / 255.0).astype(np.float32))
+                    batch_meta.append((st, chunk_indices))
 
-                for j in range(self.seq_len):
-                    orig_i = chunk_indices[j]
-                    if st + j >= n:
-                        continue
-                    wt = 0.25 if (self.seq_len > 2 and (j == 0 or j == self.seq_len - 1)) else 1.0
-                    acc_hm[orig_i] += preds[j] * wt
-                    acc_wt[orig_i] += wt
+                tensor = torch.from_numpy(np.stack(batch_arrs, axis=0)).to(self.device)
+                preds_batch = self.model(tensor).detach().cpu().numpy()
+
+                for b_k, (st, chunk_indices) in enumerate(batch_meta):
+                    preds = preds_batch[b_k]
+                    for j in range(self.seq_len):
+                        orig_i = chunk_indices[j]
+                        if st + j >= n:
+                            continue
+                        wt = 0.25 if (self.seq_len > 2 and (j == 0 or j == self.seq_len - 1)) else 1.0
+                        acc_hm[orig_i] += preds[j] * wt
+                        acc_wt[orig_i] += wt
 
         out_cands: List[List[Tuple[float, float, float]]] = []
         for i in range(n):
@@ -477,15 +513,15 @@ def extract_motion_blob_candidates(
             & (g_cur >= bright_thresh)
         ).astype(np.uint8) * 255
 
-        # Exclude inner player torsos slightly shrunk horizontally so rackets aren't erased
+        # Exclude full padded player boxes so swinging rackets, arms, and white shoes never fake shuttle blobs
         if player_boxes_per_frame and i < len(player_boxes_per_frame):
             for x1, y1, x2, y2 in player_boxes_per_frame[i]:
                 bw = max(4.0, float(x2) - float(x1))
                 bh = max(8.0, float(y2) - float(y1))
-                ix0 = max(0, min(fw - 1, int(round(x1 + 0.14 * bw))))
-                ix1 = max(ix0, min(fw, int(round(x2 - 0.14 * bw))))
-                iy0 = max(0, min(fh - 1, int(round(y1 + 0.08 * bh))))
-                iy1 = max(iy0, min(fh, int(round(y2))))
+                ix0 = max(0, min(fw - 1, int(round(x1 - 0.12 * bw))))
+                ix1 = max(ix0, min(fw, int(round(x2 + 0.12 * bw))))
+                iy0 = max(0, min(fh - 1, int(round(y1 - 0.08 * bh))))
+                iy1 = max(iy0, min(fh, int(round(y2 + 0.05 * bh))))
                 if ix1 > ix0 and iy1 > iy0:
                     mask[iy0:iy1, ix0:ix1] = 0
 
@@ -689,6 +725,384 @@ def _estimate_median_background(
     return med_bgr, med_gray
 
 
+def _side_of_slot(slot: str, match_format: str) -> str:
+    if match_format == "singles":
+        return "near" if slot == "P1" else "far"
+    return "near" if slot in ("P1", "P2") else "far"
+
+
+def extract_shuttle_turnaround_events(
+    detections_by_frame: Dict[int, List[Tuple[float, float, float]]],
+    player_tracks: Optional[List[Dict[str, Dict]]],
+    H_inv_list: List[np.ndarray],
+    fps: float,
+    orig_w: int,
+    orig_h: int,
+    match_format: str = "doubles",
+) -> Dict:
+    """
+    Link active-court TrackNetV3 shuttle detections across the full clip and extract:
+      - `turnarounds`: velocity/direction reversal timestamps with court side & nearest player
+      - `active_rally_bounds`: (first_moving_t, last_moving_t) from verified moving arcs
+      - `moving_times`: sorted timestamps of verified moving shuttle detections
+      - `track_points`: linked [(frame_idx, t_sec, u_px, v_px, conf), ...]
+    """
+    fps_safe = max(1.0, float(fps))
+    empty = {
+        "turnarounds": [],
+        "active_rally_bounds": None,
+        "moving_times": [],
+        "track_points": [],
+    }
+    if not detections_by_frame:
+        return empty
+
+    # 1) Greedy kinematic continuity linking across sampled frames
+    sorted_frames = sorted(detections_by_frame.keys())
+    max_speed_px_s = max(1400.0, 2.6 * float(max(orig_w, orig_h)))
+    linked: List[Tuple[int, float, float, float, float]] = []  # (f, t, u, v, conf)
+
+    for f_i in sorted_frames:
+        cands = detections_by_frame.get(f_i) or []
+        if not cands:
+            continue
+        t_cur = float(f_i) / fps_safe
+        if not linked:
+            best = max(cands, key=lambda c: c[2])
+            linked.append((f_i, t_cur, float(best[0]), float(best[1]), float(best[2])))
+            continue
+
+        pf, pt, pu, pv, _ = linked[-1]
+        dt = t_cur - pt
+        if dt <= 1e-4:
+            continue
+        if dt > 0.28:
+            # New segment after occlusion/gap: pick highest confidence candidate
+            best = max(cands, key=lambda c: c[2])
+            linked.append((f_i, t_cur, float(best[0]), float(best[1]), float(best[2])))
+            continue
+
+        max_step = max(80.0, max_speed_px_s * dt)
+        # Predict position from previous velocity if available
+        pred_u, pred_v = pu, pv
+        if len(linked) >= 2 and (pt - linked[-2][1]) <= 0.20:
+            dt_p = max(1e-3, pt - linked[-2][1])
+            pred_u = pu + ((pu - linked[-2][2]) / dt_p) * dt
+            pred_v = pv + ((pv - linked[-2][3]) / dt_p) * dt
+
+        best_c = None
+        best_cost = float("inf")
+        for cx, cy, cf in cands:
+            step = math.hypot(cx - pu, cy - pv)
+            if step > max_step:
+                continue
+            pred_err = math.hypot(cx - pred_u, cy - pred_v)
+            cost = 0.65 * pred_err + 0.35 * step - 60.0 * float(cf)
+            if cost < best_cost:
+                best_cost = cost
+                best_c = (cx, cy, cf)
+
+        if best_c is not None:
+            linked.append((f_i, t_cur, float(best_c[0]), float(best_c[1]), float(best_c[2])))
+        elif dt >= 0.14:
+            best = max(cands, key=lambda c: c[2])
+            linked.append((f_i, t_cur, float(best[0]), float(best[1]), float(best[2])))
+
+    if len(linked) < 3:
+        return empty
+
+    # 2) Segment into continuous flight arcs (dt <= 0.25s) and filter out stationary/stuck noise
+    segments: List[List[Tuple[int, float, float, float, float]]] = []
+    cur_seg = [linked[0]]
+    for pt_cur in linked[1:]:
+        if (pt_cur[1] - cur_seg[-1][1]) <= 0.25:
+            cur_seg.append(pt_cur)
+        else:
+            segments.append(cur_seg)
+            cur_seg = [pt_cur]
+    segments.append(cur_seg)
+
+    moving_pts: List[Tuple[int, float, float, float, float]] = []
+    moving_segments: List[List[Tuple[int, float, float, float, float]]] = []
+    for seg in segments:
+        if len(seg) < 3:
+            continue
+        # Reject static blobs whose total bounding span is tiny
+        us = [p[2] for p in seg]
+        vs = [p[3] for p in seg]
+        span = math.hypot(max(us) - min(us), max(vs) - min(vs))
+        if span < 24.0:
+            continue
+        moving_segments.append(seg)
+        moving_pts.extend(seg)
+
+    if not moving_pts:
+        return empty
+
+    moving_times = sorted(p[1] for p in moving_pts)
+    active_bounds = (round(moving_times[0], 3), round(moving_times[-1], 3))
+
+    def _nearest_player_and_side(f_idx: int, u_px: float, v_px: float) -> Tuple[Optional[str], str]:
+        best_lbl: Optional[str] = None
+        best_norm_d = float("inf")
+        if player_tracks and 0 <= f_idx < len(player_tracks):
+            pdata = player_tracks[f_idx]
+            for lbl, d in pdata.items():
+                bb = d.get("bbox")
+                if isinstance(bb, (list, tuple)) and len(bb) == 4:
+                    cx = 0.5 * (float(bb[0]) + float(bb[2]))
+                    cy = float(bb[1]) + 0.35 * (float(bb[3]) - float(bb[1]))
+                    bh = max(40.0, float(bb[3]) - float(bb[1]))
+                else:
+                    hp = d.get("head_px") or d.get("foot_px")
+                    if hp is None:
+                        continue
+                    cx, cy = float(hp[0]), float(hp[1])
+                    bh = 120.0
+                nd = math.hypot(u_px - cx, v_px - cy) / bh
+                if nd < best_norm_d:
+                    best_norm_d = nd
+                    best_lbl = lbl
+
+        if best_lbl is not None and best_norm_d <= 2.35:
+            return best_lbl, _side_of_slot(best_lbl, match_format)
+
+        # Geometric fallback via net floor line
+        y_net_px = 0.52 * float(orig_h)
+        if H_inv_list:
+            H_inv_f = H_inv_list[min(max(0, f_idx), len(H_inv_list) - 1)]
+            np_pt = _project_ground_to_image(H_inv_f, COURT_WIDTH_M * 0.5, NET_Y_M)
+            if np_pt is not None:
+                y_net_px = float(np_pt[1])
+        side_geo = "far" if v_px <= (y_net_px + 20.0) else "near"
+        return best_lbl if best_norm_d <= 3.5 else None, side_geo
+
+    # 3) Detect direction reversals & launch kinks inside moving flight segments
+    raw_events: List[Dict] = []
+    for seg_idx, seg in enumerate(moving_segments):
+        n_s = len(seg)
+        # Segment start after a >= 0.25s pause with fast initial launch
+        if seg_idx == 0 or (seg[0][1] - moving_segments[seg_idx - 1][-1][1]) >= 0.25:
+            if n_s >= 3:
+                dt0 = max(1e-3, seg[2][1] - seg[0][1])
+                sp0 = math.hypot(seg[2][2] - seg[0][2], seg[2][3] - seg[0][3]) / dt0
+                if sp0 >= 140.0:
+                    lbl0, side0 = _nearest_player_and_side(seg[0][0], seg[0][2], seg[0][3])
+                    raw_events.append(
+                        {
+                            "t_sec": round(seg[0][1], 3),
+                            "frame": int(seg[0][0]),
+                            "u_px": round(seg[0][2], 1),
+                            "v_px": round(seg[0][3], 1),
+                            "side": side0,
+                            "nearest_player": lbl0,
+                            "angle_deg": 180.0,
+                            "conf": round(seg[0][4], 3),
+                            "score": 1.6 + min(1.5, sp0 / 400.0),
+                        }
+                    )
+
+        for k in range(1, n_s - 1):
+            k_prev = max(0, k - 2)
+            k_next = min(n_s - 1, k + 2)
+            dt_in = seg[k][1] - seg[k_prev][1]
+            dt_out = seg[k_next][1] - seg[k][1]
+            if dt_in <= 1e-3 or dt_out <= 1e-3 or dt_in > 0.30 or dt_out > 0.30:
+                continue
+            vx_in = (seg[k][2] - seg[k_prev][2]) / dt_in
+            vy_in = (seg[k][3] - seg[k_prev][3]) / dt_in
+            vx_out = (seg[k_next][2] - seg[k][2]) / dt_out
+            vy_out = (seg[k_next][3] - seg[k][3]) / dt_out
+            sp_in = math.hypot(vx_in, vy_in)
+            sp_out = math.hypot(vx_out, vy_out)
+            if sp_in < 38.0 or sp_out < 50.0:
+                continue
+
+            cos_ang = max(-1.0, min(1.0, (vx_in * vx_out + vy_in * vy_out) / (sp_in * sp_out)))
+            ang_deg = math.degrees(math.acos(cos_ang))
+            upward_kink = (vy_in > 25.0 and vy_out < -65.0)
+            sharp_reversal = (ang_deg >= 72.0)
+            speed_burst = (ang_deg >= 42.0 and sp_out >= 1.9 * sp_in and sp_out >= 180.0)
+            if not (sharp_reversal or upward_kink or speed_burst):
+                continue
+
+            lbl_k, side_k = _nearest_player_and_side(seg[k][0], seg[k][2], seg[k][3])
+            score_k = (ang_deg / 90.0) + (0.6 if upward_kink else 0.0) + min(1.0, sp_out / 500.0)
+            raw_events.append(
+                {
+                    "t_sec": round(seg[k][1], 3),
+                    "frame": int(seg[k][0]),
+                    "u_px": round(seg[k][2], 1),
+                    "v_px": round(seg[k][3], 1),
+                    "side": side_k,
+                    "nearest_player": lbl_k,
+                    "angle_deg": round(ang_deg, 1),
+                    "conf": round(seg[k][4], 3),
+                    "score": score_k,
+                }
+            )
+
+    # 4) Refractory non-maximum suppression (keep sharpest reversal inside 0.26s)
+    raw_events.sort(key=lambda e: e["score"], reverse=True)
+    kept_events: List[Dict] = []
+    for ev in raw_events:
+        if any(abs(ev["t_sec"] - ke["t_sec"]) < 0.26 for ke in kept_events):
+            continue
+        ev_clean = {k: v for k, v in ev.items() if k != "score"}
+        kept_events.append(ev_clean)
+    kept_events.sort(key=lambda e: e["t_sec"])
+
+    return {
+        "turnarounds": kept_events,
+        "active_rally_bounds": active_bounds,
+        "moving_times": moving_times,
+        "track_points": moving_pts,
+    }
+
+
+def track_shuttle_full_clip(
+    video_path: Path,
+    player_tracks: List[Dict[str, Dict]],
+    H_inv_list: List[np.ndarray],
+    fps: float,
+    total_frames: int,
+    orig_w: int,
+    orig_h: int,
+    match_format: str = "doubles",
+    f_px: Optional[float] = None,
+    z_far_m: Optional[float] = None,
+    weights_path: Optional[Path] = None,
+    target_fps: float = 30.0,
+    force_cpu: bool = False,
+) -> Optional[Dict]:
+    """
+    Run full-clip active-court masked TrackNetV3 (CUDA only by default, ~2-4s on T4)
+    before Gemini shot classification to extract shuttle direction reversals, active
+    rally start/end bounds, and cached per-frame shuttle candidates reused by the speed ODE.
+    """
+    if total_frames <= 0 or not H_inv_list:
+        return None
+    if not force_cpu and not torch.cuda.is_available():
+        return None
+
+    w_path = ensure_tracknet_weights(weights_path)
+    if w_path is None:
+        return None
+    try:
+        runner = _TrackNetWindowRunner(w_path)
+    except Exception as exc:
+        print(f"[FeatherIQ] Warning: Full-clip TrackNetV3 init failed ({exc}); skipping.", flush=True)
+        return None
+
+    fps_safe = max(1.0, float(fps))
+    duration_sec = float(total_frames) / fps_safe
+    eff_target_fps = float(target_fps) if duration_sec <= 45.0 else min(float(target_fps), 20.0)
+    step = max(1, int(round(fps_safe / max(10.0, eff_target_fps))))
+    med_bgr, med_gray = _estimate_median_background(video_path, total_frames, max_samples=30)
+    if med_bgr is None or med_gray is None:
+        return None
+
+    med_rgb_512 = cv2.resize(
+        cv2.cvtColor(med_bgr, cv2.COLOR_BGR2RGB),
+        (TRACKNET_WIDTH, TRACKNET_HEIGHT),
+        interpolation=cv2.INTER_AREA,
+    ).astype(np.float32)
+
+    static_mask = build_active_court_airspace_mask(H_inv_list[0], orig_w, orig_h, f_px=f_px, z_far_m=z_far_m)
+    is_static_cam = all(np.array_equal(H_inv_list[0], H_i) for H_i in H_inv_list[:: max(1, len(H_inv_list) // 16)])
+
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        return None
+
+    sampled_indices: List[int] = []
+    sampled_rgb_512: List[np.ndarray] = []
+    m_union = static_mask.copy() if is_static_cam else np.zeros_like(static_mask)
+    try:
+        f_idx = 0
+        while f_idx < total_frames:
+            ok, fr = cap.read()
+            if not ok or fr is None:
+                break
+            if f_idx % step == 0:
+                sampled_indices.append(f_idx)
+                sampled_rgb_512.append(
+                    cv2.resize(
+                        cv2.cvtColor(fr, cv2.COLOR_BGR2RGB),
+                        (TRACKNET_WIDTH, TRACKNET_HEIGHT),
+                        interpolation=cv2.INTER_AREA,
+                    )
+                )
+                if not is_static_cam:
+                    H_inv_f = H_inv_list[min(f_idx, len(H_inv_list) - 1)]
+                    m_f = build_active_court_airspace_mask(H_inv_f, orig_w, orig_h, f_px=f_px, z_far_m=z_far_m)
+                    m_union = cv2.bitwise_or(m_union, m_f)
+            f_idx += 1
+    finally:
+        cap.release()
+
+    if len(sampled_rgb_512) < 4:
+        return None
+
+    mask_512 = cv2.resize(m_union, (TRACKNET_WIDTH, TRACKNET_HEIGHT), interpolation=cv2.INTER_NEAREST)
+    raw_cands = runner.infer_rgb_512_sequence(sampled_rgb_512, med_rgb_512, mask_512, orig_w, orig_h)
+    del runner
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+    # Global static-hotspot suppression (> 12% of sampled frames in any 12px cell)
+    grid_counts: Dict[Tuple[int, int], int] = {}
+    for c_list in raw_cands:
+        seen_cells: set[Tuple[int, int]] = set()
+        for cx, cy, _ in c_list:
+            cell = (int(cx // 12.0), int(cy // 12.0))
+            if cell not in seen_cells:
+                grid_counts[cell] = grid_counts.get(cell, 0) + 1
+                seen_cells.add(cell)
+
+    hs_thresh = max(8, int(round(0.12 * len(raw_cands))))
+    hotspot_pts = [((gx + 0.5) * 12.0, (gy + 0.5) * 12.0) for (gx, gy), cnt in grid_counts.items() if cnt >= hs_thresh]
+    cleaned_cands = _suppress_static_hotspots(raw_cands, hotspot_pts, radius_px=12.0)
+
+    per_frame_cands: Dict[int, List[Tuple[float, float, float]]] = {}
+    non_empty = 0
+    for f_i, c_list in zip(sampled_indices, cleaned_cands):
+        per_frame_cands[f_i] = c_list
+        if c_list:
+            non_empty += 1
+
+    ev_info = extract_shuttle_turnaround_events(
+        detections_by_frame=per_frame_cands,
+        player_tracks=player_tracks,
+        H_inv_list=H_inv_list,
+        fps=fps_safe,
+        orig_w=orig_w,
+        orig_h=orig_h,
+        match_format=match_format,
+    )
+    det_pct = 100.0 * non_empty / max(1, len(sampled_indices))
+    bounds_str = (
+        f"{ev_info['active_rally_bounds'][0]:.2f}s..{ev_info['active_rally_bounds'][1]:.2f}s"
+        if ev_info["active_rally_bounds"]
+        else "none"
+    )
+    print(
+        f"[FeatherIQ] Full-clip TrackNetV3: {len(sampled_indices)} frames @ ~{fps_safe / step:.1f} Hz, "
+        f"det={det_pct:.1f}%, hotspots_suppressed={len(hotspot_pts)}, "
+        f"turnarounds={len(ev_info['turnarounds'])}, active_span={bounds_str}",
+        flush=True,
+    )
+    return {
+        "per_frame_cands": per_frame_cands,
+        "sampled_indices": sampled_indices,
+        "step": step,
+        "med_bgr": med_bgr,
+        "med_gray": med_gray,
+        "hotspot_pts": hotspot_pts,
+        **ev_info,
+    }
+
+
 def track_shuttle_post_hit_windows(
     video_path: Path,
     shots_raw: List[Dict],
@@ -703,24 +1117,35 @@ def track_shuttle_post_hit_windows(
     swing_kinematics: Optional[Dict] = None,
     use_tracknet: bool = True,
     weights_path: Optional[Path] = None,
+    precomputed_tracknet: Optional[Dict] = None,
 ) -> List[Dict]:
     """
-    Track the shuttlecock inside short post-hit windows [t_hit - 0.04s, t_hit + 0.45s]
-    masked to the calibrated active-court ROI. Returns one dict per shot:
-      {"obs": [(t_rel_s, u_px, v_px, conf), ...], "source": "tracknet"|"motion_blob"|"none"}
+    Track the shuttlecock inside short post-hit windows [t_hit - 0.03s, min(t_hit + 0.70s, t_next + 0.02s)]
+    masked to the calibrated active-court ROI. Reuses full-clip TrackNetV3 detections when provided
+    so TrackNetV3 never runs twice. Returns one dict per shot:
+      {"obs": [(t_rel_s, u_px, v_px, conf), ...], "source": "tracknet"|"motion_blob"|"none", "wrist_px": ...}
     """
     n_shots = len(shots_raw)
-    empty_out = [{"obs": [], "source": "none"} for _ in range(n_shots)]
+    empty_out = [{"obs": [], "source": "none", "wrist_px": None} for _ in range(n_shots)]
     if n_shots == 0 or total_frames <= 0 or not H_inv_list:
         return empty_out
 
     fps_safe = max(1.0, float(fps))
-    med_bgr, med_gray = _estimate_median_background(video_path, total_frames, max_samples=30)
+    pre_cands_map: Optional[Dict[int, List[Tuple[float, float, float]]]] = None
+    if isinstance(precomputed_tracknet, dict) and isinstance(precomputed_tracknet.get("per_frame_cands"), dict):
+        pre_cands_map = precomputed_tracknet["per_frame_cands"]
+        med_bgr = precomputed_tracknet.get("med_bgr")
+        med_gray = precomputed_tracknet.get("med_gray")
+    else:
+        med_bgr, med_gray = None, None
+
+    if med_bgr is None or med_gray is None:
+        med_bgr, med_gray = _estimate_median_background(video_path, total_frames, max_samples=30)
     if med_bgr is None or med_gray is None:
         return empty_out
 
     runner: Optional[_TrackNetWindowRunner] = None
-    if use_tracknet:
+    if use_tracknet and pre_cands_map is None:
         w_path = ensure_tracknet_weights(weights_path)
         if w_path is not None:
             try:
@@ -751,15 +1176,74 @@ def track_shuttle_post_hit_windows(
     try:
         for i, s in enumerate(shots_raw):
             t_hit = float(s.get("timestamp_sec", 0.0))
-            t_end = t_hit + 0.45
+            t_end = t_hit + 0.70
             if i + 1 < n_shots:
                 t_next = float(shots_raw[i + 1].get("timestamp_sec", t_end))
-                t_end = min(t_end, max(t_hit + 0.16, t_next + 0.03))
-            f_lo = max(0, int(math.floor((t_hit - 0.04) * fps_safe)))
+                t_end = min(t_end, max(t_hit + 0.16, t_next + 0.02))
+            f_lo = max(0, int(math.floor((t_hit - 0.03) * fps_safe)))
             f_hi = min(total_frames - 1, int(math.ceil(t_end * fps_safe)))
             if f_hi - f_lo < 2:
                 raw_window_data.append({"skip": True})
                 continue
+
+            # Resolve release anchor (prefer pose wrist_px near t_hit)
+            hit_f = max(0, min(max(0, total_frames - 1), int(round(t_hit * fps_safe))))
+            hitter = str(s.get("player_label", "P1"))
+            wrist_px: Optional[Tuple[float, float]] = None
+            if isinstance(swing_kinematics, dict):
+                samples = (swing_kinematics.get("players") or {}).get(hitter) or []
+                best_sm = None
+                for sm in samples:
+                    dt_sm = abs(float(sm.get("t_sec", -99.0)) - t_hit)
+                    if dt_sm <= 0.16 and sm.get("wrist_px") is not None:
+                        if best_sm is None or dt_sm < abs(float(best_sm["t_sec"]) - t_hit):
+                            best_sm = sm
+                if best_sm is not None:
+                    wp = best_sm["wrist_px"]
+                    wrist_px = (float(wp[0]), float(wp[1]))
+
+            release_px = wrist_px
+            if release_px is None and player_tracks and hit_f < len(player_tracks) and hitter in player_tracks[hit_f]:
+                hp = player_tracks[hit_f][hitter].get("head_px")
+                fp = player_tracks[hit_f][hitter].get("foot_px")
+                if hp is not None:
+                    release_px = (float(hp[0]), float(hp[1]))
+                elif fp is not None:
+                    release_px = (float(fp[0]), float(fp[1]) - 90.0)
+            if release_px is None:
+                release_px = (0.5 * orig_w, 0.5 * orig_h)
+
+            H_inv_hit = H_inv_list[min(hit_f, len(H_inv_list) - 1)]
+            sx_m = float(s.get("start_x_m", 3.05))
+            sy_m = float(s.get("start_y_m", 10.0))
+            lx_m = float(s.get("landing_x_m", 3.05))
+            ly_m = float(s.get("landing_y_m", 3.0 if sy_m >= NET_Y_M else 10.4))
+            p_start = _project_ground_to_image(H_inv_hit, sx_m, sy_m) or release_px
+            p_land = _project_ground_to_image(H_inv_hit, lx_m, ly_m) or (0.5 * orig_w, 0.3 * orig_h)
+            exp_dir = (p_land[0] - p_start[0], p_land[1] - p_start[1])
+            ppm_x_ref, _ = compute_vertical_ppm(H_inv_hit, sx_m, sy_m)
+
+            # Fast path: slice directly from precomputed full-clip TrackNetV3 detections
+            if pre_cands_map is not None:
+                tn_rel_times: List[float] = []
+                tn_cands_slice: List[List[Tuple[float, float, float]]] = []
+                for f_i in range(f_lo, f_hi + 1):
+                    if f_i in pre_cands_map:
+                        tn_rel_times.append((float(f_i) / fps_safe) - t_hit)
+                        tn_cands_slice.append(pre_cands_map[f_i])
+                if len(tn_cands_slice) >= 3:
+                    pre_obs = _select_post_hit_tracklet(
+                        tn_cands_slice, tn_rel_times, release_px, exp_dir, ppm_x_ref, min_points=3
+                    )
+                    if len(pre_obs) >= 3:
+                        raw_window_data.append(
+                            {
+                                "skip": False,
+                                "precomputed_obs": pre_obs,
+                                "wrist_px": wrist_px,
+                            }
+                        )
+                        continue
 
             frames_bgr: List[np.ndarray] = []
             rel_times: List[float] = []
@@ -792,42 +1276,6 @@ def track_shuttle_post_hit_windows(
                 raw_window_data.append({"skip": True})
                 continue
 
-            # Resolve release anchor (prefer pose wrist_px near t_hit)
-            hit_f = max(0, min(max(0, total_frames - 1), int(round(t_hit * fps_safe))))
-            hitter = str(s.get("player_label", "P1"))
-            release_px: Optional[Tuple[float, float]] = None
-            if isinstance(swing_kinematics, dict):
-                samples = (swing_kinematics.get("players") or {}).get(hitter) or []
-                best_sm = None
-                for sm in samples:
-                    dt_sm = abs(float(sm.get("t_sec", -99.0)) - t_hit)
-                    if dt_sm <= 0.16 and sm.get("wrist_px") is not None:
-                        if best_sm is None or dt_sm < abs(float(best_sm["t_sec"]) - t_hit):
-                            best_sm = sm
-                if best_sm is not None:
-                    wp = best_sm["wrist_px"]
-                    release_px = (float(wp[0]), float(wp[1]))
-
-            if release_px is None and player_tracks and hit_f < len(player_tracks) and hitter in player_tracks[hit_f]:
-                hp = player_tracks[hit_f][hitter].get("head_px")
-                fp = player_tracks[hit_f][hitter].get("foot_px")
-                if hp is not None:
-                    release_px = (float(hp[0]), float(hp[1]))
-                elif fp is not None:
-                    release_px = (float(fp[0]), float(fp[1]) - 90.0)
-            if release_px is None:
-                release_px = (0.5 * orig_w, 0.5 * orig_h)
-
-            H_inv_hit = H_inv_list[min(hit_f, len(H_inv_list) - 1)]
-            sx_m = float(s.get("start_x_m", 3.05))
-            sy_m = float(s.get("start_y_m", 10.0))
-            lx_m = float(s.get("landing_x_m", 3.05))
-            ly_m = float(s.get("landing_y_m", 3.0 if sy_m >= NET_Y_M else 10.4))
-            p_start = _project_ground_to_image(H_inv_hit, sx_m, sy_m) or release_px
-            p_land = _project_ground_to_image(H_inv_hit, lx_m, ly_m) or (0.5 * orig_w, 0.3 * orig_h)
-            exp_dir = (p_land[0] - p_start[0], p_land[1] - p_start[1])
-            ppm_x_ref, _ = compute_vertical_ppm(H_inv_hit, sx_m, sy_m)
-
             tn_cands: Optional[List[List[Tuple[float, float, float]]]] = None
             if runner is not None:
                 m_union = np.zeros_like(static_mask)
@@ -852,6 +1300,7 @@ def track_shuttle_post_hit_windows(
                     "win_masks": win_masks,
                     "win_boxes": win_boxes,
                     "release_px": release_px,
+                    "wrist_px": wrist_px,
                     "exp_dir": exp_dir,
                     "ppm_x_ref": ppm_x_ref,
                     "tn_cands": tn_cands,
@@ -872,12 +1321,23 @@ def track_shuttle_post_hit_windows(
     mb_hits = 0
     for wd in raw_window_data:
         if wd.get("skip"):
-            results.append({"obs": [], "source": "none"})
+            results.append({"obs": [], "source": "none", "wrist_px": None})
+            continue
+
+        if wd.get("precomputed_obs"):
+            tn_hits += 1
+            results.append(
+                {
+                    "obs": wd["precomputed_obs"],
+                    "source": "tracknet",
+                    "wrist_px": wd.get("wrist_px"),
+                }
+            )
             continue
 
         obs: List[Tuple[float, float, float, float]] = []
         source = "none"
-        if wd["tn_cands"] is not None:
+        if wd.get("tn_cands") is not None:
             filtered = _suppress_static_hotspots(wd["tn_cands"], hotspot_pts, radius_px=12.0)
             obs = _select_post_hit_tracklet(
                 filtered, wd["rel_times"], wd["release_px"], wd["exp_dir"], wd["ppm_x_ref"], min_points=3
@@ -894,14 +1354,14 @@ def track_shuttle_post_hit_windows(
                 player_boxes_per_frame=wd["win_boxes"],
             )
             mb_obs = _select_post_hit_tracklet(
-                mb_cands, wd["rel_times"], wd["release_px"], wd["exp_dir"], wd["ppm_x_ref"], min_points=3
+                mb_cands, wd["rel_times"], wd["release_px"], wd["exp_dir"], wd["ppm_x_ref"], min_points=4
             )
-            if len(mb_obs) >= 3:
+            if len(mb_obs) >= 4:
                 obs = mb_obs
                 source = "motion_blob"
                 mb_hits += 1
 
-        results.append({"obs": obs, "source": source})
+        results.append({"obs": obs, "source": source, "wrist_px": wd.get("wrist_px")})
 
     print(
         f"[FeatherIQ] Windowed shuttle tracking: {tn_hits} TrackNetV3, "
@@ -997,15 +1457,17 @@ def solve_shuttle_speed_from_observations(
     end_posture: str = "mid",
     has_opp_endpoint: bool = True,
     shot_label: str = "",
+    wrist_px: Optional[Tuple[float, float]] = None,
+    H_hit: Optional[np.ndarray] = None,
 ) -> Tuple[Optional[float], str]:
     """
-    Jointly fit (v0_mps, theta_deg, t_offset_s) on the Cohen & Clanet 2D drag ODE
+    Jointly fit (v0_mps, theta_deg, t_offset_s[, psi_off_deg]) on the Cohen & Clanet 2D drag ODE
     anchored to observed 2D shuttle pixels (t_rel_s, u_px, v_px, conf), optional
     opposite-side endpoint distance & posture band, BWF net clearance, and gentle
     shot-type launch-angle regularization.
 
-    Returns (speed_kmh, "tracked_drag_ode") when pixel observations anchor a valid fit,
-    otherwise (None, "unavailable") so the caller can invoke endpoint-only fallback.
+    Returns (speed_kmh, "tracked_drag_ode") when pixel observations anchor a valid fit
+    within the shot type's physically valid launch-speed envelope, otherwise (None, "unavailable").
     """
     if len(obs) < 3 or not H_inv_list:
         return None, "unavailable"
@@ -1013,12 +1475,42 @@ def solve_shuttle_speed_from_observations(
     priors = SHOT_PHYSICS_PRIORS.get(shot_type, SHOT_PHYSICS_PRIORS["Drive"])
     theta_min, theta_max, dt_min, dt_max = priors
     theta_nom = NOMINAL_LAUNCH_DEG.get(shot_type, 0.5 * (theta_min + theta_max))
+    z_start = _contact_height_m(shot_type, start_posture, is_start=True)
+    z_end = _contact_height_m(shot_type, end_posture, is_start=False)
+    z_lo, z_hi = POSTURE_HEIGHT_BANDS.get(end_posture, POSTURE_HEIGHT_BANDS["mid"])
 
-    dx_m = float(ex_m) - float(sx_m)
-    dy_m = float(ey_m) - float(sy_m)
+    # Anchor horizontal launch origin to back-projected wrist_px when available (within 1.05m of foot)
+    sx_launch = float(sx_m)
+    sy_launch = float(sy_m)
+    if wrist_px is not None:
+        H_inv_hit = H_inv_list[max(0, min(len(H_inv_list) - 1, int(hit_frame)))]
+        H_proj = H_hit
+        if H_proj is None:
+            try:
+                H_proj = np.linalg.inv(H_inv_hit)
+            except Exception:
+                H_proj = None
+        if H_proj is not None:
+            _, ppm_z_hit = compute_vertical_ppm(H_inv_hit, sx_launch, sy_launch)
+            g_wrist = _project_image_to_ground(
+                H_proj, float(wrist_px[0]), float(wrist_px[1]) + z_start * ppm_z_hit
+            )
+            if g_wrist is not None:
+                wx, wy = float(g_wrist[0]), float(g_wrist[1])
+                off_d = math.hypot(wx - sx_launch, wy - sy_launch)
+                same_half = (sy_launch >= NET_Y_M and wy >= NET_Y_M - 0.15) or (
+                    sy_launch < NET_Y_M and wy <= NET_Y_M + 0.15
+                )
+                if same_half and off_d <= 1.6:
+                    scale_off = min(1.0, 1.05 / max(1e-6, off_d))
+                    sx_launch = max(-0.5, min(COURT_WIDTH_M + 0.5, sx_launch + (wx - sx_launch) * scale_off))
+                    sy_launch = max(-0.3, min(COURT_LENGTH_M + 0.8, sy_launch + (wy - sy_launch) * scale_off))
+
+    dx_m = float(ex_m) - sx_launch
+    dy_m = float(ey_m) - sy_launch
     dist_m = math.hypot(dx_m, dy_m)
     if dist_m < 0.8:
-        ux, uy = 0.0, (-1.0 if sy_m >= NET_Y_M else 1.0)
+        ux, uy = 0.0, (-1.0 if sy_launch >= NET_Y_M else 1.0)
         dist_m = 4.0
     else:
         ux, uy = dx_m / dist_m, dy_m / dist_m
@@ -1031,14 +1523,11 @@ def solve_shuttle_speed_from_observations(
         and (dt_min <= float(dt_flight) <= dt_max)
     )
     d_eff = max(0.8, dist_m - min(1.05, 0.22 * dist_m)) if use_endpoint else 0.0
-    z_start = _contact_height_m(shot_type, start_posture, is_start=True)
-    z_end = _contact_height_m(shot_type, end_posture, is_start=False)
-    z_lo, z_hi = POSTURE_HEIGHT_BANDS.get(end_posture, POSTURE_HEIGHT_BANDS["mid"])
 
     x_net_m: Optional[float] = None
-    if (sy_m <= NET_Y_M <= ey_m) or (ey_m <= NET_Y_M <= sy_m):
+    if (sy_launch <= NET_Y_M <= ey_m) or (ey_m <= NET_Y_M <= sy_launch):
         if abs(dy_m) > 0.4:
-            frac_net = abs(NET_Y_M - sy_m) / abs(dy_m)
+            frac_net = abs(NET_Y_M - sy_launch) / abs(dy_m)
             ref_d = d_eff if use_endpoint else dist_m
             x_net_m = ref_d * max(0.05, min(0.95, frac_net))
 
@@ -1056,6 +1545,11 @@ def solve_shuttle_speed_from_observations(
     fit_azimuth = len(obs) >= 4
     psi_bound_deg = 22.0 if use_endpoint else 35.0
     base_psi = math.atan2(uy, ux)
+    # Hoist net-constraint flag so residual vector length is strictly invariant across least_squares steps
+    use_net_constraint = bool(
+        x_net_m is not None
+        and (not use_endpoint or min(x_net_m, d_eff - x_net_m) > 0.85)
+    )
 
     def _eval_residuals(
         v0: float,
@@ -1076,8 +1570,8 @@ def solve_shuttle_speed_from_observations(
             t_ev = max(0.0, min(t_sim_end, float(t_rel) + float(t_off)))
             s_i = float(np.interp(t_ev, t_arr, s_arr))
             z_i = float(np.interp(t_ev, t_arr, z_arr))
-            wx = sx_m + s_i * ux_e
-            wy = sy_m + s_i * uy_e
+            wx = sx_launch + s_i * ux_e
+            wy = sy_launch + s_i * uy_e
             proj = project_3d_court_to_image(H_inv_list[f_i], wx, wy, z_i)
             if proj is None:
                 res.extend([3.0, 3.0])
@@ -1104,9 +1598,12 @@ def solve_shuttle_speed_from_observations(
                 res.append(0.0)
             res.append(0.16 * (rz - z_end))
 
-        if x_net_m is not None and z_net is not None and (not use_endpoint or min(x_net_m, d_eff - x_net_m) > 0.85):
-            if z_net < 1.44:
-                res.append((1.44 - z_net) * 0.9)
+        if use_net_constraint:
+            if z_net is not None:
+                res.append((1.44 - z_net) * 0.9 if z_net < 1.44 else 0.0)
+            elif use_endpoint and x_net_m is not None:
+                shortfall = max(0.0, float(x_net_m) - float(s_arr[-1]))
+                res.append(min(4.0, shortfall * 0.6))
             else:
                 res.append(0.0)
 
@@ -1195,18 +1692,14 @@ def solve_shuttle_speed_from_observations(
             flush=True,
         )
         return None, "unavailable"
-    # Sanity ceiling for low-energy strokes when parallax is weak
-    if shot_type in ("Net", "Serve") and speed_kmh > 190.0:
+
+    # Physical launch-speed envelope check per shot type
+    lo_kmh, hi_kmh = SHOT_SPEED_BOUNDS_KMH.get(shot_type, (18.0, 460.0))
+    if not (lo_kmh <= speed_kmh <= hi_kmh):
         print(
-            f"[FeatherIQ] Tracked ODE fallback ({tag}, n={len(obs)}): type_cap "
-            f"(v0={speed_kmh:.1f} km/h, med_err={med_err_norm:.2f}, z_net={z_net_s})",
-            flush=True,
-        )
-        return None, "unavailable"
-    if shot_type == "Lift" and speed_kmh > 240.0:
-        print(
-            f"[FeatherIQ] Tracked ODE fallback ({tag}, n={len(obs)}): type_cap "
-            f"(v0={speed_kmh:.1f} km/h, med_err={med_err_norm:.2f}, z_net={z_net_s})",
+            f"[FeatherIQ] Tracked ODE fallback ({tag}, n={len(obs)}): type_bounds "
+            f"(v0={speed_kmh:.1f} km/h outside [{lo_kmh:.0f}..{hi_kmh:.0f}], "
+            f"med_err={med_err_norm:.2f}, z_net={z_net_s})",
             flush=True,
         )
         return None, "unavailable"
