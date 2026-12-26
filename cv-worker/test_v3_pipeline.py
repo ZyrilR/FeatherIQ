@@ -12,6 +12,7 @@ import cv2
 import numpy as np
 
 from types import SimpleNamespace
+from unittest import mock
 
 from google import genai
 
@@ -21,8 +22,10 @@ from gemini_shots import (
     _find_suspicious_gap_windows,
     _is_timeout_error,
     _prune_same_side_ghosts,
+    _prune_stationary_boundary_ghosts,
     _resolve_audit_timestamp,
     _validate_and_refine_shot_types,
+    analyze_shots_with_gemini,
     detect_audio_impact_peaks,
     gate_and_augment_candidates_with_pose,
     prepare_shot_candidates,
@@ -1134,6 +1137,195 @@ class TestV35ArchitecturalFixes(unittest.TestCase):
         )
         # Transient 503 must NOT permanently blacklist gemini-3.8-flash for Pass 2
         self.assertNotIn("gemini-3.8-flash", exhausted)
+
+
+class TestV36ShotCountNetAndLatency(unittest.TestCase):
+    def test_stationary_boundary_ghosts_pruned_while_quiet_serve_kept(self) -> None:
+        fps = 30.0
+        dur = 28.0
+        n_frames = int(dur * fps)
+        # All players stand still from 0.0..4.5s, then P2 lunges/moves > 0.7m after 4.5s serve
+        tracks = []
+        for f_i in range(n_frames):
+            t_s = f_i / fps
+            p2_x = 4.4 if t_s <= 4.55 else min(5.2, 4.4 + (t_s - 4.55) * 1.4)
+            tracks.append(
+                {
+                    "P1": {"court_m": (1.8, 10.4)},
+                    "P2": {"court_m": (p2_x, 9.2)},
+                    "P3": {"court_m": (1.8, 3.0)},
+                    "P4": {"court_m": (4.4, 3.2)},
+                }
+            )
+        swing_kin = {
+            "fps": fps,
+            "sampled_hz": 15.0,
+            "players": {
+                "P1": [
+                    {"t_sec": 0.1, "swing_score": 0.08, "wrist_speed": 0.1, "lunge_impulse": 0.1},
+                    {"t_sec": 2.0, "swing_score": 0.12, "wrist_speed": 0.2, "lunge_impulse": 0.1},
+                    {"t_sec": 4.5, "swing_score": 0.28, "wrist_speed": 0.4, "lunge_impulse": 0.2},
+                    {"t_sec": 12.0, "swing_score": 1.40, "wrist_speed": 2.2, "lunge_impulse": 1.0},
+                    {"t_sec": 27.3, "swing_score": 0.15, "wrist_speed": 0.2, "lunge_impulse": 0.2},
+                ],
+                "P4": [
+                    {"t_sec": 0.1, "swing_score": 0.05, "wrist_speed": 0.1, "lunge_impulse": 0.1},
+                    {"t_sec": 2.0, "swing_score": 0.07, "wrist_speed": 0.1, "lunge_impulse": 0.1},
+                    {"t_sec": 4.5, "swing_score": 0.35, "wrist_speed": 0.6, "lunge_impulse": 0.2},
+                    {"t_sec": 27.3, "swing_score": 0.10, "wrist_speed": 0.2, "lunge_impulse": 0.1},
+                ],
+            },
+        }
+        shots = [
+            {"timestamp_sec": 0.1, "player_label": "P2", "shot_type": "Serve", "peak_strength": 0.0},
+            {"timestamp_sec": 2.0, "player_label": "P4", "shot_type": "Drive", "peak_strength": 0.0},
+            {"timestamp_sec": 4.5, "player_label": "P4", "shot_type": "Serve", "peak_strength": 0.0},
+            {"timestamp_sec": 12.0, "player_label": "P1", "shot_type": "Smash", "peak_strength": 0.0},
+            {"timestamp_sec": 27.3, "player_label": "P2", "shot_type": "Drive", "peak_strength": 0.0},
+        ]
+        pruned = _prune_stationary_boundary_ghosts(shots, tracks, swing_kin, fps, dur)
+        self.assertEqual([s["timestamp_sec"] for s in pruned], [4.5, 12.0])
+
+    def test_front_court_net_shots_recognized_mid_rally_and_rally_ending(self) -> None:
+        fps = 30.0
+        total_frames = int(28.0 * fps)
+        tracks = [
+            {
+                "P1": {"court_m": (2.2, 10.6), "foot_px": (400.0, 1200.0)},
+                "P2": {"court_m": (4.0, 8.0), "foot_px": (660.0, 1020.0)},
+                "P3": {"court_m": (2.0, 2.8), "foot_px": (420.0, 780.0)},
+                "P4": {"court_m": (4.1, 5.2), "foot_px": (640.0, 860.0)},
+            }
+            for _ in range(total_frames)
+        ]
+        swing_kin = {
+            "fps": fps,
+            "sampled_hz": 15.0,
+            "players": {
+                "P2": [
+                    # Low lunge net touch at 13.0s (Gemini wrongly called it mid Drive)
+                    {"t_sec": 13.0, "swing_score": 0.90, "wrist_speed": 1.3, "pose_posture": "underhand", "wrist_px": (650.0, 1000.0)},
+                    # Rally-ending net touch at 26.0s (also wrongly called mid Drive)
+                    {"t_sec": 26.0, "swing_score": 0.85, "wrist_speed": 1.2, "pose_posture": "underhand", "wrist_px": (650.0, 1000.0)},
+                ],
+                "P1": [
+                    # Fast mid-court Drive at 16.0s MUST stay Drive
+                    {"t_sec": 16.0, "swing_score": 1.40, "wrist_speed": 2.4, "pose_posture": "mid", "wrist_px": (420.0, 1100.0)},
+                ],
+            },
+        }
+        gemini_res = {
+            "shots": [
+                {"timestamp_sec": 5.0, "player_label": "P4", "shot_type": "Serve", "contact_posture": "underhand", "quality_score": 7.0},
+                # Front-to-front Net touch mislabeled as mid Drive
+                {"timestamp_sec": 13.0, "player_label": "P2", "shot_type": "Drive", "contact_posture": "mid", "quality_score": 7.0},
+                {"timestamp_sec": 13.6, "player_label": "P4", "shot_type": "Drive", "contact_posture": "mid", "quality_score": 7.0},
+                {"timestamp_sec": 14.1, "player_label": "P2", "shot_type": "Lift", "contact_posture": "underhand", "quality_score": 6.5},
+                # True mid-court Drive -> must stay Drive
+                {"timestamp_sec": 16.0, "player_label": "P1", "shot_type": "Drive", "contact_posture": "mid", "quality_score": 7.5},
+                {"timestamp_sec": 16.5, "player_label": "P3", "shot_type": "Lift", "contact_posture": "underhand", "quality_score": 6.5},
+                # Rally-ending front-court Net shot mislabeled as mid Drive
+                {"timestamp_sec": 26.0, "player_label": "P2", "shot_type": "Drive", "contact_posture": "mid", "quality_score": 8.0},
+            ]
+        }
+        prepped = prepare_shot_candidates(
+            gemini_result=gemini_res,
+            player_tracks=tracks,
+            audio_peaks=[],
+            fps=fps,
+            total_frames=total_frames,
+            match_format="doubles",
+            swing_kinematics=swing_kin,
+        )
+        by_t = {round(s["timestamp_sec"], 1): s for s in prepped}
+        self.assertEqual(by_t[13.0]["contact_posture"], "underhand")
+        self.assertEqual(by_t[13.0]["shot_type"], "Net")
+        self.assertEqual(by_t[13.6]["shot_type"], "Net")
+        self.assertEqual(by_t[16.0]["shot_type"], "Drive")
+        self.assertEqual(by_t[26.0]["contact_posture"], "underhand")
+        self.assertEqual(by_t[26.0]["shot_type"], "Net")
+
+    def test_call_gemini_passes_low_thinking_level(self) -> None:
+        captured = []
+
+        def _fake_create(**kwargs):
+            captured.append(kwargs)
+            return SimpleNamespace(output_text='{"shots": []}')
+
+        stub_client = SimpleNamespace(interactions=SimpleNamespace(create=_fake_create))
+        parsed, model_used = _call_gemini_with_retries(
+            client=stub_client,
+            models_to_try=["gemini-3.6-flash"],
+            video_uri="https://example.invalid/video.mp4",
+            prompt="test",
+            schema={"type": "object"},
+            video_fps=6.0,
+            timeout_sec=60.0,
+            thinking_level="low",
+        )
+        self.assertEqual(parsed, {"shots": []})
+        self.assertEqual(model_used, "gemini-3.6-flash")
+        self.assertEqual(len(captured), 1)
+        self.assertEqual(captured[0].get("generation_config"), {"thinking_level": "low"})
+
+    def test_visual_only_pass1_prompt_omits_noisy_cue_dump(self) -> None:
+        seen_prompts = []
+        seen_models = []
+        seen_gen_cfg = []
+
+        class _FakeFiles:
+            def upload(self, file, config):
+                return SimpleNamespace(name="files/abc", uri="https://example.invalid/p.mp4", state="ACTIVE")
+
+            def get(self, name):
+                return SimpleNamespace(name=name, uri="https://example.invalid/p.mp4", state="ACTIVE")
+
+            def delete(self, name):
+                return None
+
+        class _FakeInteractions:
+            def create(self, **kwargs):
+                seen_models.append(kwargs["model"])
+                seen_gen_cfg.append(kwargs.get("generation_config"))
+                for part in kwargs["input"]:
+                    if part.get("type") == "text":
+                        seen_prompts.append(part["text"])
+                return SimpleNamespace(output_text='{"rally_start_sec": 4.5, "rally_end_sec": 10.0, "shots": []}')
+
+        class _FakeClient:
+            def __init__(self, *args, **kwargs):
+                self.files = _FakeFiles()
+                self.interactions = _FakeInteractions()
+
+        noisy_cues = [
+            {"t_sec": 0.07, "source": "shuttle_reversal", "shuttle_side": "far"},
+            {"t_sec": 1.25, "source": "visual_swing", "likely_hitter": "P1"},
+        ]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            dummy_mp4 = Path(tmpdir) / "preview.mp4"
+            dummy_mp4.write_bytes(b"fake")
+            with mock.patch.dict("os.environ", {"GEMINI_API_KEY": "test-key"}, clear=False):
+                with mock.patch("gemini_shots.genai.Client", _FakeClient):
+                    res = analyze_shots_with_gemini(
+                        preview_path=dummy_mp4,
+                        duration_sec=28.0,
+                        match_format="doubles",
+                        players_tracked=["P1", "P2", "P3", "P4"],
+                        audio_peaks=[],
+                        gated_candidates=noisy_cues,
+                        visual_only=True,
+                        shuttle_turnarounds=[{"t_sec": 0.07, "side": "far"}],
+                    )
+
+        self.assertEqual(res["shots"], [])
+        self.assertEqual(seen_models[0], "gemini-3.6-flash")
+        self.assertEqual(seen_gen_cfg[0], {"thinking_level": "low"})
+        self.assertGreaterEqual(len(seen_prompts), 1)
+        p1_prompt = seen_prompts[0]
+        self.assertNotIn("shuttle_reversal", p1_prompt)
+        self.assertNotIn("0.07", p1_prompt)
+        self.assertNotIn("visual_swing", p1_prompt)
+        self.assertIn("NEVER label front-court net touches as `Drive`", p1_prompt)
 
 
 if __name__ == "__main__":
