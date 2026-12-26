@@ -161,13 +161,32 @@ def _box_iou(
     return inter / max(1e-6, aa + ba - inter)
 
 
+def _box_horiz_overlap_ratio(
+    a: Tuple[float, float, float, float] | List[float],
+    b: Tuple[float, float, float, float] | List[float],
+) -> float:
+    """Return 1D horizontal X-overlap divided by the narrower box's width."""
+    ox = max(0.0, min(float(a[2]), float(b[2])) - max(float(a[0]), float(b[0])))
+    if ox <= 0.0:
+        return 0.0
+    min_w = max(1.0, min(float(a[2]) - float(a[0]), float(b[2]) - float(b[0])))
+    return ox / min_w
+
+
+def _far_max_height_px(f_px: float, z_far_m: float) -> float:
+    """Maximum plausible pixel height for a far-court player standing right behind the net."""
+    return 1.38 * 1.65 * _pinhole_ppm_at_y(f_px, z_far_m, NET_Y_M)
+
+
 def _box_side_ok(
     box: Tuple[float, float, float, float] | List[float],
     H: np.ndarray,
     expected_side: str,
-    y_margin_m: float = 0.55,
+    y_margin_m: float = 0.15,
+    f_px: Optional[float] = None,
+    z_far_m: Optional[float] = None,
 ) -> bool:
-    """Return True if box bottom-center projects onto the expected court half."""
+    """Return True if box bottom-center projects onto the expected court half without crossing the net."""
     fx = 0.5 * (float(box[0]) + float(box[2]))
     fy = float(box[3])
     cm = _project_to_court_safe(H, fx, fy)
@@ -178,7 +197,13 @@ def _box_side_ok(
         return False
     if expected_side == "near":
         return my >= (NET_Y_M - y_margin_m)
-    return my <= (NET_Y_M + y_margin_m)
+    if my > (NET_Y_M + y_margin_m):
+        return False
+    if f_px is not None and z_far_m is not None:
+        bh = float(box[3]) - float(box[1])
+        if bh > _far_max_height_px(f_px, z_far_m):
+            return False
+    return True
 
 
 def _sample_torso_lab(
@@ -382,9 +407,9 @@ def _match_dets_to_side_slots(
         if not (-1.25 <= cm[0] <= COURT_WIDTH_M + 1.25 and -0.8 <= cm[1] <= COURT_LENGTH_M + 1.6):
             continue
         my = cm[1]
-        if expected_side == "near" and my < (NET_Y_M - 0.50):
+        if expected_side == "near" and my < (NET_Y_M - 0.18):
             continue
-        if expected_side == "far" and my > (NET_Y_M + 0.50):
+        if expected_side == "far" and my > (NET_Y_M + 0.15):
             continue
         # Reject detections overlapping already-resolved slots
         if any(_box_iou(d["box"], r_box) >= max_iou for r_box in resolved.values()):
@@ -805,7 +830,7 @@ def _find_single_slot_frame(
         best_box: Optional[List[float]] = None
         best_conf = -1.0
         for d in dets:
-            if not _box_side_ok(d["box"], H, exp_side):
+            if not _box_side_ok(d["box"], H, exp_side, y_margin_m=0.12, f_px=f_px, z_far_m=z_far_m):
                 continue
             if any(_box_iou(d["box"], nb) >= 0.20 for nb in near_boxes):
                 continue
@@ -956,14 +981,40 @@ def _filter_frame_slot_collisions(
             if s_a in frame_masks and s_b in frame_masks and s_a in frame_obs and s_b in frame_obs:
                 iou, contain_a = _mask_overlap_stats(frame_masks[s_a], frame_masks[s_b])
                 _, contain_b = _mask_overlap_stats(frame_masks[s_b], frame_masks[s_a])
-                b_iou = _box_iou(frame_obs[s_a]["bbox"], frame_obs[s_b]["bbox"])
+                box_a = frame_obs[s_a]["bbox"]
+                box_b = frame_obs[s_b]["bbox"]
+                b_iou = _box_iou(box_a, box_b)
+                x_ov = _box_horiz_overlap_ratio(box_a, box_b)
                 cm_a = frame_obs[s_a]["court_m"]
                 cm_b = frame_obs[s_b]["court_m"]
                 foot_m_dist = math.hypot(cm_a[0] - cm_b[0], cm_a[1] - cm_b[1])
+
+                # Check partial-body collapse (e.g. P2 riding on P1's shorts/legs with low mask IoU)
+                lab_collapse = False
+                if ref_labs:
+                    ra, rb = ref_labs.get(s_a), ref_labs.get(s_b)
+                    la, lb = frame_obs[s_a].get("torso_lab"), frame_obs[s_b].get("torso_lab")
+                    if ra is not None and rb is not None and _lab_distance(ra, rb) >= 16.0:
+                        a_matches_b = la is not None and (_lab_distance(la, rb) + 12.0 < _lab_distance(la, ra))
+                        b_matches_a = lb is not None and (_lab_distance(lb, ra) + 12.0 < _lab_distance(lb, rb))
+                        # Collapse onto one partner's shirt (XOR: one is right, the other stole their shirt)
+                        if a_matches_b != b_matches_a:
+                            lab_collapse = True
+
+                nested_body = (
+                    x_ov >= 0.55
+                    and (
+                        _point_in_shrunk_box(frame_obs[s_a]["foot_px"], box_b, 0.06)
+                        or _point_in_shrunk_box(frame_obs[s_b]["foot_px"], box_a, 0.06)
+                    )
+                )
                 if (
-                    iou >= 0.32
-                    or max(contain_a, contain_b) >= 0.45
-                    or (b_iou >= 0.42 and foot_m_dist <= 0.55)
+                    iou >= 0.30
+                    or max(contain_a, contain_b) >= 0.42
+                    or (b_iou >= 0.38 and foot_m_dist <= 0.65)
+                    or (x_ov >= 0.55 and foot_m_dist <= 0.90)
+                    or (nested_body and (lab_collapse or b_iou >= 0.25))
+                    or (lab_collapse and (x_ov >= 0.35 or foot_m_dist <= 1.25))
                 ):
                     def _drop_penalty(sl: str) -> float:
                         prev = last_valid_foot.get(sl)
@@ -977,7 +1028,7 @@ def _filter_frame_slot_collisions(
                             r_lab = ref_labs.get(sl)
                             o_lab = frame_obs[sl].get("torso_lab")
                             if r_lab is not None and o_lab is not None:
-                                pen += _lab_distance(o_lab, r_lab) / 25.0
+                                pen += _lab_distance(o_lab, r_lab) / 18.0
                         return pen
 
                     drop_slot = s_a if _drop_penalty(s_a) > _drop_penalty(s_b) else s_b
@@ -1049,17 +1100,19 @@ def _run_sam2_clip(
                 if obs is None:
                     continue
 
-                # Pinhole mask-height sanity guard
+                # Pinhole mask-height sanity guard + far-court near-player height ceiling
+                exp_side = _expected_side_for_slot(slot, match_format)
                 h_exp = 1.65 * _pinhole_ppm_at_y(f_px, z_far_m, obs["court_m"][1])
                 if obs["mask_h"] > 2.25 * h_exp or obs["mask_h"] < 0.28 * h_exp:
                     continue
-
-                # 1) Court-half guard: drop masks whose projected feet cross into opponent half
-                exp_side = _expected_side_for_slot(slot, match_format)
-                my = obs["court_m"][1]
-                if exp_side == "near" and my < (NET_Y_M - 0.45):
+                if exp_side == "far" and obs["mask_h"] > _far_max_height_px(f_px, z_far_m):
                     continue
-                if exp_side == "far" and my > (NET_Y_M + 0.45):
+
+                # 1) Strict court-half guard: prevent far slots from claiming near-court net players
+                my = obs["court_m"][1]
+                if exp_side == "near" and my < (NET_Y_M - 0.18):
+                    continue
+                if exp_side == "far" and my > (NET_Y_M + 0.15):
                     continue
 
                 if orig_img is not None:
@@ -1947,6 +2000,8 @@ def query_swing_activity(
         if best is not None:
             out[slot] = {
                 "swing_score": float(best.get("swing_score", 0.0)),
+                "wrist_speed": float(best.get("wrist_speed", 0.0)),
+                "lunge_impulse": float(best.get("lunge_impulse", 0.0)),
                 "pose_posture": str(best.get("pose_posture", "mid")),
                 "wrist_px": best.get("wrist_px"),
                 "t_peak": float(best.get("t_sec", t_sec)),
@@ -1954,6 +2009,8 @@ def query_swing_activity(
         else:
             out[slot] = {
                 "swing_score": 0.0,
+                "wrist_speed": 0.0,
+                "lunge_impulse": 0.0,
                 "pose_posture": "mid",
                 "wrist_px": None,
                 "t_peak": float(t_sec),
@@ -2077,6 +2134,180 @@ def _run_bidirectional_sam2(
     return observations
 
 
+def _audit_and_prune_sam_drift_with_yolo(
+    cap: Optional[cv2.VideoCapture],
+    observations: Dict[int, Dict[str, Dict]],
+    H: np.ndarray,
+    H_inv: np.ndarray,
+    fps: float,
+    match_format: str,
+    f_px: float,
+    z_far_m: float,
+    ref_labs: Dict[str, Optional[Tuple[float, float, float]]],
+    device: str = "cpu",
+    yolo_model: Optional[YOLO] = None,
+    precomputed_dets: Optional[Dict[int, List[Dict]]] = None,
+) -> int:
+    """
+    Closed-loop ~2 Hz YOLO drift audit for doubles same-side slots.
+    Detects when two same-side slots (e.g. P1+P2) have collapsed onto one person
+    while a second unclaimed on-court YOLO player is visible on that court half,
+    and prunes the drifted slot's poisoned keyframes so gap recovery re-seeds it cleanly.
+    """
+    if match_format != "doubles" or not observations:
+        return 0
+    sorted_frames = sorted(observations.keys())
+    if len(sorted_frames) < 4:
+        return 0
+
+    if precomputed_dets is not None:
+        audit_frames = sorted(f for f in precomputed_dets.keys() if f in observations)
+        dets_by_frame = precomputed_dets
+    else:
+        if cap is None or yolo_model is None:
+            return 0
+        step_f = max(1, int(round(0.5 * max(1.0, float(fps)))))
+        audit_frames = []
+        last_picked = -10**9
+        for f_i in sorted_frames:
+            if (f_i - last_picked) >= step_f:
+                audit_frames.append(f_i)
+                last_picked = f_i
+        if sorted_frames[-1] not in audit_frames:
+            audit_frames.append(sorted_frames[-1])
+        if len(audit_frames) > 64:
+            pick = np.linspace(0, len(audit_frames) - 1, 64, dtype=int)
+            audit_frames = [audit_frames[int(i)] for i in pick]
+
+        dets_by_frame = {}
+        for f_i in audit_frames:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, int(f_i))
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                continue
+            dets_by_frame[f_i] = _detect_anchor_person_boxes(
+                frame, H, H_inv, f_px, z_far_m, device, yolo_model=yolo_model
+            )
+
+    if len(audit_frames) < 2:
+        return 0
+
+    flagged: Dict[str, List[int]] = {}
+    for f_i in audit_frames:
+        f_obs = observations.get(f_i, {})
+        dets = dets_by_frame.get(f_i, [])
+        if not dets:
+            continue
+
+        for side_name, (s_a, s_b) in (("near", ("P1", "P2")), ("far", ("P3", "P4"))):
+            if s_a not in f_obs or s_b not in f_obs:
+                continue
+            side_dets = [
+                d
+                for d in dets
+                if float(d.get("conf", 0.0)) >= 0.30
+                and _box_side_ok(d["box"], H, side_name, y_margin_m=0.12, f_px=f_px, z_far_m=z_far_m)
+            ]
+            if len(side_dets) < 2:
+                continue
+
+            oa, ob = f_obs[s_a], f_obs[s_b]
+            box_a, box_b = oa["bbox"], ob["bbox"]
+            x_ov = _box_horiz_overlap_ratio(box_a, box_b)
+            cm_a, cm_b = oa["court_m"], ob["court_m"]
+            foot_dist_m = math.hypot(cm_a[0] - cm_b[0], cm_a[1] - cm_b[1])
+
+            best_da = max(range(len(side_dets)), key=lambda idx: _box_iou(box_a, side_dets[idx]["box"]))
+            best_db = max(range(len(side_dets)), key=lambda idx: _box_iou(box_b, side_dets[idx]["box"]))
+            iou_a = _box_iou(box_a, side_dets[best_da]["box"])
+            iou_b = _box_iou(box_b, side_dets[best_db]["box"])
+
+            collapsed = (
+                (best_da == best_db and min(iou_a, iou_b) >= 0.22)
+                or (x_ov >= 0.45 and foot_dist_m <= 1.05)
+            )
+            if not collapsed:
+                continue
+
+            # Verify there is a genuinely unclaimed on-court person on the same court half
+            unclaimed = [
+                d
+                for idx, d in enumerate(side_dets)
+                if idx != best_da
+                and idx != best_db
+                and _box_iou(d["box"], box_a) < 0.20
+                and _box_iou(d["box"], box_b) < 0.20
+            ]
+            if not unclaimed:
+                continue
+
+            # Pick the highest-confidence unclaimed person and identify which slot belongs on it
+            free_det = max(unclaimed, key=lambda d: float(d.get("conf", 0.0)))
+            free_lab = free_det.get("torso_lab")
+            ra, rb = ref_labs.get(s_a), ref_labs.get(s_b)
+            la, lb = oa.get("torso_lab"), ob.get("torso_lab")
+
+            score_a_drifted = 0.0
+            score_b_drifted = 0.0
+            if ra is not None and rb is not None and _lab_distance(ra, rb) >= 14.0:
+                if free_lab is not None:
+                    score_a_drifted += (_lab_distance(free_lab, rb) - _lab_distance(free_lab, ra)) / 10.0
+                    score_b_drifted += (_lab_distance(free_lab, ra) - _lab_distance(free_lab, rb)) / 10.0
+                if la is not None:
+                    score_a_drifted += (_lab_distance(la, ra) - _lab_distance(la, rb)) / 12.0
+                if lb is not None:
+                    score_b_drifted += (_lab_distance(lb, rb) - _lab_distance(lb, ra)) / 12.0
+            # Tie-break by lower IoU to the shared YOLO detection (partial/trailing ghost mask)
+            score_a_drifted += (iou_b - iou_a) * 2.0
+            score_b_drifted += (iou_a - iou_b) * 2.0
+
+            drifted_slot = s_a if score_a_drifted >= score_b_drifted else s_b
+            flagged.setdefault(drifted_slot, []).append(f_i)
+
+    # Prune contiguous sustained runs (>= 2 consecutive audit frames)
+    total_pruned = 0
+    audit_index = {f_i: idx for idx, f_i in enumerate(audit_frames)}
+    for sl, f_list in flagged.items():
+        if len(f_list) < 2:
+            continue
+        f_list.sort()
+        runs: List[Tuple[int, int]] = []
+        r_start = f_list[0]
+        r_prev = f_list[0]
+        r_len = 1
+        for f_cur in f_list[1:]:
+            if audit_index[f_cur] - audit_index[r_prev] <= 2:
+                r_prev = f_cur
+                r_len += 1
+            else:
+                if r_len >= 2:
+                    runs.append((r_start, r_prev))
+                r_start = f_cur
+                r_prev = f_cur
+                r_len = 1
+        if r_len >= 2:
+            runs.append((r_start, r_prev))
+
+        for lo_f, hi_f in runs:
+            # Extend to clip end if drift persists on the final audit frame
+            eff_hi = sorted_frames[-1] if hi_f == audit_frames[-1] else hi_f
+            eff_lo = max(0, lo_f - max(1, int(round(0.25 * max(1.0, float(fps))))))
+            pruned_run = 0
+            for kf in sorted_frames:
+                if eff_lo <= kf <= eff_hi and sl in observations[kf]:
+                    observations[kf].pop(sl, None)
+                    pruned_run += 1
+            if pruned_run > 0:
+                total_pruned += pruned_run
+                print(
+                    f"[FeatherIQ] YOLO drift audit pruned {pruned_run} collapsed keyframe(s) "
+                    f"for {sl} [{eff_lo}..{eff_hi}].",
+                    flush=True,
+                )
+
+    return total_pruned
+
+
 def _recover_slot_dropout_gaps(
     cap: cv2.VideoCapture,
     slots: List[str],
@@ -2098,11 +2329,15 @@ def _recover_slot_dropout_gaps(
     ref_labs: Dict[str, Optional[Tuple[float, float, float]]],
     yolo_model: YOLO,
 ) -> None:
-    """Re-seed SAM 2.1 on up to 2 longest dropout gaps (>= 2.5s) per slot."""
-    min_gap_frames = int(round(2.5 * fps))
-    step_f = max(1, int(round(fps)))
+    """Re-seed SAM 2.1 on up to 4 longest dropout gaps (>= 0.75s) per slot, near side strictly first."""
+    min_gap_frames = max(4, int(round(0.75 * fps)))
+    step_f = max(1, int(round(0.5 * fps)))
+    ordered_slots = sorted(
+        slots,
+        key=lambda sl: (0 if _expected_side_for_slot(sl, match_format) == "near" else 1, sl),
+    )
 
-    for sl in slots:
+    for sl in ordered_slots:
         slot_frames = sorted(f for f, d in observations.items() if sl in d)
         gaps: List[Tuple[int, int]] = []
         if not slot_frames:
@@ -2122,12 +2357,22 @@ def _recover_slot_dropout_gaps(
         gaps.sort(key=lambda g: g[1] - g[0], reverse=True)
         exp_side = _expected_side_for_slot(sl, match_format)
         r_lab = ref_labs.get(sl)
+        partner_slot: Optional[str] = None
+        if match_format == "doubles":
+            partner_map = {"P1": "P2", "P2": "P1", "P3": "P4", "P4": "P3"}
+            partner_slot = partner_map.get(sl)
+        partner_lab = ref_labs.get(partner_slot) if partner_slot else None
+        distinct_partner = (
+            r_lab is not None
+            and partner_lab is not None
+            and _lab_distance(r_lab, partner_lab) >= 16.0
+        )
 
-        for g_idx, (g_start, g_end) in enumerate(gaps[:2]):
-            scan_lo = g_start + int(round(0.5 * fps))
-            scan_hi = g_end - int(round(0.2 * fps))
+        for g_idx, (g_start, g_end) in enumerate(gaps[:4]):
+            scan_lo = g_start + int(round(0.20 * fps))
+            scan_hi = g_end - int(round(0.10 * fps))
             if scan_hi < scan_lo:
-                continue
+                scan_lo, scan_hi = g_start, g_end
 
             best_cand: Optional[Tuple[int, List[float], float]] = None
             for c_idx in range(scan_lo, scan_hi + 1, step_f):
@@ -2145,13 +2390,17 @@ def _recover_slot_dropout_gaps(
                                 near_boxes.append(tuple(d_obs["bbox"]))
 
                 for d in dets:
-                    if not _box_side_ok(d["box"], H, exp_side):
+                    if not _box_side_ok(d["box"], H, exp_side, y_margin_m=0.12, f_px=f_px, z_far_m=z_far_m):
                         continue
                     if any(_box_iou(d["box"], nb) >= 0.20 for nb in near_boxes):
                         continue
+                    d_lab = d.get("torso_lab")
+                    if distinct_partner and d_lab is not None and r_lab is not None and partner_lab is not None:
+                        if _lab_distance(d_lab, partner_lab) + 10.0 < _lab_distance(d_lab, r_lab):
+                            continue
                     score = float(d["conf"])
-                    if r_lab is not None and d.get("torso_lab") is not None:
-                        score -= 0.012 * _lab_distance(d["torso_lab"], r_lab)
+                    if r_lab is not None and d_lab is not None:
+                        score -= 0.012 * _lab_distance(d_lab, r_lab)
                     if best_cand is None or score > best_cand[2]:
                         best_cand = (int(c_idx), _clamp_box(d["box"], orig_w, orig_h), score)
 
@@ -2448,7 +2697,22 @@ def track_players_sam2(
                     if m_slot in d_map:
                         observations.setdefault(f_i, {})[m_slot] = d_map[m_slot]
 
-            # Mid-video dropout gap recovery (>= 2.5s missing runs)
+            # Closed-loop 2 Hz YOLO drift audit (prunes collapsed tails before gap recovery)
+            _audit_and_prune_sam_drift_with_yolo(
+                cap=cap,
+                observations=observations,
+                H=H,
+                H_inv=H_inv,
+                fps=fps,
+                match_format=match_format,
+                f_px=f_px,
+                z_far_m=z_far_m,
+                ref_labs=ref_labs,
+                device=device,
+                yolo_model=yolo_model,
+            )
+
+            # Mid-video dropout gap recovery (>= 0.75s missing runs, near side strictly first)
             _recover_slot_dropout_gaps(
                 cap=cap,
                 slots=slots,
