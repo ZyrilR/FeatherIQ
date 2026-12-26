@@ -34,6 +34,7 @@ from scipy.signal import butter, find_peaks, sosfiltfilt
 from sam_tracker import query_swing_activity
 from shuttle_window import (
     NOMINAL_LAUNCH_DEG,
+    SHOT_SPEED_BOUNDS_KMH,
     solve_shuttle_speed_from_observations,
 )
 
@@ -618,18 +619,19 @@ def gate_and_augment_candidates_with_pose(
     high_snr_bypass: float = 9.0,
     visual_peak_thresh: float = 1.45,
     max_visual_candidates: int = 24,
+    shuttle_turnarounds: Optional[List[Dict]] = None,
 ) -> List[Dict]:
     """
     Gate raw audio impact peaks (when provided) using on-court player pose swing scores,
-    and discover sharp visual swings/lunges while filtering out plain running/footwork.
-    Falls back cleanly to _enrich_peaks_with_zones when swing_kinematics is empty.
+    discover sharp visual swings/lunges, and fuse active-court TrackNetV3 shuttle
+    direction reversals (which catch small far-court serves & returns where pose is weak).
     """
     players_kin = (
         swing_kinematics.get("players")
         if isinstance(swing_kinematics, dict) and isinstance(swing_kinematics.get("players"), dict)
         else {}
     )
-    if not players_kin:
+    if not players_kin and not shuttle_turnarounds:
         return _enrich_peaks_with_zones(audio_peaks, player_tracks, fps)
 
     kept: List[Dict] = []
@@ -716,18 +718,73 @@ def gate_and_augment_candidates_with_pose(
         vis_times.append(t_v)
 
     combined = kept + added_visual
+
+    # Fuse active-court TrackNetV3 shuttle direction reversals (critical for far-court hits)
+    added_shuttle = 0
+    matched_shuttle = 0
+    for tr in (shuttle_turnarounds or []):
+        t_tr = float(tr.get("t_sec", -1.0))
+        if t_tr < 0.0:
+            continue
+        tr_side = str(tr.get("side") or "far")
+        tr_near = tr.get("nearest_player")
+        matched_cand = None
+        best_dt = 0.19
+        for cand in combined:
+            dt_c = abs(float(cand["t_sec"]) - t_tr)
+            if dt_c < best_dt:
+                best_dt = dt_c
+                matched_cand = cand
+        if matched_cand is not None:
+            matched_cand["shuttle_confirmed"] = True
+            matched_cand["shuttle_side"] = tr_side
+            if tr_near:
+                matched_cand["shuttle_nearest"] = tr_near
+            src_cur = str(matched_cand.get("source") or "")
+            if "shuttle" not in src_cur:
+                matched_cand["source"] = f"{src_cur}+shuttle" if src_cur else "shuttle_reversal"
+            matched_shuttle += 1
+        else:
+            act_tr = query_swing_activity(swing_kinematics, t_tr, half_win_before=0.16, half_win_after=0.14)
+            scores_tr = {lbl: round(float(d["swing_score"]), 2) for lbl, d in sorted(act_tr.items())}
+            best_sc = max((float(d["swing_score"]) for d in act_tr.values()), default=0.0)
+            cand_hitter = tr_near
+            if not cand_hitter and act_tr:
+                side_slots = [lbl for lbl in act_tr if _side_of_player(lbl, match_format) == tr_side]
+                if side_slots:
+                    cand_hitter = max(side_slots, key=lambda l: float(act_tr[l]["swing_score"]))
+            combined.append(
+                {
+                    "t_sec": round(t_tr, 3),
+                    "strength": 0.0,
+                    "onset": 0.0,
+                    "tier": "shuttle",
+                    "source": "shuttle_reversal",
+                    "shuttle_confirmed": True,
+                    "shuttle_side": tr_side,
+                    "shuttle_nearest": tr_near,
+                    "pose_confirmed": bool(best_sc >= 0.42),
+                    "pose_score": round(best_sc, 3),
+                    "likely_hitter": cand_hitter,
+                    "swing_scores": scores_tr,
+                }
+            )
+            added_shuttle += 1
+
     combined.sort(key=lambda x: float(x["t_sec"]))
     combined = _enrich_peaks_with_zones(combined, player_tracks, fps)
     if not audio_peaks:
         print(
-            f"[FeatherIQ] Pose visual-swing candidates: {len(added_visual)} peak(s) "
-            f"(thresh={visual_peak_thresh:.2f}, cap={max_visual_candidates}).",
+            f"[FeatherIQ] Visual candidates: {len(added_visual)} pose swing(s) "
+            f"(thresh={visual_peak_thresh:.2f}, cap={max_visual_candidates}), "
+            f"+{added_shuttle} shuttle reversal(s) ({matched_shuttle} fused).",
             flush=True,
         )
     else:
         print(
             f"[FeatherIQ] Pose peak gating: kept {len(kept)}/{len(audio_peaks)} audio peaks "
-            f"(rejected {rejected_cnt} off-court/noise), +{len(added_visual)} quiet visual swing(s).",
+            f"(rejected {rejected_cnt} off-court/noise), +{len(added_visual)} quiet visual swing(s), "
+            f"+{added_shuttle} shuttle reversal(s).",
             flush=True,
         )
     return combined
@@ -783,8 +840,8 @@ def _call_gemini_with_retries(
     exhausted_models: Optional[set[str]] = None,
     timeout_sec: float = 120.0,
     include_audio: bool = False,
+    backoffs: Tuple[float, ...] = (2.0, 5.0),
 ) -> Tuple[Dict, str]:
-    backoffs = (1.5,)
     last_exc: Optional[Exception] = None
     layers = ["frames", "audio"] if include_audio else ["frames"]
     for model_name in models_to_try:
@@ -850,15 +907,23 @@ def _call_gemini_with_retries(
                         flush=True,
                     )
                     break
-                if attempt < len(backoffs) and _is_transient_gemini_error(exc):
-                    wait_s = backoffs[attempt]
+                if _is_transient_gemini_error(exc):
+                    if attempt < len(backoffs):
+                        wait_s = backoffs[attempt]
+                        print(
+                            f"[FeatherIQ] Transient error on {model_name} after {elapsed:.1f}s ({exc}); "
+                            f"retrying in {wait_s:.1f}s...",
+                            flush=True,
+                        )
+                        time.sleep(wait_s)
+                        continue
+                    # Do NOT blacklist on transient 503 so Pass 2 can still try full-strength Flash
                     print(
-                        f"[FeatherIQ] Transient error on {model_name} after {elapsed:.1f}s ({exc}); "
-                        f"retrying in {wait_s:.1f}s...",
+                        f"[FeatherIQ] Transient 503/load spike persisted on {model_name} after {elapsed:.1f}s ({exc}); "
+                        f"failing over for this pass (keeping eligible for Pass 2).",
                         flush=True,
                     )
-                    time.sleep(wait_s)
-                    continue
+                    break
                 if exhausted_models is not None:
                     exhausted_models.add(model_name)
                 print(
@@ -876,12 +941,17 @@ def _find_suspicious_gap_windows(
     duration_sec: float,
     match_format: str,
     swing_kinematics: Optional[Dict] = None,
+    shuttle_turnarounds: Optional[List[Dict]] = None,
 ) -> List[Dict]:
-    """Identify missed-shot, same-side conflict, hitter-pose mismatch, and trailing dead-ball audit windows."""
+    """
+    Identify missed-serve, unmatched shuttle-reversal, same-side conflict, long-gap,
+    hitter-pose mismatch, and trailing dead-ball audit windows with target `focus_side`.
+    """
     if not raw_shots:
         return []
 
     sorted_shots = sorted(raw_shots, key=lambda s: float(s.get("timestamp_sec", 0.0)))
+    shot_times = [float(s.get("timestamp_sec", 0.0)) for s in sorted_shots]
     peak_times = [float(p["t_sec"]) for p in (audio_peaks or []) if "t_sec" in p]
     used_peaks: set[int] = set()
     for s in sorted_shots:
@@ -903,6 +973,8 @@ def _find_suspicious_gap_windows(
             "t_sec": round(peak_times[i], 3),
             "strength": float(audio_peaks[i].get("strength", 0.0)),
             "pose_confirmed": bool(audio_peaks[i].get("pose_confirmed", False)),
+            "shuttle_confirmed": bool(audio_peaks[i].get("shuttle_confirmed", False)),
+            "shuttle_side": audio_peaks[i].get("shuttle_side"),
             "source": str(audio_peaks[i].get("source", "audio")),
         }
         for i in range(len(peak_times))
@@ -911,23 +983,53 @@ def _find_suspicious_gap_windows(
 
     windows: List[Dict] = []
 
-    # 1) Missing serve before first shot (works in both visual-only and audio modes)
+    # 1) ALWAYS audit pre-Shot-1 window when first_t >= 1.5s (even if Pass 1 labeled Shot #1 as Serve)
     first = sorted_shots[0]
     first_t = float(first.get("timestamp_sec", 0.0))
+    first_lbl = str(first.get("player_label", "P1")).upper()
+    first_side = _side_of_player(first_lbl, match_format)
+    opp_of_first = "far" if first_side == "near" else "near"
     first_type = _normalize_shot_type(str(first.get("shot_type", "")))
-    if first_type != "Serve" and first_t >= 1.2:
-        early_peaks = [p for p in unused_peaks if max(0.0, first_t - 2.2) <= p["t_sec"] <= (first_t - 0.35)]
-        w_start = max(0.0, early_peaks[0]["t_sec"] - 0.25) if early_peaks else max(0.0, first_t - 2.2)
+    if (first_type != "Serve" and first_t >= 1.2) or first_t >= 1.5:
+        early_peaks = [p for p in unused_peaks if max(0.0, first_t - 2.6) <= p["t_sec"] <= (first_t - 0.20)]
+        w_start = max(0.0, early_peaks[0]["t_sec"] - 0.30) if early_peaks else max(0.0, first_t - 2.6)
         windows.append(
             {
                 "start_sec": round(w_start, 2),
                 "end_sec": round(min(duration_sec, first_t - 0.10), 2),
-                "reason": "possible missed opening Serve",
+                "focus_side": opp_of_first,
+                "shot_num": int(first.get("shot_number", 1)),
+                "reason": (
+                    f"possible missed opening Serve on {opp_of_first} side before shot #1 "
+                    f"({first_lbl} {first_type} at {first_t:.2f}s — verify if shot #1 was actually a serve return)"
+                ),
                 "unused_peaks": early_peaks,
             }
         )
 
-    # 2) Same-side consecutive shots & long gaps with unused audio/visual-pose peaks
+    # 2) Unmatched active-court TrackNetV3 shuttle direction reversals (especially far-court returns)
+    for tr in (shuttle_turnarounds or []):
+        t_tr = float(tr.get("t_sec", -1.0))
+        if t_tr < max(0.0, first_t - 2.4) or t_tr > duration_sec:
+            continue
+        if any(abs(t_tr - st) <= 0.30 for st in shot_times):
+            continue
+        tr_side = str(tr.get("side") or "far")
+        tr_near = tr.get("nearest_player") or tr_side
+        windows.append(
+            {
+                "start_sec": round(max(0.0, t_tr - 0.35), 2),
+                "end_sec": round(min(duration_sec, t_tr + 0.35), 2),
+                "focus_side": tr_side if tr_side in ("near", "far") else "all",
+                "reason": (
+                    f"unmatched active-court shuttle reversal on {tr_side} side near {tr_near} "
+                    f"at {t_tr:.2f}s — verify missed hit"
+                ),
+                "unused_peaks": [{"t_sec": round(t_tr, 3), "source": "shuttle_reversal", "side": tr_side}],
+            }
+        )
+
+    # 3) Same-side consecutive shots & long gaps with unused peaks
     for i in range(len(sorted_shots) - 1):
         a = sorted_shots[i]
         b = sorted_shots[i + 1]
@@ -942,7 +1044,7 @@ def _find_suspicious_gap_windows(
             p
             for p in unused_peaks
             if (t_a + 0.18) < p["t_sec"] < (t_b - 0.18)
-            and (p["strength"] >= 3.0 or p["pose_confirmed"])
+            and (p["strength"] >= 3.0 or p["pose_confirmed"] or p["shuttle_confirmed"])
         ]
 
         if side_a == side_b and dt >= 0.32:
@@ -960,6 +1062,7 @@ def _find_suspicious_gap_windows(
                 {
                     "start_sec": round(max(0.0, t_a + 0.05), 2),
                     "end_sec": round(min(duration_sec, t_b - 0.05), 2),
+                    "focus_side": opp,
                     "shot_a_num": int(a.get("shot_number", i + 1)),
                     "shot_b_num": int(b.get("shot_number", i + 2)),
                     "shot_a_label": lbl_a,
@@ -968,22 +1071,25 @@ def _find_suspicious_gap_windows(
                     "unused_peaks": mid_peaks,
                 }
             )
-        elif (dt >= 1.05 and mid_peaks) or dt >= 1.55:
+        elif (dt >= 1.05 and mid_peaks) or dt >= 1.45:
             reason_gap = (
                 f"gap of {dt:.2f}s containing {len(mid_peaks)} unused candidate peak(s)"
                 if mid_peaks
                 else f"long visual gap of {dt:.2f}s — verify no missed hit(s)"
             )
+            peak_sides = {p.get("shuttle_side") for p in mid_peaks if p.get("shuttle_side") in ("near", "far")}
+            f_side = next(iter(peak_sides)) if len(peak_sides) == 1 else "all"
             windows.append(
                 {
                     "start_sec": round(max(0.0, t_a + 0.10), 2),
                     "end_sec": round(min(duration_sec, t_b - 0.10), 2),
+                    "focus_side": f_side,
                     "reason": reason_gap,
                     "unused_peaks": mid_peaks,
                 }
             )
 
-    # 3) Hitter-attribution conflicts against pose swing kinematics (doubles partner check)
+    # 4) Hitter-attribution conflicts against pose swing kinematics (doubles partner check)
     if match_format == "doubles" and isinstance(swing_kinematics, dict) and swing_kinematics.get("players"):
         for s in sorted_shots:
             ts = float(s.get("timestamp_sec", 0.0))
@@ -1003,6 +1109,7 @@ def _find_suspicious_gap_windows(
                     {
                         "start_sec": round(max(0.0, ts - 0.25), 2),
                         "end_sec": round(min(duration_sec, ts + 0.25), 2),
+                        "focus_side": side,
                         "shot_num": int(s.get("shot_number", 0)),
                         "reason": (
                             f"hitter conflict on shot #{s.get('shot_number')}: credited {lbl} "
@@ -1012,26 +1119,37 @@ def _find_suspicious_gap_windows(
                     }
                 )
 
-    # 4) Suspicious trailing dead-ball shot check
+    # 5) Suspicious trailing dead-ball shot check
     last = sorted_shots[-1]
     last_t = float(last.get("timestamp_sec", 0.0))
     dt_prev = (last_t - float(sorted_shots[-2].get("timestamp_sec", 0.0))) if len(sorted_shots) >= 2 else 0.0
-    last_peak_strength = max(
-        (float(p.get("strength", 0.0)) for p in (audio_peaks or []) if abs(float(p.get("t_sec", -99.0)) - last_t) <= 0.25),
-        default=0.0,
-    )
     if (duration_sec - last_t) <= 1.6 or dt_prev >= 1.6:
         windows.append(
             {
                 "start_sec": round(max(0.0, last_t - 0.4), 2),
                 "end_sec": round(min(duration_sec, last_t + 0.4), 2),
+                "focus_side": "all",
                 "shot_num": int(last.get("shot_number", len(sorted_shots))),
                 "reason": "verify trailing final shot is not dead ball / post-rally movement",
                 "unused_peaks": [],
             }
         )
 
-    return windows[:8]
+    # Deduplicate heavily overlapping windows while preserving priority order
+    dedup_windows: List[Dict] = []
+    for w in windows:
+        if any(
+            abs(w["start_sec"] - ex["start_sec"]) <= 0.30
+            and abs(w["end_sec"] - ex["end_sec"]) <= 0.30
+            and w.get("focus_side") == ex.get("focus_side")
+            for ex in dedup_windows
+        ):
+            continue
+        dedup_windows.append(w)
+        if len(dedup_windows) >= 10:
+            break
+
+    return dedup_windows
 
 
 def _resolve_audit_timestamp(
@@ -1098,6 +1216,7 @@ def render_contact_audit_reel(
     target_fps: float = 15.0,
     max_long_edge: int = 768,
     include_audio: bool = False,
+    match_format: str = "doubles",
 ) -> List[Dict]:
     """
     Render a single compact 15 fps stitched audit reel where each suspicious window
@@ -1143,11 +1262,14 @@ def render_contact_audit_reel(
         n_out = max(2, int(round(((f_hi - f_lo) / fps_safe) * out_fps)))
         seg_dur = float(n_out) / out_fps
 
-        # Zoom crop onto union of tracked players' bboxes in this window (min 45% of frame)
+        # Target-side zoom crop: zoom tightly onto far-court or near-court players when focus_side is set
+        focus_side = str(gw.get("focus_side") or "all").lower()
         xs_min, ys_min, xs_max, ys_max = [], [], [], []
         if player_tracks:
             for f_c in range(f_lo, min(len(player_tracks), f_hi + 1), max(1, (f_hi - f_lo) // 8)):
-                for d in player_tracks[f_c].values():
+                for lbl_p, d in player_tracks[f_c].items():
+                    if focus_side in ("near", "far") and _side_of_player(lbl_p, match_format) != focus_side:
+                        continue
                     bb = d.get("bbox")
                     if isinstance(bb, (list, tuple)) and len(bb) == 4:
                         xs_min.append(float(bb[0]))
@@ -1162,8 +1284,11 @@ def render_contact_audit_reel(
 
         if xs_min and ys_min:
             ux0, uy0, ux1, uy1 = min(xs_min), min(ys_min), max(xs_max), max(ys_max)
-            uw = max(0.45 * orig_w, (ux1 - ux0) * 1.45)
-            uh = max(0.45 * orig_h, (uy1 - uy0) * 1.45)
+            # Keep upward airspace above heads visible for rackets and shuttle trajectory
+            uy0 = max(0.0, uy0 - (0.14 if focus_side == "far" else 0.08) * orig_h)
+            min_frac = 0.32 if focus_side in ("near", "far") else 0.45
+            uw = max(min_frac * orig_w, (ux1 - ux0) * 1.40)
+            uh = max(min_frac * orig_h, (uy1 - uy0) * 1.35)
             cx = 0.5 * (ux0 + ux1)
             cy = 0.5 * (uy0 + uy1)
             # Keep reel aspect ratio so nothing distorts
@@ -1186,6 +1311,7 @@ def render_contact_audit_reel(
         win_specs.append(
             {
                 "window_id": w_idx,
+                "focus_side": focus_side,
                 "orig_start": round(o_start, 3),
                 "orig_end": round(o_end, 3),
                 "reel_start": round(reel_start, 3),
@@ -1315,7 +1441,8 @@ def render_contact_audit_reel(
         for ws in win_specs:
             # Slate card
             slate = np.full((ah, aw, 3), 18, dtype=np.uint8)
-            line1 = f"WINDOW #{ws['window_id']}"
+            focus_tag = str(ws.get("focus_side") or "all").upper()
+            line1 = f"WINDOW #{ws['window_id']} ({focus_tag})"
             line2 = f"ORIG TIME: {ws['orig_start']:.2f}s - {ws['orig_end']:.2f}s"
             (w1, _), _ = cv2.getTextSize(line1, cv2.FONT_HERSHEY_DUPLEX, 0.9, 2)
             (w2, _), _ = cv2.getTextSize(line2, cv2.FONT_HERSHEY_DUPLEX, 0.6, 1)
@@ -1417,11 +1544,12 @@ def analyze_shots_with_gemini(
     swing_kinematics: Optional[Dict] = None,
     gated_candidates: Optional[List[Dict]] = None,
     visual_only: bool = True,
+    shuttle_turnarounds: Optional[List[Dict]] = None,
 ) -> Dict:
     """
     Upload preview clip once to Gemini Files API, run high-FPS Pass 1 shot detection
-    (visual-only by default so adjacent-court audio never creates ghost hits), then run
-    Pass 2 on a stitched 15 fps zoomed contact-audit reel with strict ORIG timestamp checks.
+    (visual-only by default with fused TrackNetV3 shuttle reversals + pose swings),
+    then run Pass 2 on a target-side zoomed 15 fps contact-audit reel.
     """
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
     if not api_key:
@@ -1437,12 +1565,19 @@ def analyze_shots_with_gemini(
     enriched_peaks = (
         gated_candidates
         if gated_candidates is not None
-        else gate_and_augment_candidates_with_pose(audio_peaks, swing_kinematics, player_tracks, fps, match_format)
+        else gate_and_augment_candidates_with_pose(
+            audio_peaks,
+            swing_kinematics,
+            player_tracks,
+            fps,
+            match_format,
+            shuttle_turnarounds=shuttle_turnarounds,
+        )
     )
     peaks_str = (
         json.dumps(enriched_peaks)
         if enriched_peaks
-        else "[] (no strong pose-swing peaks flagged; rely entirely on visible swings and shuttle reversals)"
+        else "[] (no strong cues flagged; rely entirely on visible swings and shuttle reversals)"
     )
 
     try:
@@ -1458,19 +1593,19 @@ def analyze_shots_with_gemini(
     if visual_only:
         cand_block = f"""**VISUAL-ONLY ANALYSIS (no audio track):** Rely strictly on visible racket swings, player lunges, and shuttlecock direction reversals on THIS court ({', '.join(valid_players)}). Ignore players on adjacent courts.
 
-Optional pose-detected visual-swing helper cues (NOT exhaustive — still detect soft serves, net dribbles, gentle drops, and compact defensive blocks even if absent here):
+Multi-modal visual contact cues (`shuttle_reversal` = active-court TrackNetV3 shuttle direction reversal with `shuttle_side` and `shuttle_nearest`, especially reliable for small far-court players; `visual_swing` = pose swing hint; NOT exhaustive):
 {peaks_str}"""
         noise_rule = (
-            "- Treat `visual_swing` cues as optional hints only — ignore shadow swings/footwork that do NOT contact the shuttle, "
-            "and DO include subtle real contacts (low serves, net touches, compact blocks) that were not listed."
+            "- Pay close attention to `shuttle_reversal` cues on the far side — small far-court players behind the net often hit compact serves, blocks, and lifts that are easy to miss!\n"
+            "- Treat `visual_swing` cues as optional hints only — ignore shadow swings/footwork that do NOT contact the shuttle."
         )
     else:
-        cand_block = f"""Pose-gated candidate racket-impact & visual-swing peaks (timestamp, audio strength/tier or `visual_swing`, `likely_hitter`, `pose_posture`, per-player `swing_scores`, and court `zones`):
+        cand_block = f"""Pose-gated candidate racket-impact, shuttle-reversal & visual-swing peaks (timestamp, audio strength/tier or `shuttle_reversal`/`visual_swing`, `likely_hitter`, `pose_posture`, per-player `swing_scores`, and court `zones`):
 {peaks_str}"""
         noise_rule = (
             "- IGNORE off-court pops, shoe squeaks, or music swells unless a player on THIS court "
             f"({', '.join(valid_players)}) visibly swings and contacts the shuttle at that exact timestamp.\n"
-            '- STILL include quiet visual hits (low serves, net dribbles, fast defensive blocks, gentle drops), especially entries with `source: "visual_swing"`.'
+            '- STILL include quiet visual hits (low serves, net dribbles, fast defensive blocks, gentle drops), especially entries with `source: "shuttle_reversal"` or `"visual_swing"`.'
         )
 
     prompt = f"""You are a precise badminton video analyst reviewing a {duration_sec:.1f}-second {match_format} rally clip.
@@ -1485,11 +1620,11 @@ The video already has:
 
 Instructions:
 - Identify EVERY real shuttlecock hit in the main rally, from the opening **Serve** (`rally_start_sec`) through the final hit (`rally_end_sec`).
-- Shot #1 MUST be the `Serve` that starts the rally (do NOT skip the serve!).
-- Use visible racket contact (and `swing_scores` / `likely_hitter` when present) to credit the player who ACTUALLY swings or lunges at contact rather than their partner on the same side.
+- Shot #1 MUST be the true opening `Serve` — look 1-3 seconds BEFORE the first dynamic lunge/return to check if a far-court player ({'/'.join(far_side)}) served first! NEVER mislabel a dynamic serve return as `Serve`.
+- Use visible racket contact (and `shuttle_nearest` / `swing_scores` / `likely_hitter` when present) to credit the player who ACTUALLY swings or lunges at contact rather than their partner OR an opponent on the opposite side.
 {noise_rule}
-- STOP immediately at dead ball — once the shuttle hits the floor or net, or players stop tracking the shuttle and walk out of ready stance. Do NOT include warm-up bounces or picking up the shuttle.
-- Enforce realistic badminton alternation: consecutive shots MUST alternate between the near side ({'/'.join(near_side)}) and the far side ({'/'.join(far_side)}).
+- STOP immediately at dead ball — once the shuttle hits the floor or net, or players stop tracking the shuttle and walk out of ready stance. Do NOT include warm-up bounces or post-rally walking.
+- Enforce realistic badminton alternation: consecutive shots MUST alternate between the near side ({'/'.join(near_side)}) and the far side ({'/'.join(far_side)}). If two near-court hits occur 1-2s apart, look closely for the far-court return between them instead of assigning one of the near-court hits to the far side!
 - Choose `player_label` strictly matching the badge of the player who actually swings and contacts the shuttle on the side where the shuttle currently is (ONLY from {valid_players}).
 - Choose `shot_type` ONLY from ["Serve", "Clear", "Lift", "Drop", "Drive", "Smash", "Net"] using these EXACT disambiguation rules:
   * `Serve`: Opening hit below waist height behind the service line (gentle low serve or high/flick serve).
@@ -1555,9 +1690,9 @@ Return ONLY valid JSON matching the required schema."""
         if progress_callback is not None:
             progress_callback(60, "Classifying shots with Gemini AI")
 
-        primary_model = os.getenv("GEMINI_SHOT_MODEL", "gemini-3.5-flash").strip() or "gemini-3.5-flash"
+        primary_model = os.getenv("GEMINI_SHOT_MODEL", "gemini-3.8-flash").strip() or "gemini-3.8-flash"
         models_to_try: List[str] = [primary_model]
-        for fb in ("gemini-3.5-flash-lite", "gemini-3.1-flash-lite"):
+        for fb in ("gemini-3.6-flash", "gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"):
             if fb not in models_to_try:
                 models_to_try.append(fb)
 
@@ -1575,13 +1710,18 @@ Return ONLY valid JSON matching the required schema."""
         )
         parsed["_model_used"] = model_used
 
-        # Pass 2: high-FPS (15 fps) zoomed contact-window audit reel (fallback to Pass 1 URI at 7.5 fps)
+        # Pass 2: high-FPS (15 fps) target-side zoomed contact-window audit reel (fallback to Pass 1 URI at 7.5 fps)
         pass1_shots = parsed.get("shots") if isinstance(parsed.get("shots"), list) else []
         for idx_s, s_obj in enumerate(pass1_shots):
             if isinstance(s_obj, dict) and not s_obj.get("shot_number"):
                 s_obj["shot_number"] = idx_s + 1
         gap_windows = _find_suspicious_gap_windows(
-            pass1_shots, enriched_peaks, duration_sec, match_format, swing_kinematics=swing_kinematics
+            pass1_shots,
+            enriched_peaks,
+            duration_sec,
+            match_format,
+            swing_kinematics=swing_kinematics,
+            shuttle_turnarounds=shuttle_turnarounds,
         )
         if gap_windows:
             if progress_callback is not None:
@@ -1610,6 +1750,7 @@ Return ONLY valid JSON matching the required schema."""
                             target_fps=15.0,
                             max_long_edge=768,
                             include_audio=include_audio,
+                            match_format=match_format,
                         )
                         if window_map and audit_path.exists():
                             audit_uploaded = client.files.upload(
@@ -1976,7 +2117,10 @@ def solve_shuttle_launch_speed_kmh(
     ):
         return None, "unavailable"
 
-    speed_kmh = round(max(15.0, min(500.0, v0_opt * 3.6)), 1)
+    speed_kmh = round(v0_opt * 3.6, 1)
+    lo_kmh, hi_kmh = SHOT_SPEED_BOUNDS_KMH.get(shot_type, (18.0, 460.0))
+    if not (lo_kmh <= speed_kmh <= hi_kmh):
+        return None, "unavailable"
     return speed_kmh, "drag_launch_est"
 
 
@@ -1984,28 +2128,109 @@ def _apply_pose_hitter_tiebreaker(
     deduped: List[Dict],
     match_format: str,
     swing_kinematics: Optional[Dict],
+    shuttle_turnarounds: Optional[List[Dict]] = None,
 ) -> int:
-    """Reassign doubles hitter to partner if credited player is static while partner clearly swings."""
-    if match_format != "doubles" or not isinstance(swing_kinematics, dict) or not swing_kinematics.get("players"):
+    """
+    Correct hitter misattributions using pose swing kinematics (+ optional shuttle proximity):
+      1) Doubles same-side partner swap: reassign to partner when partner clearly dominates
+         active racket-arm motion (no brittle sc_cur < 0.28 cliff broken by split-steps).
+      2) Cross-side misattribution (e.g., near-court jump smash credited to far player):
+         reassign to the near-court hitter when they have unmistakable swing dominance
+         while the credited far-court player is quiet, corroborated by shuttle side or
+         strong overhead/jump swing energy.
+    """
+    if not isinstance(swing_kinematics, dict) or not swing_kinematics.get("players"):
         return 0
     reassigned = 0
-    for s in deduped:
+    near_slots = ("P1",) if match_format == "singles" else ("P1", "P2")
+
+    for i, s in enumerate(deduped):
+        ts = float(s["timestamp_sec"])
         lbl = str(s.get("player_label", "P1")).upper()
         side = _side_of_player(lbl, match_format)
-        partners = [p for p in ("P1", "P2") if side == "near" and p != lbl] + [
-            p for p in ("P3", "P4") if side == "far" and p != lbl
-        ]
-        if not partners:
+        act = query_swing_activity(swing_kinematics, ts, half_win_before=0.14, half_win_after=0.14)
+        if not act:
             continue
-        partner = partners[0]
-        act = query_swing_activity(swing_kinematics, float(s["timestamp_sec"]), half_win_before=0.14, half_win_after=0.14)
-        sc_cur = float(act.get(lbl, {}).get("swing_score", 0.0))
-        sc_prt = float(act.get(partner, {}).get("swing_score", 0.0))
-        if sc_prt >= 0.72 and sc_cur < 0.28 and sc_prt >= 2.2 * max(0.05, sc_cur):
-            s["player_label"] = partner
-            s["pose_confirmed"] = True
-            s["pose_score"] = round(sc_prt, 3)
-            reassigned += 1
+
+        # Nearest active-court shuttle turnaround (if available)
+        near_tr: Optional[Dict] = None
+        if shuttle_turnarounds:
+            best_tr_dt = 0.24
+            for tr in shuttle_turnarounds:
+                dt_tr = abs(float(tr.get("t_sec", -99.0)) - ts)
+                if dt_tr < best_tr_dt:
+                    best_tr_dt = dt_tr
+                    near_tr = tr
+
+        def _arm_activity(slot_name: str) -> Tuple[float, float]:
+            d = act.get(slot_name) or {}
+            sc = float(d.get("swing_score", 0.0))
+            ws = float(d.get("wrist_speed", 0.0))
+            arm = (0.55 * sc + 0.45 * min(4.0, ws / 1.5)) if ws > 0.0 else sc
+            return sc, arm
+
+        # 1) Same-side doubles partner tie-breaker
+        if match_format == "doubles":
+            partners = [p for p in ("P1", "P2") if side == "near" and p != lbl] + [
+                p for p in ("P3", "P4") if side == "far" and p != lbl
+            ]
+            if partners:
+                partner = partners[0]
+                sc_cur, arm_cur = _arm_activity(lbl)
+                sc_prt, arm_prt = _arm_activity(partner)
+                tr_forbids = (
+                    near_tr is not None
+                    and near_tr.get("nearest_player") == lbl
+                    and sc_cur >= 0.45
+                )
+                if (
+                    not tr_forbids
+                    and sc_prt >= 0.70
+                    and sc_prt >= 1.9 * max(0.08, sc_cur)
+                    and arm_prt >= 1.65 * max(0.08, arm_cur)
+                ):
+                    s["player_label"] = partner
+                    s["pose_confirmed"] = True
+                    s["pose_score"] = round(sc_prt, 3)
+                    reassigned += 1
+                    continue
+
+        # 2) Cross-side rescue: unmistakable near-court jump/overhead/lunge miscredited to far court
+        if side == "far":
+            sc_far, _ = _arm_activity(lbl)
+            best_near = None
+            best_near_sc = -1.0
+            for ns in near_slots:
+                if ns in act:
+                    sc_n, _ = _arm_activity(ns)
+                    if sc_n > best_near_sc:
+                        best_near_sc = sc_n
+                        best_near = ns
+            if best_near is not None and best_near_sc >= 1.35 and sc_far < 0.45:
+                nd = act[best_near]
+                near_ws = float(nd.get("wrist_speed", 0.0))
+                near_pos = str(nd.get("pose_posture", "mid"))
+                tr_confirms_near = (
+                    near_tr is not None
+                    and (near_tr.get("side") == "near" or near_tr.get("nearest_player") == best_near)
+                )
+                prev_was_far = (
+                    i > 0
+                    and _side_of_player(str(deduped[i - 1].get("player_label", "P1")).upper(), match_format) == "far"
+                )
+                strong_overhead_jump = (
+                    near_pos == "overhead" and best_near_sc >= 1.55 and sc_far < 0.30
+                )
+                if (near_ws >= 1.7 or best_near_sc >= 1.85) and (
+                    tr_confirms_near or prev_was_far or strong_overhead_jump
+                ):
+                    s["player_label"] = best_near
+                    s["pose_confirmed"] = True
+                    s["pose_score"] = round(best_near_sc, 3)
+                    if near_pos in ("overhead", "mid", "underhand"):
+                        s["contact_posture"] = near_pos
+                    reassigned += 1
+
     if reassigned > 0:
         print(f"[FeatherIQ] Pose tie-breaker corrected {reassigned} hitter attribution(s).", flush=True)
     return reassigned
@@ -2073,8 +2298,14 @@ def _validate_and_refine_shot_types(
         side_cur = _side_of_player(s["player_label"], match_format)
         is_opp = (i + 1 < n) and (_side_of_player(deduped[i + 1]["player_label"], match_format) != side_cur)
 
-        # 1) Opening shot #1 rule: normalize to Serve unless clearly mid-rally overhead smash
-        if i == 0 and abs(sy - NET_Y_M) >= 1.6 and st in ("Drop", "Lift", "Drive", "Clear", "Net"):
+        # 1) Opening shot #1 rule: normalize to Serve ONLY if not an aggressive overhead/high-swing return
+        if (
+            i == 0
+            and abs(sy - NET_Y_M) >= 1.6
+            and posture != "overhead"
+            and not (float(s.get("pose_score", 0.0)) >= 1.30 and dt is not None and dt <= 0.65)
+            and st in ("Drop", "Lift", "Drive", "Clear", "Net")
+        ):
             s["shot_type"] = "Serve"
             continue
 
@@ -2100,6 +2331,16 @@ def _validate_and_refine_shot_types(
         # 9) Overhead Lift from mid/rear to rear is a Clear
         if st == "Lift" and posture == "overhead" and start_zone in ("mid", "rear") and land_zone == "rear":
             s["shot_type"] = "Clear"
+            continue
+
+        # 10) Overhead Drive from mid/rear is physically a Smash, Drop, or Clear
+        if st == "Drive" and posture == "overhead" and start_zone in ("mid", "rear"):
+            if dt is not None and dt <= 0.72:
+                s["shot_type"] = "Smash"
+            elif land_zone == "front":
+                s["shot_type"] = "Drop"
+            else:
+                s["shot_type"] = "Clear"
             continue
 
         if not is_opp or dt is None:
@@ -2152,6 +2393,8 @@ def prepare_shot_candidates(
     total_frames: int,
     match_format: str,
     swing_kinematics: Optional[Dict] = None,
+    shuttle_turnarounds: Optional[List[Dict]] = None,
+    shuttle_moving_times: Optional[List[float]] = None,
 ) -> List[Dict]:
     """
     Validate Gemini shot events, snap timestamps to pose-gated audio/visual candidates,
@@ -2255,11 +2498,55 @@ def prepare_shot_candidates(
             continue
         deduped.append(s)
 
-    # Pose tie-breaker for doubles partner misattribution
-    _apply_pose_hitter_tiebreaker(deduped, match_format, swing_kinematics)
+    # Pose + shuttle hitter tie-breaker (same-side partner + cross-side rescue)
+    _apply_pose_hitter_tiebreaker(
+        deduped, match_format, swing_kinematics, shuttle_turnarounds=shuttle_turnarounds
+    )
+
+    # Near-court pose posture fusion: override hallucinated Gemini postures when near-court wrist pose contradicts
+    if isinstance(swing_kinematics, dict) and swing_kinematics.get("players"):
+        for s in deduped:
+            lbl = str(s.get("player_label", "P1")).upper()
+            if _side_of_player(lbl, match_format) != "near":
+                continue
+            act_p = query_swing_activity(swing_kinematics, float(s["timestamp_sec"]), 0.14, 0.14).get(lbl)
+            if not act_p or act_p.get("wrist_px") is None:
+                continue
+            p_sc = float(act_p.get("swing_score", 0.0))
+            p_ws = float(act_p.get("wrist_speed", 0.0))
+            p_pos = str(act_p.get("pose_posture", "mid"))
+            cur_pos = str(s.get("contact_posture", "mid"))
+            if p_sc >= 0.45 and p_pos == "underhand" and (
+                cur_pos == "overhead" or s["shot_type"] in ("Drop", "Clear", "Smash")
+            ):
+                s["contact_posture"] = "underhand"
+            elif p_sc >= 0.65 and p_ws >= 1.45 and p_pos == "overhead" and cur_pos != "overhead":
+                s["contact_posture"] = "overhead"
 
     # Relaxed same-side ghost pruning (preserves rapid pose-confirmed exchanges/blocks)
     deduped = _prune_same_side_ghosts(deduped, match_format, max_dt=0.72, hard_min_dt=0.35)
+
+    # Deterministic dead-ball tail pruning when TrackNetV3 shows zero active shuttle flight at clip end
+    if shuttle_moving_times and len(deduped) >= 2:
+        while len(deduped) >= 2:
+            last_s = deduped[-1]
+            t_last = float(last_s["timestamp_sec"])
+            if (duration_sec - t_last) > 1.55:
+                break
+            has_shuttle_near = any(abs(mt - t_last) <= 0.55 for mt in shuttle_moving_times)
+            if (
+                not has_shuttle_near
+                and float(last_s.get("pose_score", 0.0)) < 0.55
+                and float(last_s.get("peak_strength", 0.0)) < 3.0
+            ):
+                print(
+                    f"[FeatherIQ] Dead-ball tail pruning removed post-rally ghost shot "
+                    f"({last_s['player_label']} {last_s['shot_type']} at {t_last:.2f}s).",
+                    flush=True,
+                )
+                deduped.pop()
+            else:
+                break
 
     n = len(deduped)
     for i, s in enumerate(deduped):
@@ -2316,6 +2603,9 @@ def build_shots_and_speeds(
     shuttle_windows: Optional[List[Dict]] = None,
     H_inv_list: Optional[List[np.ndarray]] = None,
     prepared_shots: Optional[List[Dict]] = None,
+    H_list: Optional[List[np.ndarray]] = None,
+    shuttle_turnarounds: Optional[List[Dict]] = None,
+    shuttle_moving_times: Optional[List[float]] = None,
 ) -> Tuple[List, float, float]:
     """
     Build ShotEvent objects and compute launch speeds using observation-anchored
@@ -2334,6 +2624,8 @@ def build_shots_and_speeds(
             total_frames=total_frames,
             match_format=match_format,
             swing_kinematics=swing_kinematics,
+            shuttle_turnarounds=shuttle_turnarounds,
+            shuttle_moving_times=shuttle_moving_times,
         )
     )
 
@@ -2356,11 +2648,17 @@ def build_shots_and_speeds(
         if shuttle_windows is not None and H_inv_list and i < len(shuttle_windows):
             obs = shuttle_windows[i].get("obs") or []
             if len(obs) >= 3:
+                hit_f_i = int(s["hit_frame"])
+                H_hit_f = (
+                    H_list[min(max(0, hit_f_i), len(H_list) - 1)]
+                    if H_list
+                    else None
+                )
                 speed_kmh, speed_prov = solve_shuttle_speed_from_observations(
                     obs=obs,
                     H_inv_list=H_inv_list,
                     fps=fps,
-                    hit_frame=int(s["hit_frame"]),
+                    hit_frame=hit_f_i,
                     sx_m=float(s["start_x_m"]),
                     sy_m=float(s["start_y_m"]),
                     ex_m=float(s["landing_x_m"]),
@@ -2371,6 +2669,8 @@ def build_shots_and_speeds(
                     end_posture=end_posture,
                     has_opp_endpoint=has_opp_next,
                     shot_label=f"#{i + 1} {s['shot_type']}",
+                    wrist_px=shuttle_windows[i].get("wrist_px"),
+                    H_hit=H_hit_f,
                 )
 
         # 2) Fallback to endpoint-only 2D drag ODE
