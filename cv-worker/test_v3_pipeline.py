@@ -25,6 +25,7 @@ from gemini_shots import (
     _validate_and_refine_shot_types,
     detect_audio_impact_peaks,
     gate_and_augment_candidates_with_pose,
+    prepare_shot_candidates,
     solve_shuttle_launch_speed_kmh,
 )
 from pipeline import (
@@ -38,15 +39,20 @@ from pipeline import (
     invert_homography,
 )
 from sam_tracker import (
+    _audit_and_prune_sam_drift_with_yolo,
+    _box_side_ok,
+    _calibrate_pinhole,
     _correct_sustained_same_side_swaps,
     _despike_pixel_keyframes,
     _filter_frame_slot_collisions,
 )
 from shuttle_window import (
+    SHOT_SPEED_BOUNDS_KMH,
     _integrate_trajectory_2d,
     _select_post_hit_tracklet,
     build_active_court_airspace_mask,
     extract_motion_blob_candidates,
+    extract_shuttle_turnaround_events,
     project_3d_court_to_image,
     solve_shuttle_speed_from_observations,
 )
@@ -755,6 +761,379 @@ class TestV33AccuracyUpgrades(unittest.TestCase):
         self.assertIn("P1", bridged[1])
         self.assertAlmostEqual(bridged[1]["P1"]["foot_px"][0], 105.0, places=1)
         self.assertEqual(bridged[1]["P1"]["obs_alpha"], 1.0)
+
+
+class TestV35ArchitecturalFixes(unittest.TestCase):
+    def _make_sample_homography(self, w: int = 1080, h: int = 1920):
+        corners = [[0.28, 0.45], [0.72, 0.45], [0.92, 0.88], [0.08, 0.88]]
+        H = build_homography(corners, w, h, "full_doubles")
+        H_inv = invert_homography(H, "full_doubles")
+        return H, H_inv
+
+    def test_partial_body_split_and_appearance_drift_collapse_guard(self) -> None:
+        h, w = 500, 400
+        # P1 covers upper torso (y=120..260); P2 drifted onto P1's lower legs (y=250..360) -> low mask IoU < 0.15!
+        p1_box = (120.0, 120.0, 200.0, 260.0)
+        p2_box = (125.0, 250.0, 195.0, 360.0)
+        black_shirt = (18.0, 0.0, 0.0)
+        grey_shirt = (72.0, -2.0, -4.0)
+        frame_obs = {
+            "P1": {
+                "bbox": p1_box,
+                "foot_px": (160.0, 260.0),
+                "court_m": (2.6, 10.2),
+                "mask_h": 140.0,
+                "torso_lab": black_shirt,
+            },
+            "P2": {
+                "bbox": p2_box,
+                "foot_px": (160.0, 360.0),
+                "court_m": (2.6, 10.8),
+                "mask_h": 110.0,
+                "torso_lab": black_shirt,  # drifted onto P1's black shirt
+            },
+        }
+        frame_masks = {
+            "P1": _rect_mask(h, w, (120, 120, 200, 260)),
+            "P2": _rect_mask(h, w, (125, 250, 195, 360)),
+        }
+        ref_labs = {"P1": black_shirt, "P2": grey_shirt}
+        last_foot = {"P1": (160.0, 265.0), "P2": (300.0, 340.0)}
+        out_obs, _ = _filter_frame_slot_collisions(
+            frame_obs, frame_masks, "doubles", last_foot, ref_labs=ref_labs
+        )
+        self.assertIn("P1", out_obs)
+        self.assertNotIn("P2", out_obs)
+
+    def test_strict_net_boundary_blocks_far_hijack_of_near_net_player(self) -> None:
+        w, h = 1080, 1920
+        H, H_inv = self._make_sample_homography(w, h)
+        f_px, z_far_m = _calibrate_pinhole(H_inv, w)
+        # Project a near-court player standing close to the net at (4.5, 6.95)
+        pt = cv2.perspectiveTransform(np.array([[[4.5, 6.95]]], dtype=np.float32), H_inv)[0][0]
+        fx, fy = float(pt[0]), float(pt[1])
+        near_box = (fx - 60.0, fy - 240.0, fx + 60.0, fy)
+        # Strict 0.12m margin must reject this near-court player as a "far" slot
+        self.assertFalse(_box_side_ok(near_box, H, "far", y_margin_m=0.12, f_px=f_px, z_far_m=z_far_m))
+        self.assertTrue(_box_side_ok(near_box, H, "near", y_margin_m=0.12, f_px=f_px, z_far_m=z_far_m))
+
+        # Even if feet land right at y=6.72m, an oversized foreground box must be blocked for far slots
+        pt_net = cv2.perspectiveTransform(np.array([[[4.5, 6.72]]], dtype=np.float32), H_inv)[0][0]
+        nx, ny = float(pt_net[0]), float(pt_net[1])
+        huge_box = (nx - 90.0, ny - 480.0, nx + 90.0, ny)
+        self.assertFalse(_box_side_ok(huge_box, H, "far", y_margin_m=0.12, f_px=f_px, z_far_m=z_far_m))
+
+    def test_yolo_drift_audit_prunes_collapsed_tail(self) -> None:
+        w, h = 1080, 1920
+        H, H_inv = self._make_sample_homography(w, h)
+        f_px, z_far_m = _calibrate_pinhole(H_inv, w)
+        pt_left = cv2.perspectiveTransform(np.array([[[2.0, 10.4]]], dtype=np.float32), H_inv)[0][0]
+        pt_right = cv2.perspectiveTransform(np.array([[[4.6, 9.8]]], dtype=np.float32), H_inv)[0][0]
+        box_left = (float(pt_left[0]) - 60, float(pt_left[1]) - 260, float(pt_left[0]) + 60, float(pt_left[1]))
+        box_left_sub = (float(pt_left[0]) - 50, float(pt_left[1]) - 150, float(pt_left[0]) + 50, float(pt_left[1]))
+        box_right = (float(pt_right[0]) - 55, float(pt_right[1]) - 240, float(pt_right[0]) + 55, float(pt_right[1]))
+
+        black_lab = (18.0, 0.0, 0.0)
+        grey_lab = (72.0, -2.0, -3.0)
+        ref_labs = {"P1": black_lab, "P2": grey_lab, "P3": (60.0, 10.0, 10.0), "P4": (30.0, -10.0, 5.0)}
+
+        obs = {}
+        pre_dets = {}
+        for f_i in (0, 30, 60, 90, 120):
+            if f_i < 60:
+                obs[f_i] = {
+                    "P1": {"bbox": box_left, "court_m": (2.0, 10.4), "torso_lab": black_lab},
+                    "P2": {"bbox": box_right, "court_m": (4.6, 9.8), "torso_lab": grey_lab},
+                }
+            else:
+                # Collapsed tail: both P1 and P2 sitting on left person while right person is unclaimed!
+                obs[f_i] = {
+                    "P1": {"bbox": box_left, "court_m": (2.0, 10.4), "torso_lab": black_lab},
+                    "P2": {"bbox": box_left_sub, "court_m": (2.0, 10.5), "torso_lab": black_lab},
+                }
+            pre_dets[f_i] = [
+                {"box": box_left, "conf": 0.90, "torso_lab": black_lab},
+                {"box": box_right, "conf": 0.88, "torso_lab": grey_lab},
+            ]
+
+        pruned = _audit_and_prune_sam_drift_with_yolo(
+            cap=None,
+            observations=obs,
+            H=H,
+            H_inv=H_inv,
+            fps=60.0,
+            match_format="doubles",
+            f_px=f_px,
+            z_far_m=z_far_m,
+            ref_labs=ref_labs,
+            precomputed_dets=pre_dets,
+        )
+        self.assertGreaterEqual(pruned, 3)
+        self.assertIn("P2", obs[0])
+        self.assertIn("P1", obs[90])
+        self.assertNotIn("P2", obs[90])
+        self.assertNotIn("P2", obs[120])
+
+    def test_ode_fixed_length_residuals_never_crash_when_net_crossing_toggles(self) -> None:
+        w, h = 1280, 720
+        corners = [[0.32, 0.36], [0.68, 0.36], [0.84, 0.90], [0.16, 0.90]]
+        H = build_homography(corners, w, h, "full_doubles")
+        H_inv = invert_homography(H, "full_doubles")
+        # Short low-speed Net observations near the net where trial trajectories flip across x_net_m
+        sx, sy, ex, ey = 2.8, 8.1, 3.1, 5.2
+        t_arr, s_arr, z_arr, _ = _integrate_trajectory_2d(12.0, np.radians(38.0), 1.20, 0.65, step_s=0.005)
+        dx, dy = ex - sx, ey - sy
+        dist = float(np.hypot(dx, dy))
+        ux, uy = dx / dist, dy / dist
+        obs = []
+        for t_s in np.linspace(0.03, 0.38, 10):
+            s_i = float(np.interp(t_s, t_arr, s_arr))
+            z_i = float(np.interp(t_s, t_arr, z_arr))
+            proj = project_3d_court_to_image(H_inv, sx + s_i * ux, sy + s_i * uy, z_i)
+            self.assertIsNotNone(proj)
+            obs.append((float(t_s), float(proj[0]), float(proj[1]), 0.80))
+
+        spd, prov = solve_shuttle_speed_from_observations(
+            obs=obs,
+            H_inv_list=[H_inv],
+            fps=60.0,
+            hit_frame=0,
+            sx_m=sx,
+            sy_m=sy,
+            ex_m=ex,
+            ey_m=ey,
+            shot_type="Net",
+            dt_flight=0.60,
+            start_posture="underhand",
+            end_posture="underhand",
+            has_opp_endpoint=True,
+            shot_label="#15 Net",
+            H_hit=H,
+        )
+        self.assertEqual(prov, "tracked_drag_ode")
+        self.assertIsNotNone(spd)
+        self.assertGreaterEqual(spd, SHOT_SPEED_BOUNDS_KMH["Net"][0])
+        self.assertLessEqual(spd, SHOT_SPEED_BOUNDS_KMH["Net"][1])
+
+    def test_shot_speed_bounds_reject_absurd_speeds(self) -> None:
+        # 1) Endpoint fallback must reject slow 15-40 km/h Drive or Clear instead of emitting nonsense
+        spd_slow_drive, prov_d = solve_shuttle_launch_speed_kmh(
+            dist_m=3.0, dt_flight=1.05, shot_type="Drive", start_posture="mid", end_posture="mid", sy_m=8.0, ey_m=5.0
+        )
+        self.assertIsNone(spd_slow_drive)
+        self.assertEqual(prov_d, "unavailable")
+
+        spd_slow_clear, prov_c = solve_shuttle_launch_speed_kmh(
+            dist_m=3.2, dt_flight=2.40, shot_type="Clear", start_posture="overhead", end_posture="overhead", sy_m=8.5, ey_m=5.3
+        )
+        self.assertIsNone(spd_slow_clear)
+        self.assertEqual(prov_c, "unavailable")
+
+        # 2) Tracked ODE must reject a 140+ km/h trajectory labeled as a delicate Net shot
+        w, h = 1280, 720
+        corners = [[0.32, 0.36], [0.68, 0.36], [0.84, 0.90], [0.16, 0.90]]
+        H_inv = invert_homography(build_homography(corners, w, h, "full_doubles"), "full_doubles")
+        sx, sy, ex, ey = 2.8, 8.2, 3.2, 4.8
+        dx, dy = ex - sx, ey - sy
+        dist = float(np.hypot(dx, dy))
+        ux, uy = dx / dist, dy / dist
+        t_arr, s_arr, z_arr, _ = _integrate_trajectory_2d(45.0, np.radians(15.0), 1.20, 0.40, step_s=0.005)
+        obs_fast = []
+        for t_s in np.linspace(0.02, 0.18, 7):
+            s_i = float(np.interp(t_s, t_arr, s_arr))
+            z_i = float(np.interp(t_s, t_arr, z_arr))
+            proj = project_3d_court_to_image(H_inv, sx + s_i * ux, sy + s_i * uy, z_i)
+            obs_fast.append((float(t_s), float(proj[0]), float(proj[1]), 0.9))
+        spd_net, prov_net = solve_shuttle_speed_from_observations(
+            obs=obs_fast,
+            H_inv_list=[H_inv],
+            fps=60.0,
+            hit_frame=0,
+            sx_m=sx,
+            sy_m=sy,
+            ex_m=ex,
+            ey_m=ey,
+            shot_type="Net",
+            dt_flight=None,
+            start_posture="underhand",
+            end_posture="underhand",
+            has_opp_endpoint=False,
+        )
+        self.assertIsNone(spd_net)
+        self.assertEqual(prov_net, "unavailable")
+
+    def test_extract_shuttle_turnaround_events_detects_far_and_near_reversals(self) -> None:
+        w, h = 1080, 1920
+        _, H_inv = self._make_sample_homography(w, h)
+        fps = 30.0
+        n_frames = 90
+        tracks = [
+            {
+                "P1": {"bbox": (360.0, 1180.0, 480.0, 1460.0), "head_px": (420.0, 1180.0), "foot_px": (420.0, 1460.0)},
+                "P3": {"bbox": (380.0, 760.0, 440.0, 880.0), "head_px": (410.0, 760.0), "foot_px": (410.0, 880.0)},
+            }
+            for _ in range(n_frames)
+        ]
+        # Synthetic V-shape shuttle flight: near(420,1220) -> far(410,800) at f=30 (1.0s) -> near(420,1240) at f=54 (1.8s) -> far(410,820)
+        dets = {}
+        for f in range(10, 76):
+            if f <= 30:
+                u = (f - 10) / 20.0
+                px, py = 420.0 - 10.0 * u, 1220.0 - 420.0 * u
+            elif f <= 54:
+                u = (f - 30) / 24.0
+                px, py = 410.0 + 10.0 * u, 800.0 + 440.0 * u
+            else:
+                u = (f - 54) / 22.0
+                px, py = 420.0 - 10.0 * u, 1240.0 - 420.0 * u
+            dets[f] = [(px, py, 0.90)]
+
+        out = extract_shuttle_turnaround_events(dets, tracks, [H_inv] * n_frames, fps, w, h, "doubles")
+        trs = out["turnarounds"]
+        self.assertGreaterEqual(len(trs), 2)
+        far_rev = next((e for e in trs if abs(e["t_sec"] - 1.0) <= 0.15), None)
+        near_rev = next((e for e in trs if abs(e["t_sec"] - 1.8) <= 0.15), None)
+        self.assertIsNotNone(far_rev, f"Missing far reversal at 1.0s in {trs}")
+        self.assertIsNotNone(near_rev, f"Missing near reversal at 1.8s in {trs}")
+        self.assertEqual(far_rev["side"], "far")
+        self.assertEqual(far_rev["nearest_player"], "P3")
+        self.assertEqual(near_rev["side"], "near")
+        self.assertEqual(near_rev["nearest_player"], "P1")
+        self.assertIsNotNone(out["active_rally_bounds"])
+
+    def test_pre_serve_audit_always_triggers_and_tags_focus_side(self) -> None:
+        # Even when Pass 1 labeled Shot #1 as Serve at 5.4s (P2 near), Pass 2 MUST audit far side before 5.4s
+        raw_shots = [
+            {"shot_number": 1, "timestamp_sec": 5.4, "player_label": "P2", "shot_type": "Serve"},
+            {"shot_number": 2, "timestamp_sec": 6.2, "player_label": "P3", "shot_type": "Lift"},
+        ]
+        turnarounds = [{"t_sec": 4.4, "side": "far", "nearest_player": "P4", "angle_deg": 120.0}]
+        windows = _find_suspicious_gap_windows(
+            raw_shots, [], duration_sec=10.0, match_format="doubles", shuttle_turnarounds=turnarounds
+        )
+        serve_win = next((w for w in windows if "opening Serve" in w["reason"]), None)
+        self.assertIsNotNone(serve_win)
+        self.assertEqual(serve_win["focus_side"], "far")
+        rev_win = next((w for w in windows if "shuttle reversal" in w["reason"]), None)
+        self.assertIsNotNone(rev_win)
+        self.assertEqual(rev_win["focus_side"], "far")
+
+    def test_near_pose_posture_fusion_cross_side_tiebreaker_and_dead_ball_pruning(self) -> None:
+        fps = 30.0
+        total_frames = int(28.0 * fps)
+        tracks = [
+            {
+                "P1": {"court_m": (2.2, 10.6), "foot_px": (400.0, 1200.0)},
+                "P2": {"court_m": (4.4, 8.2), "foot_px": (680.0, 1050.0)},
+                "P3": {"court_m": (1.8, 3.0), "foot_px": (420.0, 800.0)},
+                "P4": {"court_m": (4.5, 3.2), "foot_px": (640.0, 810.0)},
+            }
+            for _ in range(total_frames)
+        ]
+        swing_kin = {
+            "fps": fps,
+            "sampled_hz": 15.0,
+            "players": {
+                "P1": [
+                    {"t_sec": 8.0, "swing_score": 0.35, "wrist_speed": 0.4, "pose_posture": "mid", "wrist_px": (400.0, 1050.0)},
+                    {"t_sec": 18.0, "swing_score": 2.10, "wrist_speed": 3.4, "pose_posture": "overhead", "wrist_px": (410.0, 900.0)},
+                    {"t_sec": 21.3, "swing_score": 1.95, "wrist_speed": 2.8, "pose_posture": "overhead", "wrist_px": (410.0, 910.0)},
+                    {"t_sec": 27.5, "swing_score": 0.12, "wrist_speed": 0.1, "pose_posture": "mid", "wrist_px": (400.0, 1080.0)},
+                ],
+                "P2": [
+                    {"t_sec": 8.0, "swing_score": 1.40, "wrist_speed": 2.3, "pose_posture": "underhand", "wrist_px": (680.0, 1020.0)},
+                    {"t_sec": 18.0, "swing_score": 0.20, "wrist_speed": 0.2, "pose_posture": "mid", "wrist_px": (680.0, 980.0)},
+                    {"t_sec": 21.3, "swing_score": 0.15, "wrist_speed": 0.2, "pose_posture": "mid", "wrist_px": (680.0, 980.0)},
+                    {"t_sec": 27.5, "swing_score": 0.10, "wrist_speed": 0.1, "pose_posture": "mid", "wrist_px": (680.0, 980.0)},
+                ],
+                "P3": [
+                    {"t_sec": 18.0, "swing_score": 0.15, "wrist_speed": 0.2, "pose_posture": "mid", "wrist_px": (420.0, 760.0)},
+                    {"t_sec": 21.3, "swing_score": 0.18, "wrist_speed": 0.2, "pose_posture": "mid", "wrist_px": (420.0, 760.0)},
+                    {"t_sec": 27.5, "swing_score": 0.10, "wrist_speed": 0.1, "pose_posture": "mid", "wrist_px": (420.0, 760.0)},
+                ],
+                "P4": [
+                    {"t_sec": 18.0, "swing_score": 0.10, "wrist_speed": 0.1, "pose_posture": "mid", "wrist_px": (640.0, 770.0)},
+                ],
+            },
+        }
+        gemini_res = {
+            "shots": [
+                {"timestamp_sec": 4.5, "player_label": "P4", "shot_type": "Serve", "contact_posture": "underhand", "quality_score": 7.0},
+                # Same-side error (P1 split-stepping at 0.35 while P2 lunged underhand) + bad Drop label
+                {"timestamp_sec": 8.0, "player_label": "P1", "shot_type": "Drop", "contact_posture": "overhead", "quality_score": 7.0},
+                # Cross-side error (#10): P1 jump smash credited to P3
+                {"timestamp_sec": 18.0, "player_label": "P3", "shot_type": "Smash", "contact_posture": "overhead", "quality_score": 8.5},
+                # Cross-side + wrong type (#12): P1 overhead jump stroke credited to P3 as mid Drive
+                {"timestamp_sec": 21.3, "player_label": "P3", "shot_type": "Drive", "contact_posture": "mid", "quality_score": 7.5},
+                {"timestamp_sec": 21.9, "player_label": "P4", "shot_type": "Lift", "contact_posture": "underhand", "quality_score": 6.5},
+                # Trailing post-rally ghost shot (no moving shuttle after 25.0s, low swing)
+                {"timestamp_sec": 27.5, "player_label": "P3", "shot_type": "Net", "contact_posture": "underhand", "quality_score": 5.0},
+            ]
+        }
+        turnarounds = [
+            {"t_sec": 18.0, "side": "near", "nearest_player": "P1"},
+            {"t_sec": 21.3, "side": "near", "nearest_player": "P1"},
+        ]
+        moving_times = [4.6, 8.1, 18.0, 21.3, 22.0, 24.5]
+        prepped = prepare_shot_candidates(
+            gemini_result=gemini_res,
+            player_tracks=tracks,
+            audio_peaks=[],
+            fps=fps,
+            total_frames=total_frames,
+            match_format="doubles",
+            swing_kinematics=swing_kin,
+            shuttle_turnarounds=turnarounds,
+            shuttle_moving_times=moving_times,
+        )
+        # Dead-ball ghost at 27.5s must be pruned -> 5 shots remain
+        self.assertEqual(len(prepped), 5)
+        self.assertLess(prepped[-1]["timestamp_sec"], 26.0)
+        # 8.0s reassigned P1 -> P2 (despite P1 split-step 0.35), posture overridden -> underhand -> Lift/Net (not Drop)
+        s8 = next(s for s in prepped if abs(s["timestamp_sec"] - 8.0) < 0.05)
+        self.assertEqual(s8["player_label"], "P2")
+        self.assertEqual(s8["contact_posture"], "underhand")
+        self.assertIn(s8["shot_type"], ("Net", "Lift"))
+        # 18.0s rescued from P3 -> P1
+        s18 = next(s for s in prepped if abs(s["timestamp_sec"] - 18.0) < 0.05)
+        self.assertEqual(s18["player_label"], "P1")
+        # 21.3s rescued from P3 -> P1 and overhead Drive -> Smash (dt=0.6s <= 0.72s)
+        s21 = next(s for s in prepped if abs(s["timestamp_sec"] - 21.3) < 0.05)
+        self.assertEqual(s21["player_label"], "P1")
+        self.assertEqual(s21["contact_posture"], "overhead")
+        self.assertEqual(s21["shot_type"], "Smash")
+
+    def test_transient_503_retries_with_backoff_without_blacklisting_model(self) -> None:
+        calls = []
+
+        def _fake_create(**kwargs):
+            calls.append(kwargs["model"])
+            if kwargs["model"] == "gemini-3.8-flash":
+                raise RuntimeError("Error code: 503 - service_unavailable high demand")
+            return SimpleNamespace(output_text='{"shots": []}')
+
+        stub_client = SimpleNamespace(interactions=SimpleNamespace(create=_fake_create))
+        exhausted: set[str] = set()
+        parsed, model_used = _call_gemini_with_retries(
+            client=stub_client,
+            models_to_try=["gemini-3.8-flash", "gemini-3.6-flash"],
+            video_uri="https://example.invalid/video.mp4",
+            prompt="test",
+            schema={"type": "object"},
+            video_fps=6.0,
+            exhausted_models=exhausted,
+            timeout_sec=60.0,
+            backoffs=(0.0, 0.0),
+        )
+        self.assertEqual(parsed, {"shots": []})
+        self.assertEqual(model_used, "gemini-3.6-flash")
+        # 3 attempts on primary 503 model, then 1 on fallback
+        self.assertEqual(
+            calls,
+            ["gemini-3.8-flash", "gemini-3.8-flash", "gemini-3.8-flash", "gemini-3.6-flash"],
+        )
+        # Transient 503 must NOT permanently blacklist gemini-3.8-flash for Pass 2
+        self.assertNotIn("gemini-3.8-flash", exhausted)
 
 
 if __name__ == "__main__":
