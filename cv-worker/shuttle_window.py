@@ -1140,7 +1140,7 @@ def track_shuttle_post_hit_windows(
         med_bgr, med_gray = None, None
 
     if med_bgr is None or med_gray is None:
-        med_bgr, med_gray = _estimate_median_background(video_path, total_frames, max_samples=30)
+        med_bgr, med_gray = _estimate_median_background(video_path, total_frames, max_samples=15)
     if med_bgr is None or med_gray is None:
         return empty_out
 
@@ -1442,7 +1442,82 @@ def _contact_height_m(shot_type: str, posture: str, is_start: bool) -> float:
     return POSTURE_HEIGHT_M.get(posture, 1.50)
 
 
-def solve_shuttle_speed_from_observations(
+def infer_shuttle_release_side(
+    obs: List[Tuple[float, float, float, float]],
+    player_tracks: Optional[List[Dict[str, Dict]]],
+    hit_frame: int,
+    match_format: str = "doubles",
+) -> Tuple[Optional[str], Optional[str], float]:
+    """
+    Infer which side ("near" | "far") and closest player released the shuttle using the
+    earliest post-hit shuttle observation(s) (t_rel <= 0.12s) compared against each
+    player's height-normalized upper-body/racket center.
+    Returns (side_or_None, best_player_or_None, confidence_0_to_1).
+    """
+    if not obs or not player_tracks:
+        return None, None, 0.0
+    early = [o for o in obs if -0.04 <= float(o[0]) <= 0.12]
+    if not early:
+        return None, None, 0.0
+    u0 = float(early[0][1])
+    v0 = float(early[0][2])
+
+    f_idx = max(0, min(len(player_tracks) - 1, int(hit_frame)))
+    pdata = player_tracks[f_idx]
+    if not isinstance(pdata, dict) or not pdata:
+        return None, None, 0.0
+
+    def _slot_side(lbl: str) -> str:
+        ul = lbl.upper()
+        if match_format == "singles":
+            return "near" if ul == "P1" else "far"
+        return "near" if ul in ("P1", "P2") else "far"
+
+    best_by_side: Dict[str, Tuple[float, str]] = {}
+    for lbl, d in pdata.items():
+        if not isinstance(d, dict):
+            continue
+        bb = d.get("bbox")
+        if isinstance(bb, (list, tuple)) and len(bb) == 4:
+            x1, y1, x2, y2 = float(bb[0]), float(bb[1]), float(bb[2]), float(bb[3])
+            bh = max(24.0, y2 - y1)
+            # Racket contact zone sits around upper torso / head level
+            cx = 0.5 * (x1 + x2)
+            cy = y1 + 0.25 * bh
+        else:
+            fp = d.get("foot_px")
+            hp = d.get("head_px")
+            if fp is None:
+                continue
+            hx = float(hp[0]) if hp is not None else float(fp[0])
+            hy = float(hp[1]) if hp is not None else float(fp[1]) - 90.0
+            bh = max(24.0, float(fp[1]) - hy)
+            cx, cy = hx, hy + 0.20 * bh
+
+        norm_d = math.hypot(u0 - cx, v0 - cy) / bh
+        sd = _slot_side(lbl)
+        if sd not in best_by_side or norm_d < best_by_side[sd][0]:
+            best_by_side[sd] = (norm_d, lbl.upper())
+
+    if "near" not in best_by_side or "far" not in best_by_side:
+        return None, None, 0.0
+
+    d_near, lbl_near = best_by_side["near"]
+    d_far, lbl_far = best_by_side["far"]
+    if d_near < d_far:
+        best_sd, best_lbl, d_win, d_lose = "near", lbl_near, d_near, d_far
+    else:
+        best_sd, best_lbl, d_win, d_lose = "far", lbl_far, d_far, d_near
+
+    # Require shuttle to start reasonably close to winning player AND clearly closer than opposite side
+    if d_win > 1.35 or (d_lose - d_win) < 0.45 or (d_lose / max(0.15, d_win)) < 1.45:
+        return None, None, 0.0
+
+    conf = min(1.0, max(0.2, (d_lose - d_win) / 1.5))
+    return best_sd, best_lbl, round(conf, 3)
+
+
+def solve_shuttle_kinematics_from_observations(
     obs: List[Tuple[float, float, float, float]],
     H_inv_list: List[np.ndarray],
     fps: float,
@@ -1459,22 +1534,38 @@ def solve_shuttle_speed_from_observations(
     shot_label: str = "",
     wrist_px: Optional[Tuple[float, float]] = None,
     H_hit: Optional[np.ndarray] = None,
-) -> Tuple[Optional[float], str]:
+    log_fallback: bool = True,
+) -> Dict:
     """
     Jointly fit (v0_mps, theta_deg, t_offset_s[, psi_off_deg]) on the Cohen & Clanet 2D drag ODE
-    anchored to observed 2D shuttle pixels (t_rel_s, u_px, v_px, conf), optional
-    opposite-side endpoint distance & posture band, BWF net clearance, and gentle
-    shot-type launch-angle regularization.
-
-    Returns (speed_kmh, "tracked_drag_ode") when pixel observations anchor a valid fit
-    within the shot type's physically valid launch-speed envelope, otherwise (None, "unavailable").
+    using Cauchy robust loss and a capped-error coarse grid so isolated TrackNetV3 outlier frames
+    cannot corrupt the fit.
+    Returns a kinematics dict containing `speed_kmh`, `provenance`, `raw_speed_kmh`,
+    `theta_deg`, `z_max_m`, `z_net_m`, `med_err`, and `reject_reason`.
     """
+    empty_res: Dict = {
+        "speed_kmh": None,
+        "provenance": "unavailable",
+        "raw_speed_kmh": None,
+        "theta_deg": None,
+        "z_max_m": None,
+        "z_net_m": None,
+        "med_err": None,
+        "reject_reason": "too_few_obs",
+    }
     if len(obs) < 3 or not H_inv_list:
-        return None, "unavailable"
+        return empty_res
 
     priors = SHOT_PHYSICS_PRIORS.get(shot_type, SHOT_PHYSICS_PRIORS["Drive"])
-    theta_min, theta_max, dt_min, dt_max = priors
-    theta_nom = NOMINAL_LAUNCH_DEG.get(shot_type, 0.5 * (theta_min + theta_max))
+    theta_min_p, theta_max_p, dt_min, dt_max = priors
+    theta_nom = NOMINAL_LAUNCH_DEG.get(shot_type, 0.5 * (theta_min_p + theta_max_p))
+    # When TrackNetV3 provides >= 5 pixel observations, widen launch-angle bounds so a mislabeled
+    # Gemini shot type cannot artificially clamp the true trajectory angle.
+    if len(obs) >= 5:
+        theta_min = min(-28.0, theta_min_p)
+        theta_max = max(72.0, theta_max_p)
+    else:
+        theta_min, theta_max = theta_min_p, theta_max_p
     z_start = _contact_height_m(shot_type, start_posture, is_start=True)
     z_end = _contact_height_m(shot_type, end_posture, is_start=False)
     z_lo, z_hi = POSTURE_HEIGHT_BANDS.get(end_posture, POSTURE_HEIGHT_BANDS["mid"])
@@ -1541,15 +1632,23 @@ def solve_shuttle_speed_from_observations(
         for o in obs
     ]
     w_px = 1.15
-    w_end = 0.25 if len(obs) >= 5 else (0.65 if len(obs) >= 4 else 1.0)
+    w_end = 0.22 if len(obs) >= 5 else (0.60 if len(obs) >= 4 else 1.0)
     fit_azimuth = len(obs) >= 4
-    psi_bound_deg = 22.0 if use_endpoint else 35.0
+    psi_bound_deg = 24.0 if use_endpoint else 35.0
     base_psi = math.atan2(uy, ux)
-    # Hoist net-constraint flag so residual vector length is strictly invariant across least_squares steps
     use_net_constraint = bool(
         x_net_m is not None
         and (not use_endpoint or min(x_net_m, d_eff - x_net_m) > 0.85)
     )
+    # Fixed, optimization-invariant pixel normalization scale so least_squares cannot cheat
+    # by collapsing v0 toward the camera (or blowing it up) to inflate depth-dependent ppm_x.
+    H_inv_ref_hit = H_inv_list[max(0, min(len(H_inv_list) - 1, int(hit_frame)))]
+    ppm_mid, _ = compute_vertical_ppm(
+        H_inv_ref_hit,
+        0.5 * (sx_launch + float(ex_m)),
+        0.5 * (sy_launch + float(ey_m)),
+    )
+    scale_px_ref = max(25.0, 0.45 * float(ppm_mid))
 
     def _eval_residuals(
         v0: float,
@@ -1557,7 +1656,7 @@ def solve_shuttle_speed_from_observations(
         t_off: float,
         psi_off_deg: float = 0.0,
         step_s: float = 0.006,
-    ) -> Tuple[np.ndarray, float, Optional[float]]:
+    ) -> Tuple[np.ndarray, float, Optional[float], float]:
         psi_eff = base_psi + math.radians(psi_off_deg)
         ux_e, uy_e = math.cos(psi_eff), math.sin(psi_eff)
         t_arr, s_arr, z_arr, z_net = _integrate_trajectory_2d(
@@ -1577,10 +1676,9 @@ def solve_shuttle_speed_from_observations(
                 res.extend([3.0, 3.0])
                 px_errs_norm.append(4.0)
                 continue
-            u_p, v_p, ppm_x = proj
-            scale_px = max(25.0, 0.45 * ppm_x)
-            du = (u_p - u_obs) / scale_px
-            dv = (v_p - v_obs) / scale_px
+            u_p, v_p, _ = proj
+            du = (u_p - u_obs) / scale_px_ref
+            dv = (v_p - v_obs) / scale_px_ref
             wt = w_px * math.sqrt(max(0.15, float(conf)))
             res.append(wt * du)
             res.append(wt * dv)
@@ -1596,33 +1694,37 @@ def solve_shuttle_speed_from_observations(
                 res.append(w_end * (rz - z_hi))
             else:
                 res.append(0.0)
-            res.append(0.16 * (rz - z_end))
+            res.append(0.14 * (rz - z_end))
 
         if use_net_constraint:
             if z_net is not None:
-                res.append((1.44 - z_net) * 0.9 if z_net < 1.44 else 0.0)
+                res.append((1.40 - z_net) * 0.85 if z_net < 1.40 else 0.0)
             elif use_endpoint and x_net_m is not None:
                 shortfall = max(0.0, float(x_net_m) - float(s_arr[-1]))
-                res.append(min(4.0, shortfall * 0.6))
+                res.append(min(4.0, shortfall * 0.55))
             else:
                 res.append(0.0)
 
         # Gentle launch-angle & azimuth regularization
-        res.append(0.015 * (th_deg - theta_nom))
+        th_reg = 0.008 if len(obs) >= 5 else 0.015
+        res.append(th_reg * (th_deg - theta_nom))
         if fit_azimuth:
             res.append(0.012 * psi_off_deg)
         med_err = float(np.median(px_errs_norm)) if px_errs_norm else 9.9
-        return np.array(res, dtype=np.float64), med_err, z_net
+        z_max = float(np.max(z_arr)) if len(z_arr) > 0 else z_start
+        return np.array(res, dtype=np.float64), med_err, z_net, z_max
 
-    # Coarse grid warm-start
-    v_grid = np.linspace(8.0, 125.0, 11)
-    th_grid = np.linspace(theta_min, theta_max, 7)
+    # Coarse grid warm-start using capped squared error (redescending) so extreme
+    # TrackNetV3 outlier frames cannot pull the initial guess to the wrong velocity branch.
+    v_grid = np.linspace(8.0, 120.0, 10)
+    n_th = 15 if (theta_max - theta_min) > 50.0 else 7
+    th_grid = np.linspace(theta_min, theta_max, n_th)
     best_cost = float("inf")
-    best_init = (28.0, theta_nom)
+    best_init = (28.0, max(theta_min, min(theta_max, theta_nom)))
     for v_c in v_grid:
         for th_c in th_grid:
-            r_c, _, _ = _eval_residuals(float(v_c), float(th_c), 0.0, 0.0, step_s=0.015)
-            cost = float(np.sum(r_c * r_c))
+            r_c, _, _, _ = _eval_residuals(float(v_c), float(th_c), 0.0, 0.0, step_s=0.016)
+            cost = float(np.sum(np.minimum(r_c * r_c, 4.0)))
             if cost < best_cost:
                 best_cost = cost
                 best_init = (float(v_c), float(th_c))
@@ -1637,6 +1739,9 @@ def solve_shuttle_speed_from_observations(
                     np.array([4.0, theta_min, -0.045, -psi_bound_deg]),
                     np.array([145.0, theta_max, 0.045, psi_bound_deg]),
                 ),
+                loss="cauchy",
+                f_scale=0.5,
+                x_scale="jac",
                 max_nfev=60,
                 ftol=1e-4,
                 xtol=1e-4,
@@ -1650,58 +1755,125 @@ def solve_shuttle_speed_from_observations(
                     np.array([4.0, theta_min, -0.045]),
                     np.array([145.0, theta_max, 0.045]),
                 ),
+                loss="cauchy",
+                f_scale=0.5,
+                x_scale="jac",
                 max_nfev=45,
                 ftol=1e-4,
                 xtol=1e-4,
             )
             v0_opt, th_opt, t_off_opt, psi_off_opt = (float(sol.x[0]), float(sol.x[1]), float(sol.x[2]), 0.0)
     except Exception as exc:
-        print(f"[FeatherIQ] Tracked ODE fallback ({tag}, n={len(obs)}): solver_error ({exc})", flush=True)
-        return None, "unavailable"
+        if log_fallback:
+            print(f"[FeatherIQ] Tracked ODE fallback ({tag}, n={len(obs)}): solver_error ({exc})", flush=True)
+        empty_res["reject_reason"] = "solver_error"
+        return empty_res
 
-    _, med_err_norm, z_net_f = _eval_residuals(v0_opt, th_opt, t_off_opt, psi_off_opt, step_s=0.005)
+    _, med_err_norm, z_net_f, z_max_f = _eval_residuals(v0_opt, th_opt, t_off_opt, psi_off_opt, step_s=0.005)
     speed_kmh = v0_opt * 3.6
     z_net_s = f"{z_net_f:.2f}m" if z_net_f is not None else "n/a"
 
-    if not math.isfinite(med_err_norm) or med_err_norm > 1.45:
-        print(
-            f"[FeatherIQ] Tracked ODE fallback ({tag}, n={len(obs)}): med_err "
-            f"(v0={speed_kmh:.1f} km/h, med_err={med_err_norm:.2f}, z_net={z_net_s})",
-            flush=True,
-        )
-        return None, "unavailable"
+    base_kin = {
+        "speed_kmh": None,
+        "provenance": "unavailable",
+        "raw_speed_kmh": round(speed_kmh, 1),
+        "theta_deg": round(th_opt, 1),
+        "z_max_m": round(z_max_f, 2),
+        "z_net_m": round(z_net_f, 2) if z_net_f is not None else None,
+        "med_err": round(med_err_norm, 3) if math.isfinite(med_err_norm) else None,
+        "reject_reason": None,
+    }
 
-    net_floor = 1.32 if shot_type in ("Smash", "Drive") else 1.38
+    if not math.isfinite(med_err_norm) or med_err_norm > 1.45:
+        if log_fallback:
+            print(
+                f"[FeatherIQ] Tracked ODE fallback ({tag}, n={len(obs)}): med_err "
+                f"(v0={speed_kmh:.1f} km/h, med_err={med_err_norm:.2f}, z_net={z_net_s})",
+                flush=True,
+            )
+        base_kin["reject_reason"] = "med_err"
+        return base_kin
+
+    net_floor = 1.10 if shot_type in ("Smash", "Drive") else 1.18
     if (
         x_net_m is not None
         and z_net_f is not None
         and (not use_endpoint or min(x_net_m, d_eff - x_net_m) > 1.0)
         and z_net_f < net_floor
     ):
-        print(
-            f"[FeatherIQ] Tracked ODE fallback ({tag}, n={len(obs)}): z_net "
-            f"(v0={speed_kmh:.1f} km/h, med_err={med_err_norm:.2f}, z_net={z_net_s} < {net_floor:.2f}m)",
-            flush=True,
-        )
-        return None, "unavailable"
+        if log_fallback:
+            print(
+                f"[FeatherIQ] Tracked ODE fallback ({tag}, n={len(obs)}): z_net "
+                f"(v0={speed_kmh:.1f} km/h, med_err={med_err_norm:.2f}, z_net={z_net_s} < {net_floor:.2f}m)",
+                flush=True,
+            )
+        base_kin["reject_reason"] = "z_net"
+        return base_kin
 
     if not (15.0 <= speed_kmh <= 500.0):
-        print(
-            f"[FeatherIQ] Tracked ODE fallback ({tag}, n={len(obs)}): speed_oob "
-            f"(v0={speed_kmh:.1f} km/h, med_err={med_err_norm:.2f}, z_net={z_net_s})",
-            flush=True,
-        )
-        return None, "unavailable"
+        if log_fallback:
+            print(
+                f"[FeatherIQ] Tracked ODE fallback ({tag}, n={len(obs)}): speed_oob "
+                f"(v0={speed_kmh:.1f} km/h, med_err={med_err_norm:.2f}, z_net={z_net_s})",
+                flush=True,
+            )
+        base_kin["reject_reason"] = "speed_oob"
+        return base_kin
 
     # Physical launch-speed envelope check per shot type
     lo_kmh, hi_kmh = SHOT_SPEED_BOUNDS_KMH.get(shot_type, (18.0, 460.0))
     if not (lo_kmh <= speed_kmh <= hi_kmh):
-        print(
-            f"[FeatherIQ] Tracked ODE fallback ({tag}, n={len(obs)}): type_bounds "
-            f"(v0={speed_kmh:.1f} km/h outside [{lo_kmh:.0f}..{hi_kmh:.0f}], "
-            f"med_err={med_err_norm:.2f}, z_net={z_net_s})",
-            flush=True,
-        )
-        return None, "unavailable"
+        if log_fallback:
+            print(
+                f"[FeatherIQ] Tracked ODE fallback ({tag}, n={len(obs)}): type_bounds "
+                f"(v0={speed_kmh:.1f} km/h outside [{lo_kmh:.0f}..{hi_kmh:.0f}], "
+                f"med_err={med_err_norm:.2f}, z_net={z_net_s})",
+                flush=True,
+            )
+        base_kin["reject_reason"] = "type_bounds"
+        return base_kin
 
-    return round(speed_kmh, 1), "tracked_drag_ode"
+    base_kin["speed_kmh"] = round(speed_kmh, 1)
+    base_kin["provenance"] = "tracked_drag_ode"
+    return base_kin
+
+
+def solve_shuttle_speed_from_observations(
+    obs: List[Tuple[float, float, float, float]],
+    H_inv_list: List[np.ndarray],
+    fps: float,
+    hit_frame: int,
+    sx_m: float,
+    sy_m: float,
+    ex_m: float,
+    ey_m: float,
+    shot_type: str,
+    dt_flight: Optional[float] = None,
+    start_posture: str = "mid",
+    end_posture: str = "mid",
+    has_opp_endpoint: bool = True,
+    shot_label: str = "",
+    wrist_px: Optional[Tuple[float, float]] = None,
+    H_hit: Optional[np.ndarray] = None,
+) -> Tuple[Optional[float], str]:
+    """Compatibility wrapper returning (speed_kmh, provenance) from solve_shuttle_kinematics_from_observations."""
+    kin = solve_shuttle_kinematics_from_observations(
+        obs=obs,
+        H_inv_list=H_inv_list,
+        fps=fps,
+        hit_frame=hit_frame,
+        sx_m=sx_m,
+        sy_m=sy_m,
+        ex_m=ex_m,
+        ey_m=ey_m,
+        shot_type=shot_type,
+        dt_flight=dt_flight,
+        start_posture=start_posture,
+        end_posture=end_posture,
+        has_opp_endpoint=has_opp_endpoint,
+        shot_label=shot_label,
+        wrist_px=wrist_px,
+        H_hit=H_hit,
+        log_fallback=True,
+    )
+    return kin["speed_kmh"], kin["provenance"]
