@@ -439,6 +439,8 @@ class TestHudRenderingV32(unittest.TestCase):
 
 class TestV33AccuracyUpgrades(unittest.TestCase):
     def _make_sample_homography(self, w: int = 1280, h: int = 720):
+        from gemini_shots import ALL_SHOT_TYPES
+
         corners = [[0.32, 0.36], [0.68, 0.36], [0.84, 0.90], [0.16, 0.90]]
         H = build_homography(corners, w, h, "full_doubles")
         H_inv = invert_homography(H, "full_doubles")
@@ -879,6 +881,8 @@ class TestV35ArchitecturalFixes(unittest.TestCase):
 
     def test_ode_fixed_length_residuals_never_crash_when_net_crossing_toggles(self) -> None:
         w, h = 1280, 720
+        from gemini_shots import ALL_SHOT_TYPES
+
         corners = [[0.32, 0.36], [0.68, 0.36], [0.84, 0.90], [0.16, 0.90]]
         H = build_homography(corners, w, h, "full_doubles")
         H_inv = invert_homography(H, "full_doubles")
@@ -934,6 +938,8 @@ class TestV35ArchitecturalFixes(unittest.TestCase):
 
         # 2) Tracked ODE must reject a 140+ km/h trajectory labeled as a delicate Net shot
         w, h = 1280, 720
+        from gemini_shots import ALL_SHOT_TYPES
+
         corners = [[0.32, 0.36], [0.68, 0.36], [0.84, 0.90], [0.16, 0.90]]
         H_inv = invert_homography(build_homography(corners, w, h, "full_doubles"), "full_doubles")
         sx, sy, ex, ey = 2.8, 8.2, 3.2, 4.8
@@ -1416,6 +1422,70 @@ class TestPass1EvalFixes(unittest.TestCase):
         sc = score_clip_predictions(gt_clip, pred_shots, {})
         self.assertEqual(sc["hitter_acc"], 100.0)
         self.assertEqual(sc["hitter_label_map"], {"P1": "P2", "P2": "P1", "P3": "P4", "P4": "P3"})
+
+
+class TestPass2OcclusionAndPreviewCrop(unittest.TestCase):
+    def test_mark_occluded_far_players_zeros_drift_and_hides_hud_marker(self) -> None:
+        from eval_benchmark import compute_occlusion_drift_pct
+        from sam_tracker import _mark_occluded_far_players
+
+        tracks = [
+            {
+                "P1": {"foot_px": (500.0, 620.0), "head_px": (500.0, 420.0), "court_m": (3.0, 10.0), "bbox": (450.0, 420.0, 550.0, 620.0), "observed": True, "obs_alpha": 1.0},
+                # P3 center/foot lies directly inside P1's bbox (occluded behind P1)
+                "P3": {"foot_px": (505.0, 490.0), "head_px": (505.0, 430.0), "court_m": (3.0, 3.0), "bbox": (485.0, 430.0, 525.0, 490.0), "observed": True, "obs_alpha": 1.0},
+                # P4 stands clearly beside P1 (not occluded)
+                "P4": {"foot_px": (700.0, 480.0), "head_px": (700.0, 420.0), "court_m": (4.5, 3.0), "bbox": (680.0, 420.0, 720.0, 480.0), "observed": True, "obs_alpha": 1.0},
+            }
+        ]
+        n_occ = _mark_occluded_far_players(tracks, match_format="doubles")
+        self.assertEqual(n_occ, 1)
+        self.assertFalse(tracks[0]["P3"]["observed"])
+        self.assertTrue(tracks[0]["P3"]["occluded"])
+        self.assertEqual(tracks[0]["P3"]["obs_alpha"], 0.0)
+        self.assertTrue(tracks[0]["P4"]["observed"])
+        self.assertEqual(compute_occlusion_drift_pct(tracks, "doubles"), 0.0)
+
+        # Verify _stabilize_hud_player_tracks preserves occluded alpha=0.0 and draw_hud skips marker
+        stab = _stabilize_hud_player_tracks(tracks, fps=30.0)
+        self.assertEqual(stab[0]["P3"]["obs_alpha"], 0.0)
+        self.assertFalse(stab[0]["P3"]["observed"])
+
+        from gemini_shots import ALL_SHOT_TYPES
+
+        corners = [[0.32, 0.36], [0.68, 0.36], [0.84, 0.90], [0.16, 0.90]]
+        H = build_homography(corners, 1280, 720, "full_doubles")
+        H_inv = invert_homography(H, "full_doubles")
+        img = np.zeros((720, 1280, 3), dtype=np.uint8)
+        out = draw_hud(
+            frame=img,
+            H_inv=H_inv,
+            player_positions_px={k: v["foot_px"] for k, v in stab[0].items()},
+            player_positions_m={k: v["court_m"] for k, v in stab[0].items()},
+            shot_type_counts={t: 0 for t in ALL_SHOT_TYPES},
+            active_shot=None,
+            shot_count=0,
+            t_sec=1.0,
+            rally_end_sec=10.0,
+            player_observed={k: v["observed"] for k, v in stab[0].items()},
+            player_heads_px={k: v["head_px"] for k, v in stab[0].items()},
+            player_alpha={"P1": 1.0, "P3": 0.0, "P4": 0.55},
+        )
+        self.assertEqual(out.shape, (720, 1280, 3))
+
+    def test_preview_court_crop_activates_on_pillarboxed_frame(self) -> None:
+        from gemini_shots import _compute_preview_court_crop
+
+        # Pillarboxed 1920x1080 where court sits inside center x in [0.35..0.65]
+        corners_pb = [[0.42, 0.35], [0.58, 0.35], [0.64, 0.85], [0.36, 0.85]]
+        H = build_homography(corners_pb, 1920, 1080, "full_singles")
+        H_inv = invert_homography(H, "full_singles")
+        cx0, cy0, cx1, cy1 = _compute_preview_court_crop(1920, 1080, H_inv, None)
+        self.assertGreater(cx0, 300)
+        self.assertLess(cx1, 1620)
+        self.assertEqual(cy0, 0)
+        self.assertEqual(cy1, 1080)
+        self.assertLess(cx1 - cx0, 0.78 * 1920)
 
 
 if __name__ == "__main__":

@@ -409,6 +409,7 @@ def main() -> int:
                     player_anchors=gt_clip.get("player_anchors"),
                     cache_json_path=cache_json,
                     use_audio_peaks=bool(args.use_audio_peaks) and not bool(args.visual_only),
+                    skip_render=(render_dir is None),
                 )
                 elapsed = time.monotonic() - t0
                 player_tracks = None
