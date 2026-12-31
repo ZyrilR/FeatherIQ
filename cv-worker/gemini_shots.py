@@ -353,6 +353,68 @@ def detect_audio_impact_peaks(video_path: Path) -> List[Dict[str, float]]:
     return items
 
 
+def _compute_preview_court_crop(
+    orig_w: int,
+    orig_h: int,
+    H_inv: Optional[np.ndarray],
+    player_tracks: Optional[List[Dict[str, Dict]]],
+) -> Tuple[int, int, int, int]:
+    """
+    Compute an active-court crop rectangle (cx0, cy0, cx1, cy1) so pillarboxed or
+    wide-margin videos fill the 960px Gemini preview with the actual court and players.
+    Only activates if the cropped ROI is < 72% of the full frame area.
+    """
+    if H_inv is None or orig_w < 64 or orig_h < 64:
+        return (0, 0, orig_w, orig_h)
+
+    xs: List[float] = []
+    ys: List[float] = []
+    for mx in np.linspace(-1.0, COURT_WIDTH_M + 1.0, 9):
+        for my in np.linspace(-1.0, COURT_LENGTH_M + 1.0, 13):
+            denom = float(H_inv[2, 0] * mx + H_inv[2, 1] * my + H_inv[2, 2])
+            if denom <= 0.05:
+                continue
+            px = float(H_inv[0, 0] * mx + H_inv[0, 1] * my + H_inv[0, 2]) / denom
+            py = float(H_inv[1, 0] * mx + H_inv[1, 1] * my + H_inv[1, 2]) / denom
+            if -0.1 * orig_w <= px <= 1.1 * orig_w and -0.1 * orig_h <= py <= 1.1 * orig_h:
+                xs.append(max(0.0, min(float(orig_w), px)))
+                ys.append(max(0.0, min(float(orig_h), py)))
+
+    if player_tracks:
+        step = max(1, len(player_tracks) // 40)
+        for pdata in player_tracks[::step]:
+            if not isinstance(pdata, dict):
+                continue
+            for d in pdata.values():
+                bb = d.get("bbox")
+                if isinstance(bb, (list, tuple)) and len(bb) == 4:
+                    xs.extend([float(bb[0]), float(bb[2])])
+                    ys.extend([float(bb[1]), float(bb[3])])
+
+    if len(xs) < 4 or len(ys) < 4:
+        return (0, 0, orig_w, orig_h)
+
+    x_min, x_max = max(0.0, min(xs)), min(float(orig_w), max(xs))
+    y_min, y_max = max(0.0, min(ys)), min(float(orig_h), max(ys))
+    cw = x_max - x_min
+    ch = y_max - y_min
+    if cw < 0.15 * orig_w or ch < 0.15 * orig_h:
+        return (0, 0, orig_w, orig_h)
+
+    # Always keep full top headroom (cy0=0) so high clears, lifts, and jump smashes
+    # are never clipped; only crop wide lateral margins / black pillarboxes.
+    pad_x = max(24.0, 0.14 * cw)
+    cx0 = max(0, int(round(x_min - pad_x)) // 2 * 2)
+    cx1 = min(orig_w, int(round(x_max + pad_x + 1)) // 2 * 2)
+    cy0 = 0
+    cy1 = orig_h
+
+    width_frac = float(cx1 - cx0) / float(max(1, orig_w))
+    if width_frac >= 0.78 or (cx1 - cx0) < 160:
+        return (0, 0, orig_w, orig_h)
+    return (cx0, cy0, cx1, cy1)
+
+
 def render_labeled_preview_video(
     video_path: Path,
     player_tracks: List[Dict[str, Dict]],
@@ -361,19 +423,31 @@ def render_labeled_preview_video(
     target_fps: float = 15.0,
     max_long_edge: int = 960,
     include_audio: bool = False,
+    H_inv: Optional[np.ndarray] = None,
 ) -> None:
-    """Render a compact H.264 preview clip with P1-P4 pills, timer watermark, and optional audio."""
+    """Render a compact H.264 preview clip with P1-P4 pills, timer watermark, optional court auto-crop, and optional audio."""
     cap = cv2.VideoCapture(str(video_path))
     if not cap.isOpened():
         raise RuntimeError(f"Could not open video for Gemini preview: {video_path}")
 
     orig_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     orig_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-    scale = min(1.0, float(max_long_edge) / float(max(orig_w, orig_h)))
-    pw = max(2, int(round((orig_w * scale) / 2.0)) * 2)
-    ph = max(2, int(round((orig_h * scale) / 2.0)) * 2)
-    sx = pw / float(max(1, orig_w))
-    sy = ph / float(max(1, orig_h))
+    cx0, cy0, cx1, cy1 = _compute_preview_court_crop(orig_w, orig_h, H_inv, player_tracks)
+    crop_w = max(2, cx1 - cx0)
+    crop_h = max(2, cy1 - cy0)
+    use_crop = (cx0 > 0 or cy0 > 0 or cx1 < orig_w or cy1 < orig_h)
+
+    scale = min(1.0, float(max_long_edge) / float(max(crop_w, crop_h)))
+    pw = max(2, int(round((crop_w * scale) / 2.0)) * 2)
+    ph = max(2, int(round((crop_h * scale) / 2.0)) * 2)
+    sx = pw / float(max(1, crop_w))
+    sy = ph / float(max(1, crop_h))
+    if use_crop:
+        print(
+            f"[FeatherIQ] Preview auto-crop: {orig_w}x{orig_h} -> "
+            f"[{cx0}:{cx1}, {cy0}:{cy1}] ({crop_w}x{crop_h}) -> {pw}x{ph}",
+            flush=True,
+        )
 
     out_fps = min(float(target_fps), max(1.0, float(fps)))
     step = max(1, int(round(float(fps) / out_fps)))
@@ -461,7 +535,8 @@ def render_labeled_preview_video(
             if not ok:
                 break
             if frame_idx % step == 0:
-                small = cv2.resize(frame, (pw, ph), interpolation=cv2.INTER_AREA)
+                src_frame = frame[cy0:cy1, cx0:cx1] if use_crop else frame
+                small = cv2.resize(src_frame, (pw, ph), interpolation=cv2.INTER_AREA)
                 t_sec = frame_idx / max(1.0, float(fps))
                 pdata = player_tracks[frame_idx] if frame_idx < len(player_tracks) else {}
                 badge_scale = max(0.85, float(ph) / 640.0)
@@ -471,8 +546,8 @@ def render_labeled_preview_video(
                 f_pill = 0.40 * badge_scale
                 for lbl in sorted(pdata.keys()):
                     hx, hy = pdata[lbl]["head_px"]
-                    px = int(round(hx * sx))
-                    py = int(round(hy * sy))
+                    px = int(round((hx - cx0) * sx))
+                    py = int(round((hy - cy0) * sy))
                     col = PREVIEW_PLAYER_COLORS_BGR.get(lbl, (255, 255, 255))
                     bx0 = max(2, min(pw - bw_pill - 4, px - bw_pill // 2))
                     by0 = max(2, min(ph - bh_pill - 2, py - int(round(24 * badge_scale))))
@@ -1192,7 +1267,7 @@ def _find_suspicious_gap_windows(
         ):
             continue
         dedup_windows.append(w)
-        if len(dedup_windows) >= 8:
+        if len(dedup_windows) >= 6:
             break
 
     return dedup_windows
@@ -1678,6 +1753,7 @@ Your primary job is to **verify EVERY candidate from C01 through C{len(enriched_
 Verification rules:
 - Check EVERY candidate through the end of the clip — NEVER stop early if a spectator walks across the camera or a player is briefly occluded!
 - If a player on THIS court ({', '.join(valid_players)}) contacts the shuttle within ±0.20s of a candidate, INCLUDE it in `shots` (using that exact contact timestamp), assign the hitting `player_label`, `shot_type`, and `contact_posture`.
+- For sharp racket-string audio impacts (`snr >= 4.5` or `strong`/`medium`) during an active rally, KEEP the hit unless you are clearly certain it is off-court noise or dead ball — even if a far-court player is small or partially occluded.
 - REJECT candidates that are off-court pops, shoe squeaks, pre-serve setup, or after the shuttle is dead on the floor/net.
 - ALSO add any real quiet hit (e.g. soft low serve or delicate net touch) that had no candidate listed."""
         noise_rule = (
@@ -1835,7 +1911,7 @@ Return ONLY valid JSON matching the required schema."""
                             out_audit_path=audit_path,
                             duration_sec=duration_sec,
                             target_fps=15.0,
-                            max_long_edge=768,
+                            max_long_edge=640,
                             include_audio=include_audio,
                             match_format=match_format,
                         )
