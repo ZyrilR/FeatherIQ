@@ -23,7 +23,9 @@ import os
 import subprocess
 import tempfile
 import threading
+import time
 from dataclasses import asdict, dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
@@ -556,13 +558,20 @@ def compute_distance_covered_ft(
 # Glassmorphic HUD Renderer (@badmintines layout + Shot Types)
 # ---------------------------------------------------------------------------
 
-def _rounded_rect_mask(w: int, h: int, r: int) -> np.ndarray:
+@lru_cache(maxsize=64)
+def _rounded_rect_mask_and_contours(w: int, h: int, r: int) -> Tuple[np.ndarray, Tuple[np.ndarray, ...]]:
     mask = np.zeros((h, w), dtype=np.uint8)
     r = max(2, min(r, w // 2 - 1, h // 2 - 1))
     cv2.rectangle(mask, (r, 0), (w - r, h), 255, -1)
     cv2.rectangle(mask, (0, r), (w, h - r), 255, -1)
     for cx, cy in ((r, r), (w - r - 1, r), (r, h - r - 1), (w - r - 1, h - r - 1)):
         cv2.circle(mask, (cx, cy), r, 255, -1, cv2.LINE_AA)
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    return mask, tuple(contours)
+
+
+def _rounded_rect_mask(w: int, h: int, r: int) -> np.ndarray:
+    mask, _ = _rounded_rect_mask_and_contours(w, h, r)
     return mask
 
 
@@ -583,12 +592,11 @@ def _draw_glass_card(
         return
 
     roi = frame[y0:y1, x0:x1]
-    mask = _rounded_rect_mask(cw, ch, radius)
+    mask, contours = _rounded_rect_mask_and_contours(cw, ch, radius)
     bg = np.full_like(roi, HUD_GLASS_BG)
     blended = cv2.addWeighted(bg, alpha, roi, 1.0 - alpha, 0)
     roi[mask > 0] = blended[mask > 0]
 
-    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     border_layer = roi.copy()
     cv2.drawContours(border_layer, contours, -1, HUD_GLASS_BORDER, 1, cv2.LINE_AA)
     cv2.addWeighted(border_layer, 0.55, roi, 0.45, 0, roi)
@@ -990,10 +998,13 @@ def _stabilize_hud_player_tracks(
         if not present:
             continue
 
-        # Normalize obs_alpha on existing frames
+        # Normalize obs_alpha on existing frames (preserve occluded=True -> alpha=0.0)
         for f in present:
             d = dict(out[f][sl])
-            if "obs_alpha" not in d:
+            if bool(d.get("occluded", False)):
+                d["observed"] = False
+                d["obs_alpha"] = 0.0
+            elif "obs_alpha" not in d:
                 d["obs_alpha"] = 1.0 if bool(d.get("observed", True)) else 0.45
             out[f][sl] = d
 
@@ -1229,7 +1240,11 @@ def draw_hud(
     for label in sorted(player_positions_px.keys()):
         is_obs = True if player_observed is None else bool(player_observed.get(label, True))
         if player_alpha is not None and label in player_alpha:
-            alpha = max(0.35, min(1.0, float(player_alpha[label])))
+            raw_alpha = float(player_alpha[label])
+            if raw_alpha <= 0.05:
+                # Occluded behind a near-court player: hide video ring & pill (keep court map dot)
+                continue
+            alpha = max(0.35, min(1.0, raw_alpha))
         else:
             alpha = 1.0 if is_obs else 0.42
         px = int(round(player_positions_px[label][0]))
@@ -1265,10 +1280,10 @@ def draw_hud(
         hx, hy, color, alpha, th = dm["hx"], dm["hy"], dm["color"], dm["alpha"], dm["th"]
         bx0, by0, bx1, by1, needs_leader = placements[label]
 
-        def _draw_marker(target: np.ndarray) -> None:
+        def _draw_marker(target: np.ndarray, ox: int = 0, oy: int = 0) -> None:
             cv2.ellipse(
                 target,
-                (px, py),
+                (px - ox, py - oy),
                 (rx, ry),
                 0,
                 0,
@@ -1277,23 +1292,23 @@ def draw_hud(
                 max(2, int(round(1.8 * s))),
                 cv2.LINE_AA,
             )
-            cv2.circle(target, (px, py), max(2, int(round(2.5 * s))), color, -1, cv2.LINE_AA)
+            cv2.circle(target, (px - ox, py - oy), max(2, int(round(2.5 * s))), color, -1, cv2.LINE_AA)
             if needs_leader:
-                ax = int(round(0.5 * (bx0 + bx1)))
-                ay = by1 if by1 < hy else by0
-                cv2.line(target, (ax, ay), (hx, hy), color, 1, cv2.LINE_AA)
-            _draw_glass_card(target, bx0, by0, bx1, by1, alpha=0.78, radius=max(4, int(5 * s)))
+                ax = int(round(0.5 * (bx0 + bx1))) - ox
+                ay = (by1 if by1 < hy else by0) - oy
+                cv2.line(target, (ax, ay), (hx - ox, hy - oy), color, 1, cv2.LINE_AA)
+            _draw_glass_card(target, bx0 - ox, by0 - oy, bx1 - ox, by1 - oy, alpha=0.78, radius=max(4, int(5 * s)))
             cv2.rectangle(
                 target,
-                (bx0 + 1, by0 + 2),
-                (bx0 + stripe_w, by1 - 2),
+                (bx0 - ox + 1, by0 - oy + 2),
+                (bx0 - ox + stripe_w, by1 - oy - 2),
                 color,
                 -1,
             )
             cv2.putText(
                 target,
                 label,
-                (bx0 + stripe_w + pad_x, by0 + th + pad_y - 1),
+                (bx0 - ox + stripe_w + pad_x, by0 - oy + th + pad_y - 1),
                 cv2.FONT_HERSHEY_DUPLEX,
                 f_scale,
                 HUD_TEXT_WHITE,
@@ -1304,9 +1319,16 @@ def draw_hud(
         if alpha >= 0.98:
             _draw_marker(frame)
         else:
-            faded = frame.copy()
-            _draw_marker(faded)
-            cv2.addWeighted(faded, alpha, frame, 1.0 - alpha, 0, frame)
+            pad_b = max(6, int(round(6 * s)))
+            rx0 = max(0, min(px - rx, bx0, hx) - pad_b)
+            ry0 = max(0, min(py - ry, by0, hy) - pad_b)
+            rx1 = min(w, max(px + rx, bx1, hx) + pad_b)
+            ry1 = min(h, max(py + ry, by1, hy) + pad_b)
+            if rx1 > rx0 + 4 and ry1 > ry0 + 4:
+                roi_dst = frame[ry0:ry1, rx0:rx1]
+                roi_faded = roi_dst.copy()
+                _draw_marker(roi_faded, ox=rx0, oy=ry0)
+                cv2.addWeighted(roi_faded, alpha, roi_dst, 1.0 - alpha, 0, roi_dst)
 
     # 2. Top-Left brand tag: RALLY / INSIGHTS
     tag_y = m + int(round(14 * s))
@@ -2196,7 +2218,7 @@ def _render_hud_video(
                 "-c:v",
                 "libx264",
                 "-preset",
-                "fast",
+                "veryfast",
                 "-crf",
                 "23",
                 "-pix_fmt",
@@ -2359,15 +2381,21 @@ def analyze_video(
     sam_hz: Optional[float] = None,
     cache_json_path: Optional[Path] = None,
     use_audio_peaks: bool = True,
+    skip_render: bool = False,
 ) -> Dict:
-    """Run the decoupled v3.7 pipeline (audio+pose candidate-verified Gemini by default)."""
+    """Run the decoupled v3.8 pipeline (audio+pose candidate-verified Gemini by default)."""
+    t_pipe_start = time.monotonic()
+    stage_timings: Dict[str, float] = {}
+
     def _report(pct: int, stage: str) -> None:
         if progress_callback is not None:
             progress_callback(max(0, min(100, int(pct))), stage)
 
+    t0 = time.monotonic()
     work_input_path, temp_norm_path = normalize_input_video_if_needed(
         input_path, output_path.parent, progress_callback=_report
     )
+    stage_timings["norm"] = round(time.monotonic() - t0, 1)
 
     try:
         _report(12, "Calibrating court homography")
@@ -2406,6 +2434,7 @@ def analyze_video(
         H_inv = invert_homography(H, calibration_preset=calibration_preset, dst_coords=dst_pts)
 
         # Stage 1 (12% - 42%): SAM 2.1 Video Player Tracking
+        t0 = time.monotonic()
         frame_players, players_tracked, observed_pct = track_players_sam2(
             video_path=work_input_path,
             H=H,
@@ -2421,8 +2450,10 @@ def analyze_video(
             sam_hz=sam_hz,
             progress_callback=_report,
         )
+        stage_timings["sam2"] = round(time.monotonic() - t0, 1)
 
         # Stage 1b (42% - 46%): Camera-Shake / Micro-Pan Stabilization
+        t0 = time.monotonic()
         _report(43, "Checking camera stability")
         seek_sec = 0.0
         if isinstance(player_anchors, dict):
@@ -2451,8 +2482,10 @@ def analyze_video(
                 orig_w=width,
             )
         f_px, z_far_m = calibrate_camera_pinhole(H_inv, width)
+        stage_timings["cam"] = round(time.monotonic() - t0, 1)
 
         # Stage 2 (46% - 54%): Audio Impact DSP + Pose Swing Signals + Preview
+        t0 = time.monotonic()
         use_audio_eff = bool(use_audio_peaks) and os.getenv("FEATHERIQ_VISUAL_ONLY", "").strip() != "1"
         shuttle_turnarounds = None
         shuttle_moving_times = None
@@ -2480,6 +2513,7 @@ def analyze_video(
             fps=fps,
             match_format=match_format,
         )
+        stage_timings["pose"] = round(time.monotonic() - t0, 1)
         if use_audio_eff:
             print(
                 f"[FeatherIQ] Audio peaks: {len(audio_peaks)} raw -> "
@@ -2492,6 +2526,7 @@ def analyze_video(
             )
 
         with tempfile.TemporaryDirectory(prefix="feiq_gem_") as tmpdir:
+            t0 = time.monotonic()
             preview_path = Path(tmpdir) / "preview_labeled.mp4"
             render_labeled_preview_video(
                 video_path=work_input_path,
@@ -2499,9 +2534,12 @@ def analyze_video(
                 fps=fps,
                 out_preview_path=preview_path,
                 include_audio=use_audio_eff,
+                H_inv=H_inv,
             )
+            stage_timings["preview"] = round(time.monotonic() - t0, 1)
 
             # Stage 3 (54% - 65%): Gemini Multimodal Pass 1 + 15 fps Target-Side Zoomed Audit Pass 2
+            t0 = time.monotonic()
             _report(54, "Analyzing shots with Gemini AI")
             gemini_result = analyze_shots_with_gemini(
                 preview_path=preview_path,
@@ -2518,8 +2556,10 @@ def analyze_video(
                 visual_only=not use_audio_eff,
                 shuttle_turnarounds=shuttle_turnarounds,
             )
+            stage_timings["gemini"] = round(time.monotonic() - t0, 1)
 
         # Stage 3b (65% - 72%): Pose Tie-Breaker + Post-Hit Shuttle Windows + 2D Drag ODE
+        t0 = time.monotonic()
         _report(66, "Tracking post-hit shuttle windows")
         prepared_shots = prepare_shot_candidates(
             gemini_result=gemini_result,
@@ -2561,6 +2601,7 @@ def analyze_video(
             shuttle_turnarounds=shuttle_turnarounds,
             shuttle_moving_times=shuttle_moving_times,
         )
+        stage_timings["shuttle"] = round(time.monotonic() - t0, 1)
 
         r_start_f = max(0, min(max(0, total_frames - 1), int(round(rally_start_sec * fps))))
         r_end_f = max(r_start_f, min(max(0, total_frames - 1), int(round(rally_end_sec * fps))))
@@ -2615,27 +2656,41 @@ def analyze_video(
             **({"doubles_formation_pct": doubles_formation} if doubles_formation is not None else {}),
         }
 
-        # Stage 4 (72% - 85%): Render HUD video
-        _report(72, "Rendering HUD video")
-        print(
-            f"[FeatherIQ] Rendering HUD ({len(shots)} shots, tracked_speeds={tracked_speed_shots}, "
-            f"players={players_tracked}, rally={rally_start_sec:.2f}s..{rally_end_sec:.2f}s)..."
-        )
-        _render_hud_video(
-            work_input_path=work_input_path,
-            output_path=output_path,
-            H_inv=H_inv,
-            frame_players=frame_players,
-            shots=shots,
-            rally_end_sec=rally_end_sec,
-            fps=fps,
-            out_fps_str=out_fps_str,
-            width=width,
-            height=height,
-            total_frames=total_frames,
-            progress_callback=_report,
-            H_inv_list=H_inv_list,
-        )
+        # Stage 4 (72% - 85%): Render HUD video (optional skip_render for cache-only benchmarks)
+        t0 = time.monotonic()
+        if skip_render:
+            print(
+                f"[FeatherIQ] Skipping HUD video render (skip_render=True; {len(shots)} shots, "
+                f"tracked_speeds={tracked_speed_shots}, rally={rally_start_sec:.2f}s..{rally_end_sec:.2f}s).",
+                flush=True,
+            )
+        else:
+            _report(72, "Rendering HUD video")
+            print(
+                f"[FeatherIQ] Rendering HUD ({len(shots)} shots, tracked_speeds={tracked_speed_shots}, "
+                f"players={players_tracked}, rally={rally_start_sec:.2f}s..{rally_end_sec:.2f}s)...",
+                flush=True,
+            )
+            _render_hud_video(
+                work_input_path=work_input_path,
+                output_path=output_path,
+                H_inv=H_inv,
+                frame_players=frame_players,
+                shots=shots,
+                rally_end_sec=rally_end_sec,
+                fps=fps,
+                out_fps_str=out_fps_str,
+                width=width,
+                height=height,
+                total_frames=total_frames,
+                progress_callback=_report,
+                H_inv_list=H_inv_list,
+            )
+        stage_timings["render"] = round(time.monotonic() - t0, 1)
+        stage_timings["total"] = round(time.monotonic() - t_pipe_start, 1)
+        summary["stage_timings_sec"] = stage_timings
+        timing_str = ", ".join(f"{k}={v:.1f}s" for k, v in stage_timings.items())
+        print(f"[FeatherIQ] Stage timings: {timing_str}", flush=True)
 
         # Optional cache dump for instant shot-edit rerendering
         if cache_json_path is not None:
