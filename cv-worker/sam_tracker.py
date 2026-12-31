@@ -1572,7 +1572,7 @@ def _select_pose_sample_frames(
         return [], 10.0, motion_energy
 
     if device == "cuda" and duration_sec <= 60.0:
-        target_hz = 15.0
+        target_hz = 12.0
         step = max(1, int(round(fps_safe / target_hz)))
         return list(range(0, total_frames, step)), fps_safe / float(step), motion_energy
 
@@ -2329,15 +2329,19 @@ def _recover_slot_dropout_gaps(
     ref_labs: Dict[str, Optional[Tuple[float, float, float]]],
     yolo_model: YOLO,
 ) -> None:
-    """Re-seed SAM 2.1 on up to 4 longest dropout gaps (>= 0.75s) per slot, near side strictly first."""
-    min_gap_frames = max(4, int(round(0.75 * fps)))
+    """Re-seed SAM 2.1 on up to 2 longest dropout gaps (>= 1.5s) per slot (max 4 total), near side first."""
+    min_gap_frames = max(4, int(round(1.50 * fps)))
     step_f = max(1, int(round(0.5 * fps)))
     ordered_slots = sorted(
         slots,
         key=lambda sl: (0 if _expected_side_for_slot(sl, match_format) == "near" else 1, sl),
     )
+    total_recoveries = 0
+    max_total_recoveries = 4
 
     for sl in ordered_slots:
+        if total_recoveries >= max_total_recoveries:
+            break
         slot_frames = sorted(f for f, d in observations.items() if sl in d)
         gaps: List[Tuple[int, int]] = []
         if not slot_frames:
@@ -2368,7 +2372,9 @@ def _recover_slot_dropout_gaps(
             and _lab_distance(r_lab, partner_lab) >= 16.0
         )
 
-        for g_idx, (g_start, g_end) in enumerate(gaps[:4]):
+        for g_idx, (g_start, g_end) in enumerate(gaps[:2]):
+            if total_recoveries >= max_total_recoveries:
+                break
             scan_lo = g_start + int(round(0.20 * fps))
             scan_hi = g_end - int(round(0.10 * fps))
             if scan_hi < scan_lo:
@@ -2408,8 +2414,9 @@ def _recover_slot_dropout_gaps(
                 continue
 
             seed_f, seed_box, seed_score = best_cand
-            win_lo = max(0, g_start - int(round(fps)))
-            win_hi = min(max(0, total_frames - 1), g_end + int(round(fps)))
+            win_lo = max(0, g_start - int(round(0.5 * fps)))
+            win_hi = min(max(0, total_frames - 1), g_end + int(round(0.5 * fps)))
+            total_recoveries += 1
             print(
                 f"[FeatherIQ] Recovering dropout gap for {sl} [{g_start}..{g_end}] "
                 f"from frame {seed_f} ({seed_f / max(1.0, fps):.2f}s, score={seed_score:.2f})",
@@ -2575,9 +2582,9 @@ def track_players_sam2(
     """
     has_cuda = torch.cuda.is_available()
     device = "cuda" if has_cuda else "cpu"
-    model_name = _resolve_weights_path(sam_model or ("sam2.1_s.pt" if has_cuda else "sam2.1_t.pt"))
-    imgsz = int(sam_imgsz or (640 if has_cuda else 512))
-    target_hz = float(sam_hz or (15.0 if has_cuda else 2.5))
+    model_name = _resolve_weights_path(sam_model or "sam2.1_t.pt")
+    imgsz = int(sam_imgsz or 512)
+    target_hz = float(sam_hz or (6.0 if has_cuda else 2.5))
     stride = max(1, int(round(fps / max(1.0, target_hz))))
     f_px, z_far_m = _calibrate_pinhole(H_inv, orig_w)
 
