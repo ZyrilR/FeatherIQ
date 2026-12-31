@@ -35,6 +35,8 @@ from sam_tracker import query_swing_activity
 from shuttle_window import (
     NOMINAL_LAUNCH_DEG,
     SHOT_SPEED_BOUNDS_KMH,
+    infer_shuttle_release_side,
+    solve_shuttle_kinematics_from_observations,
     solve_shuttle_speed_from_observations,
 )
 
@@ -1886,7 +1888,12 @@ Return ONLY valid JSON matching the required schema."""
             swing_kinematics=swing_kinematics,
             shuttle_turnarounds=shuttle_turnarounds,
         )
-        if gap_windows:
+        if gap_windows and "lite" in str(model_used or "").lower():
+            print(
+                f"[FeatherIQ] Skipping Pass 2 audit reel (Pass 1 already fell back to {model_used}).",
+                flush=True,
+            )
+        elif gap_windows:
             if progress_callback is not None:
                 progress_callback(63, "Auditing missed & conflicting shots (15 fps Pass 2)")
             print(
@@ -2909,6 +2916,240 @@ def prepare_shot_candidates(
     return deduped
 
 
+def _align_shot_sides_viterbi(
+    deduped: List[Dict],
+    match_format: str,
+    player_tracks: Optional[List[Dict[str, Dict]]],
+    swing_kinematics: Optional[Dict],
+    shuttle_windows: Optional[List[Dict]],
+    model_used: Optional[str],
+    total_frames: int,
+    fps: float,
+) -> int:
+    """
+    Use Viterbi DP to enforce realistic badminton Near/Far alternation while fusing:
+      - Gemini side prediction (down-weighted when Pass 1 fell back to flash-lite)
+      - Pose swing kinematics (strong near/far arm swings)
+      - TrackNetV3 early post-hit shuttle release proximity
+    """
+    n = len(deduped)
+    if n < 2:
+        return 0
+
+    is_lite = "lite" in str(model_used or "").lower()
+    w_gem = 0.45 if is_lite else 1.45
+    near_slots = ("P1",) if match_format == "singles" else ("P1", "P2")
+    far_slots = ("P2",) if match_format == "singles" else ("P3", "P4")
+
+    emissions: List[Tuple[float, float]] = []
+    act_cache: List[Dict] = []
+    rel_cache: List[Tuple[Optional[str], Optional[str], float]] = []
+
+    for i, s in enumerate(deduped):
+        t_i = float(s["timestamp_sec"])
+        hit_f_i = int(s.get("hit_frame", max(0, min(max(0, total_frames - 1), int(round(t_i * fps))))))
+        cur_side = _side_of_player(s["player_label"], match_format)
+
+        em_near = w_gem if cur_side == "near" else 0.0
+        em_far = w_gem if cur_side == "far" else 0.0
+
+        act = (
+            query_swing_activity(swing_kinematics, t_i, half_win_before=0.16, half_win_after=0.14)
+            if isinstance(swing_kinematics, dict) and swing_kinematics.get("players")
+            else {}
+        )
+        act_cache.append(act)
+        if act:
+            sc_near = max((float(act[sl]["swing_score"]) for sl in near_slots if sl in act), default=0.0)
+            sc_far = max((float(act[sl]["swing_score"]) for sl in far_slots if sl in act), default=0.0)
+            if sc_near >= 0.85 and sc_near >= 2.2 * max(0.05, sc_far):
+                em_near += min(1.6, 0.8 * sc_near)
+            if sc_far >= 0.65 and sc_far >= 1.8 * max(0.05, sc_near):
+                em_far += min(1.6, 0.95 * sc_far)
+
+        rel_side, rel_lbl, rel_conf = (None, None, 0.0)
+        if shuttle_windows is not None and i < len(shuttle_windows):
+            obs = shuttle_windows[i].get("obs") or []
+            if obs:
+                rel_side, rel_lbl, rel_conf = infer_shuttle_release_side(
+                    obs, player_tracks, hit_f_i, match_format=match_format
+                )
+        rel_cache.append((rel_side, rel_lbl, rel_conf))
+        if rel_side == "near":
+            em_near += 1.6 * rel_conf
+        elif rel_side == "far":
+            em_far += 1.6 * rel_conf
+
+        emissions.append((em_near, em_far))
+
+    # Viterbi DP over states: 0 = "near", 1 = "far"
+    dp = [[0.0, 0.0] for _ in range(n)]
+    back = [[0, 0] for _ in range(n)]
+    dp[0][0] = emissions[0][0]
+    dp[0][1] = emissions[0][1]
+
+    for i in range(1, n):
+        dt = float(deduped[i]["timestamp_sec"]) - float(deduped[i - 1]["timestamp_sec"])
+        same_pen = -2.2 if dt >= 0.35 else -0.8
+        for cur in (0, 1):
+            em = emissions[i][cur]
+            cand_0 = dp[i - 1][0] + (same_pen if cur == 0 else 0.0) + em
+            cand_1 = dp[i - 1][1] + (same_pen if cur == 1 else 0.0) + em
+            if cand_0 >= cand_1:
+                dp[i][cur] = cand_0
+                back[i][cur] = 0
+            else:
+                dp[i][cur] = cand_1
+                back[i][cur] = 1
+
+    opt_states = [0] * n
+    opt_states[n - 1] = 0 if dp[n - 1][0] >= dp[n - 1][1] else 1
+    for i in range(n - 2, -1, -1):
+        opt_states[i] = back[i + 1][opt_states[i + 1]]
+
+    flipped = 0
+    valid_labels = {"P1", "P2"} if match_format == "singles" else {"P1", "P2", "P3", "P4"}
+    for i, s in enumerate(deduped):
+        opt_side = "near" if opt_states[i] == 0 else "far"
+        cur_side = _side_of_player(s["player_label"], match_format)
+        if opt_side == cur_side:
+            continue
+        if match_format == "singles":
+            new_lbl = "P1" if opt_side == "near" else "P2"
+        else:
+            side_slots = near_slots if opt_side == "near" else far_slots
+            rel_side, rel_lbl, _ = rel_cache[i]
+            act = act_cache[i]
+            if rel_side == opt_side and rel_lbl in side_slots:
+                new_lbl = rel_lbl
+            elif act and any(sl in act for sl in side_slots):
+                avail = [sl for sl in side_slots if sl in act]
+                new_lbl = max(avail, key=lambda sl: float(act[sl]["swing_score"]))
+            else:
+                new_lbl = side_slots[0]
+        s["player_label"] = new_lbl
+        flipped += 1
+
+    if flipped > 0:
+        # Refresh court coordinates and deterministic shot-type guardrails after side reassignment
+        for i, s in enumerate(deduped):
+            f_i = int(s.get("hit_frame", max(0, min(max(0, total_frames - 1), int(round(s["timestamp_sec"] * fps))))))
+            sx, sy = _player_court_pos_at_frame(player_tracks or [], f_i, s["player_label"], match_format)
+            s["hit_frame"] = f_i
+            s["start_x_m"] = sx
+            s["start_y_m"] = sy
+            if i + 1 < n:
+                nxt = deduped[i + 1]
+                f_next = int(nxt.get("hit_frame", max(0, min(max(0, total_frames - 1), int(round(nxt["timestamp_sec"] * fps))))))
+                ex, ey = _player_court_pos_at_frame(player_tracks or [], f_next, nxt["player_label"], match_format)
+                s["end_frame"] = f_next
+                s["landing_x_m"] = ex
+                s["landing_y_m"] = ey
+                s["dt_next"] = float(nxt["timestamp_sec"] - s["timestamp_sec"])
+                s["dist_m"] = math.hypot(ex - sx, ey - sy)
+            else:
+                side_i = _side_of_player(s["player_label"], match_format)
+                end_f = min(max(0, total_frames - 1), f_i + int(round(0.9 * fps)))
+                opp_labels = [lbl for lbl in valid_labels if _side_of_player(lbl, match_format) != side_i]
+                opp_pts = []
+                if player_tracks:
+                    pdata = player_tracks[min(len(player_tracks) - 1, end_f)]
+                    opp_pts = [pdata[lbl]["court_m"] for lbl in opp_labels if lbl in pdata]
+                if opp_pts:
+                    lx, ly = _clamp_court_xy(
+                        sum(p[0] for p in opp_pts) / len(opp_pts),
+                        sum(p[1] for p in opp_pts) / len(opp_pts),
+                    )
+                else:
+                    lx, ly = (3.05, 3.0 if side_i == "near" else 10.4)
+                s["end_frame"] = end_f
+                s["landing_x_m"] = lx
+                s["landing_y_m"] = ly
+                s["dt_next"] = None
+                s["dist_m"] = math.hypot(lx - sx, ly - sy)
+        _validate_and_refine_shot_types(deduped, match_format)
+        print(
+            f"[FeatherIQ] Viterbi side alignment corrected {flipped} shot(s) (model={model_used}).",
+            flush=True,
+        )
+    return flipped
+
+
+def _refine_shot_type_with_kinematics(
+    s: Dict,
+    kin: Dict,
+    shot_idx: int,
+    has_opp_next: bool,
+) -> Optional[str]:
+    """
+    Use a well-anchored TrackNetV3 2D drag ODE trajectory fit to correct clear
+    shot-type misclassifications (e.g., 340 km/h Smash mislabeled as Drive).
+    """
+    st = str(s.get("shot_type") or "")
+    if shot_idx == 0 and st == "Serve":
+        return None
+    med_err = kin.get("med_err")
+    v0 = kin.get("raw_speed_kmh")
+    th = kin.get("theta_deg")
+    z_max = kin.get("z_max_m")
+    if med_err is None or v0 is None or th is None:
+        return None
+    if med_err > 0.95 or not (18.0 <= float(v0) <= 460.0):
+        return None
+
+    v0_f = float(v0)
+    th_f = float(th)
+    pos = str(s.get("contact_posture") or "mid")
+    sz = _court_zone_for_y(float(s.get("start_y_m", 6.7)))
+    lz = _court_zone_for_y(float(s.get("landing_y_m", 6.7)))
+    dt = s.get("dt_next") if has_opp_next else None
+
+    # High-speed downward mid/rear attack -> Smash
+    if (
+        st in ("Drive", "Drop", "Clear")
+        and sz in ("mid", "rear")
+        and pos in ("overhead", "mid")
+        and v0_f >= 235.0
+        and th_f <= 6.0
+        and (dt is None or float(dt) <= 0.85)
+    ):
+        return "Smash"
+
+    # High-arc deep shot -> Clear / Lift
+    if (
+        st in ("Drive", "Drop", "Smash")
+        and z_max is not None
+        and float(z_max) >= 3.4
+        and th_f >= 24.0
+        and (dt is None or float(dt) >= 0.75)
+        and lz == "rear"
+    ):
+        return "Clear" if pos == "overhead" else "Lift"
+
+    # Soft front-to-front shot -> Net
+    if (
+        st in ("Drive", "Lift")
+        and sz == "front"
+        and lz == "front"
+        and v0_f <= 85.0
+        and (z_max is None or float(z_max) <= 2.7)
+    ):
+        return "Net"
+
+    # Soft overhead mid/rear to front -> Drop
+    if (
+        st in ("Clear", "Smash")
+        and sz in ("mid", "rear")
+        and lz == "front"
+        and pos == "overhead"
+        and 45.0 <= v0_f <= 130.0
+        and th_f <= 22.0
+    ):
+        return "Drop"
+
+    return None
+
+
 def build_shots_and_speeds(
     gemini_result: Dict,
     player_tracks: List[Dict[str, Dict]],
@@ -2924,13 +3165,16 @@ def build_shots_and_speeds(
     H_list: Optional[List[np.ndarray]] = None,
     shuttle_turnarounds: Optional[List[Dict]] = None,
     shuttle_moving_times: Optional[List[float]] = None,
+    allow_endpoint_fallback: bool = False,
 ) -> Tuple[List, float, float]:
     """
-    Build ShotEvent objects and compute launch speeds using observation-anchored
-    2D drag ODE (`tracked_drag_ode`) when windowed shuttle tracking succeeded,
-    falling back to endpoint-only `drag_launch_est` or `--` (`unavailable`).
+    Build ShotEvent objects, align Near/Far sides via Viterbi DP (fusing Gemini, pose,
+    and TrackNetV3 release proximity), refine shot types using ODE kinematics, and emit
+    observation-anchored `tracked_drag_ode` speeds (`unavailable` when untracked unless
+    `allow_endpoint_fallback=True`).
     """
     duration_sec = total_frames / max(1.0, float(fps))
+    model_used = gemini_result.get("_model_used") if isinstance(gemini_result, dict) else None
     deduped = (
         prepared_shots
         if prepared_shots is not None
@@ -2945,6 +3189,17 @@ def build_shots_and_speeds(
             shuttle_turnarounds=shuttle_turnarounds,
             shuttle_moving_times=shuttle_moving_times,
         )
+    )
+
+    _align_shot_sides_viterbi(
+        deduped=deduped,
+        match_format=match_format,
+        player_tracks=player_tracks,
+        swing_kinematics=swing_kinematics,
+        shuttle_windows=shuttle_windows,
+        model_used=model_used,
+        total_frames=total_frames,
+        fps=fps,
     )
 
     n = len(deduped)
@@ -2962,7 +3217,7 @@ def build_shots_and_speeds(
         speed_mph: Optional[float] = None
         speed_prov = "unavailable"
 
-        # 1) Try observation-anchored 2D drag ODE first (also works on rally-ending winners!)
+        # 1) Observation-anchored soft_l1 2D drag ODE + kinematics shot-type refinement
         if shuttle_windows is not None and H_inv_list and i < len(shuttle_windows):
             obs = shuttle_windows[i].get("obs") or []
             if len(obs) >= 3:
@@ -2972,7 +3227,7 @@ def build_shots_and_speeds(
                     if H_list
                     else None
                 )
-                speed_kmh, speed_prov = solve_shuttle_speed_from_observations(
+                kin = solve_shuttle_kinematics_from_observations(
                     obs=obs,
                     H_inv_list=H_inv_list,
                     fps=fps,
@@ -2989,10 +3244,40 @@ def build_shots_and_speeds(
                     shot_label=f"#{i + 1} {s['shot_type']}",
                     wrist_px=shuttle_windows[i].get("wrist_px"),
                     H_hit=H_hit_f,
+                    log_fallback=False,
                 )
+                speed_kmh = kin["speed_kmh"]
+                speed_prov = kin["provenance"]
 
-        # 2) Fallback to endpoint-only 2D drag ODE
-        if speed_kmh is None and has_opp_next and s["dt_next"] is not None:
+                refined_type = _refine_shot_type_with_kinematics(s, kin, i, has_opp_next)
+                if refined_type is not None and refined_type != s["shot_type"]:
+                    old_st = s["shot_type"]
+                    s["shot_type"] = refined_type
+                    print(
+                        f"[FeatherIQ] Kinematics refined shot #{i + 1}: {old_st} -> {refined_type} "
+                        f"(v0={kin['raw_speed_kmh']:.1f} km/h, theta={kin['theta_deg']:.1f} deg, "
+                        f"med_err={kin['med_err']:.2f}).",
+                        flush=True,
+                    )
+                    if speed_kmh is None and kin["reject_reason"] == "type_bounds" and kin["raw_speed_kmh"] is not None:
+                        lo_kmh, hi_kmh = SHOT_SPEED_BOUNDS_KMH.get(refined_type, (18.0, 460.0))
+                        v0_raw = float(kin["raw_speed_kmh"])
+                        if lo_kmh <= v0_raw <= hi_kmh:
+                            speed_kmh = round(v0_raw, 1)
+                            speed_prov = "tracked_drag_ode"
+
+                if speed_kmh is None and kin["reject_reason"] is not None:
+                    z_net_s = f"{kin['z_net_m']:.2f}m" if kin["z_net_m"] is not None else "n/a"
+                    v0_disp = f"{kin['raw_speed_kmh']:.1f}" if kin["raw_speed_kmh"] is not None else "n/a"
+                    me_disp = f"{kin['med_err']:.2f}" if kin["med_err"] is not None else "n/a"
+                    print(
+                        f"[FeatherIQ] Tracked ODE unavailable (#{i + 1} {s['shot_type']}, n={len(obs)}): "
+                        f"{kin['reject_reason']} (v0={v0_disp} km/h, med_err={me_disp}, z_net={z_net_s})",
+                        flush=True,
+                    )
+
+        # 2) Optional endpoint-only fallback (disabled by default in Pass 3 to avoid noisy estimates)
+        if allow_endpoint_fallback and speed_kmh is None and has_opp_next and s["dt_next"] is not None:
             speed_kmh, speed_prov = solve_shuttle_launch_speed_kmh(
                 dist_m=float(s["dist_m"]),
                 dt_flight=float(s["dt_next"]),
