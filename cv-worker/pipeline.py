@@ -2086,7 +2086,7 @@ def normalize_input_video_if_needed(
 
     vf_parts: List[str] = []
     if tw > 0 and th > 0 and (scaled or tw != disp_w or th != disp_h):
-        vf_parts.append(f"scale={tw}:{th}:flags=lanczos")
+        vf_parts.append(f"scale={tw}:{th}:flags=fast_bilinear")
     vf_parts.append("format=yuv420p")
 
     base_cmd = [
@@ -2107,9 +2107,9 @@ def normalize_input_video_if_needed(
         "-c:v",
         "libx264",
         "-preset",
-        "veryfast",
+        "ultrafast",
         "-crf",
-        "22",
+        "23",
         "-pix_fmt",
         "yuv420p",
         "-movflags",
@@ -2620,7 +2620,7 @@ def analyze_video(
 
         speeds = [s.speed_kmh for s in shots if s.speed_kmh is not None]
         tracked_speed_shots = sum(1 for s in shots if s.speed_provenance == "tracked_drag_ode")
-        speed_method = "tracked_drag_ode" if tracked_speed_shots > 0 else "drag_launch_est"
+        speed_method = "tracked_drag_ode" if tracked_speed_shots > 0 else "unavailable"
         model_used = gemini_result.get("_model_used") if isinstance(gemini_result, dict) else None
         engine_label = f"SAM 2.1 + {model_used}" if model_used else "SAM 2.1 + Gemini Video"
 
