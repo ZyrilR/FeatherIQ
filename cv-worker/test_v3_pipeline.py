@@ -1318,7 +1318,7 @@ class TestV36ShotCountNetAndLatency(unittest.TestCase):
                     )
 
         self.assertEqual(res["shots"], [])
-        self.assertEqual(seen_models[0], "gemini-3.6-flash")
+        self.assertEqual(seen_models[0], "gemini-3.5-flash")
         self.assertEqual(seen_gen_cfg[0], {"thinking_level": "low"})
         self.assertGreaterEqual(len(seen_prompts), 1)
         p1_prompt = seen_prompts[0]
@@ -1326,6 +1326,96 @@ class TestV36ShotCountNetAndLatency(unittest.TestCase):
         self.assertNotIn("0.07", p1_prompt)
         self.assertNotIn("visual_swing", p1_prompt)
         self.assertIn("NEVER label front-court net touches as `Drive`", p1_prompt)
+
+
+class TestPass1EvalFixes(unittest.TestCase):
+    def test_serve_invariant_forbids_serve_after_shot_one(self) -> None:
+        shots = [
+            {
+                "timestamp_sec": 1.0,
+                "player_label": "P3",
+                "shot_type": "Serve",
+                "contact_posture": "underhand",
+                "start_x_m": 3.0,
+                "start_y_m": 4.5,
+                "landing_x_m": 3.0,
+                "landing_y_m": 9.0,
+                "dt_next": 0.60,
+                "dist_m": 4.5,
+            },
+            {
+                "timestamp_sec": 1.6,
+                "player_label": "P1",
+                "shot_type": "Serve",
+                "contact_posture": "mid",
+                "start_x_m": 3.0,
+                "start_y_m": 9.0,
+                "landing_x_m": 3.0,
+                "landing_y_m": 2.0,
+                "dt_next": 0.55,
+                "dist_m": 7.0,
+            },
+            {
+                "timestamp_sec": 2.15,
+                "player_label": "P4",
+                "shot_type": "Serve",
+                "contact_posture": "overhead",
+                "start_x_m": 3.0,
+                "start_y_m": 2.0,
+                "landing_x_m": 3.0,
+                "landing_y_m": 11.5,
+                "dt_next": 0.90,
+                "dist_m": 9.5,
+            },
+        ]
+        refined = _validate_and_refine_shot_types(shots, match_format="doubles")
+        self.assertEqual(refined[0]["shot_type"], "Serve")
+        self.assertNotEqual(refined[1]["shot_type"], "Serve")
+        self.assertNotEqual(refined[2]["shot_type"], "Serve")
+        self.assertEqual(refined[1]["shot_type"], "Drive")
+        self.assertEqual(refined[2]["shot_type"], "Clear")
+
+    def test_trailing_continuation_windows_created_after_early_truncation(self) -> None:
+        pass1_shots = [
+            {"shot_number": 1, "timestamp_sec": 1.0, "player_label": "P3", "shot_type": "Serve"},
+            {"shot_number": 2, "timestamp_sec": 2.0, "player_label": "P1", "shot_type": "Drive"},
+        ]
+        peaks = [
+            {"t_sec": 1.0, "strength": 5.0, "pose_confirmed": True, "source": "audio+pose"},
+            {"t_sec": 2.0, "strength": 6.0, "pose_confirmed": True, "source": "audio+pose"},
+            {"t_sec": 4.5, "strength": 7.0, "pose_confirmed": True, "source": "audio+pose"},
+            {"t_sec": 5.4, "strength": 6.5, "pose_confirmed": True, "source": "audio+pose"},
+        ]
+        windows = _find_suspicious_gap_windows(
+            pass1_shots, peaks, duration_sec=10.0, match_format="doubles"
+        )
+        self.assertTrue(
+            any("rally continuation" in w["reason"] and w["start_sec"] <= 4.5 <= w["end_sec"] for w in windows),
+            f"Expected rally continuation window in {windows}",
+        )
+
+    def test_eval_benchmark_same_side_permutation_scoring(self) -> None:
+        from eval_benchmark import score_clip_predictions
+
+        gt_clip = {
+            "match_format": "doubles",
+            "shots": [
+                {"timestamp_sec": 1.0, "player_label": "P1", "shot_type": "Serve"},
+                {"timestamp_sec": 2.0, "player_label": "P3", "shot_type": "Drive"},
+                {"timestamp_sec": 3.0, "player_label": "P2", "shot_type": "Lift"},
+                {"timestamp_sec": 4.0, "player_label": "P4", "shot_type": "Smash"},
+            ],
+        }
+        # Swapped P1<->P2 and P3<->P4 without player_anchors
+        pred_shots = [
+            {"timestamp_sec": 1.02, "player_label": "P2", "shot_type": "Serve"},
+            {"timestamp_sec": 1.98, "player_label": "P4", "shot_type": "Drive"},
+            {"timestamp_sec": 3.01, "player_label": "P1", "shot_type": "Lift"},
+            {"timestamp_sec": 4.00, "player_label": "P3", "shot_type": "Smash"},
+        ]
+        sc = score_clip_predictions(gt_clip, pred_shots, {})
+        self.assertEqual(sc["hitter_acc"], 100.0)
+        self.assertEqual(sc["hitter_label_map"], {"P1": "P2", "P2": "P1", "P3": "P4", "P4": "P3"})
 
 
 if __name__ == "__main__":

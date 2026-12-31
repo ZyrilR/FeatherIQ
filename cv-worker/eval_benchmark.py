@@ -132,6 +132,31 @@ def score_clip_predictions(
     matched_pred_idx = {c for _, c, _ in matches}
 
     ts_mae_ms = round(1000.0 * float(np.mean([dt for _, _, dt in matches])), 1) if matches else None
+
+    # When player_anchors is not supplied for doubles, auto-assigned P1<->P2 or P3<->P4
+    # labels are arbitrary per side; evaluate the 4 valid same-side permutations so Hitter Acc
+    # measures real attribution rather than arbitrary initial slot naming.
+    label_map: Dict[str, str] = {"P1": "P1", "P2": "P2", "P3": "P3", "P4": "P4"}
+    if matches and match_format == "doubles" and not gt_clip.get("player_anchors"):
+        perms = [
+            {"P1": "P1", "P2": "P2", "P3": "P3", "P4": "P4"},
+            {"P1": "P2", "P2": "P1", "P3": "P3", "P4": "P4"},
+            {"P1": "P1", "P2": "P2", "P3": "P4", "P4": "P3"},
+            {"P1": "P2", "P2": "P1", "P3": "P4", "P4": "P3"},
+        ]
+        best_perm = perms[0]
+        best_hits = -1
+        for pm in perms:
+            hits = sum(
+                1
+                for r, c, _ in matches
+                if pm.get(str(pred_shots[c].get("player_label", "")).upper(), "") == str(gt_shots[r]["player_label"]).upper()
+            )
+            if hits > best_hits:
+                best_hits = hits
+                best_perm = pm
+        label_map = best_perm
+
     side_ok = 0
     hitter_ok = 0
     type_ok = 0
@@ -141,7 +166,8 @@ def score_clip_predictions(
         gs = gt_shots[r]
         ps = pred_shots[c]
         gt_lbl = str(gs["player_label"]).upper()
-        pr_lbl = str(ps.get("player_label", "")).upper()
+        pr_lbl_raw = str(ps.get("player_label", "")).upper()
+        pr_lbl = label_map.get(pr_lbl_raw, pr_lbl_raw)
         gt_type = str(gs["shot_type"])
         pr_type = str(ps.get("shot_type", ""))
         if _side_of(pr_lbl, match_format) == _side_of(gt_lbl, match_format):
@@ -197,6 +223,7 @@ def score_clip_predictions(
         "ts_mae_ms": ts_mae_ms,
         "side_acc": round(100.0 * side_ok / float(tp_count), 1) if tp_count else 0.0,
         "hitter_acc": round(100.0 * hitter_ok / float(tp_count), 1) if tp_count else 0.0,
+        "hitter_label_map": {k: v for k, v in label_map.items() if k != v},
         "type_acc": round(100.0 * type_ok / float(tp_count), 1) if tp_count else 0.0,
         "rally_start_err_s": start_err,
         "rally_end_err_s": end_err,
@@ -307,7 +334,13 @@ def main() -> int:
     parser.add_argument(
         "--use-audio-peaks",
         action="store_true",
-        help="Pass --use-audio-peaks to pipeline.analyze_video (A/B test audio+pose vs visual_only).",
+        default=True,
+        help="Use audio+pose candidates in pipeline.analyze_video (enabled by default).",
+    )
+    parser.add_argument(
+        "--visual-only",
+        action="store_true",
+        help="Disable audio impact peaks and run pure visual-only Gemini shot detection.",
     )
     parser.add_argument(
         "--report-json",
@@ -375,7 +408,7 @@ def main() -> int:
                     calibration_preset=gt_clip["calibration_preset"],
                     player_anchors=gt_clip.get("player_anchors"),
                     cache_json_path=cache_json,
-                    use_audio_peaks=bool(args.use_audio_peaks),
+                    use_audio_peaks=bool(args.use_audio_peaks) and not bool(args.visual_only),
                 )
                 elapsed = time.monotonic() - t0
                 player_tracks = None
