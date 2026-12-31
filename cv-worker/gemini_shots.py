@@ -615,16 +615,17 @@ def gate_and_augment_candidates_with_pose(
     player_tracks: Optional[List[Dict[str, Dict]]],
     fps: float,
     match_format: str = "doubles",
-    min_audio_swing: float = 0.50,
-    high_snr_bypass: float = 9.0,
+    min_audio_swing: float = 0.25,
+    high_snr_bypass: float = 6.5,
     visual_peak_thresh: float = 1.45,
     max_visual_candidates: int = 24,
     shuttle_turnarounds: Optional[List[Dict]] = None,
 ) -> List[Dict]:
     """
-    Gate raw audio impact peaks (when provided) using on-court player pose swing scores,
+    Gate raw audio impact peaks (when provided) using on-court player pose swing scores
+    (never dropping strong/medium acoustic impacts even when far-court or occluded pose is weak),
     discover sharp visual swings/lunges, and fuse active-court TrackNetV3 shuttle
-    direction reversals (which catch small far-court serves & returns where pose is weak).
+    direction reversals.
     """
     players_kin = (
         swing_kinematics.get("players")
@@ -641,28 +642,37 @@ def gate_and_augment_candidates_with_pose(
     for p in (audio_peaks or []):
         t_sec = float(p["t_sec"])
         strength = float(p.get("strength", 0.0))
+        onset = float(p.get("onset", 0.0))
         act = query_swing_activity(swing_kinematics, t_sec, half_win_before=0.18, half_win_after=0.14)
-        if not act:
-            continue
 
-        scores = {lbl: round(float(d["swing_score"]), 2) for lbl, d in sorted(act.items())}
-        best_slot = max(act.keys(), key=lambda lbl: float(act[lbl]["swing_score"]))
-        best_score = float(act[best_slot]["swing_score"])
-        best_posture = str(act[best_slot]["pose_posture"])
+        if act:
+            scores = {lbl: round(float(d["swing_score"]), 2) for lbl, d in sorted(act.items())}
+            best_slot = max(act.keys(), key=lambda lbl: float(act[lbl]["swing_score"]))
+            best_score = float(act[best_slot]["swing_score"])
+            best_posture = str(act[best_slot]["pose_posture"])
+        else:
+            scores = {}
+            best_slot = None
+            best_score = 0.0
+            best_posture = "mid"
 
-        keep_peak = (best_score >= min_audio_swing) or (
-            strength >= high_snr_bypass and best_score >= 0.18
+        keep_peak = (
+            best_score >= min_audio_swing
+            or strength >= high_snr_bypass
+            or onset >= 2.8
+            or (not act and (strength >= 3.5 or onset >= 2.0))
         )
         if not keep_peak:
             rejected_cnt += 1
             continue
 
         item = dict(p)
-        item["source"] = "audio+pose"
+        item["source"] = "audio+pose" if best_score >= min_audio_swing else "audio"
         item["pose_confirmed"] = bool(best_score >= 0.42)
         item["pose_score"] = round(best_score, 3)
-        item["likely_hitter"] = best_slot
-        item["pose_posture"] = best_posture
+        if best_slot is not None:
+            item["likely_hitter"] = best_slot
+            item["pose_posture"] = best_posture
         item["swing_scores"] = scores
         kept.append(item)
         kept_times.append(t_sec)
@@ -692,8 +702,9 @@ def gate_and_augment_candidates_with_pose(
     all_visual_events.sort(key=lambda e: e[2], reverse=True)
     added_visual: List[Dict] = []
     vis_times: List[float] = []
+    eff_max_visual = min(max_visual_candidates, 8) if kept else max_visual_candidates
     for t_v, slot_v, sc_v, pos_v in all_visual_events:
-        if len(added_visual) >= max_visual_candidates:
+        if len(added_visual) >= eff_max_visual:
             break
         if any(abs(t_v - kt) <= 0.22 for kt in kept_times):
             continue
@@ -838,9 +849,9 @@ def _call_gemini_with_retries(
     video_fps: float,
     label: str = "shot classifier",
     exhausted_models: Optional[set[str]] = None,
-    timeout_sec: float = 120.0,
+    timeout_sec: float = 65.0,
     include_audio: bool = False,
-    backoffs: Tuple[float, ...] = (2.0, 5.0),
+    backoffs: Tuple[float, ...] = (1.5, 3.5),
     thinking_level: Optional[str] = "low",
 ) -> Tuple[Dict, str]:
     last_exc: Optional[Exception] = None
@@ -1126,11 +1137,39 @@ def _find_suspicious_gap_windows(
                     }
                 )
 
-    # 5) Suspicious trailing dead-ball shot check
+    # 5) Suspicious trailing dead-ball shot check OR missed post-last-shot continuation
     last = sorted_shots[-1]
     last_t = float(last.get("timestamp_sec", 0.0))
+    trailing_peaks = [
+        p
+        for p in unused_peaks
+        if p["t_sec"] >= (last_t + 0.35)
+        and (p["strength"] >= 3.0 or p["pose_confirmed"] or p["shuttle_confirmed"])
+    ]
+    if trailing_peaks:
+        # Group trailing peaks into up to 3 windows (<= 4.5s each) to recover early Pass 1 truncation
+        groups: List[List[Dict]] = []
+        for tp in trailing_peaks:
+            if not groups or (tp["t_sec"] - groups[-1][0]["t_sec"]) > 4.2:
+                groups.append([tp])
+            else:
+                groups[-1].append(tp)
+        for grp in groups[:3]:
+            windows.append(
+                {
+                    "start_sec": round(max(last_t + 0.05, grp[0]["t_sec"] - 0.35), 2),
+                    "end_sec": round(min(duration_sec, grp[-1]["t_sec"] + 0.40), 2),
+                    "focus_side": "all",
+                    "reason": (
+                        f"rally continuation check: {len(grp)} unused impact candidate(s) after "
+                        f"last logged shot #{last.get('shot_number', len(sorted_shots))} ({last_t:.2f}s) — "
+                        f"verify if rally continued past occlusion/walk-by"
+                    ),
+                    "unused_peaks": grp,
+                }
+            )
     dt_prev = (last_t - float(sorted_shots[-2].get("timestamp_sec", 0.0))) if len(sorted_shots) >= 2 else 0.0
-    if (duration_sec - last_t) <= 1.6 or dt_prev >= 1.6:
+    if (not trailing_peaks) and ((duration_sec - last_t) <= 1.6 or dt_prev >= 1.6):
         windows.append(
             {
                 "start_sec": round(max(0.0, last_t - 0.4), 2),
@@ -1538,6 +1577,29 @@ def render_contact_audit_reel(
     ]
 
 
+def _format_candidate_table(candidates: List[Dict]) -> str:
+    """Render a compact, high-signal candidate impact checklist for Gemini verification."""
+    if not candidates:
+        return "(none — rely on visible swings and audio impacts)"
+    lines: List[str] = []
+    for idx, c in enumerate(candidates, start=1):
+        t_sec = float(c.get("t_sec", 0.0))
+        src = str(c.get("source") or "audio")
+        tier = str(c.get("tier") or "")
+        strength = float(c.get("strength", 0.0))
+        src_desc = f"{src}" + (f"/{tier}" if tier and tier not in src else "")
+        if strength > 0.0:
+            src_desc += f" snr={strength:.1f}"
+        hint = c.get("likely_hitter")
+        posture = c.get("pose_posture")
+        hint_str = f" | hint={hint}" + (f"({posture})" if posture else "") if hint else ""
+        zones = c.get("zones") or {}
+        z_str = " ".join(f"{k}:{v}" for k, v in sorted(zones.items())) if isinstance(zones, dict) and zones else ""
+        z_part = f" | zones=[{z_str}]" if z_str else ""
+        lines.append(f"  C{idx:02d}: t={t_sec:6.2f}s | {src_desc}{hint_str}{z_part}")
+    return "\n".join(lines)
+
+
 def analyze_shots_with_gemini(
     preview_path: Path,
     duration_sec: float,
@@ -1550,12 +1612,12 @@ def analyze_shots_with_gemini(
     source_video_path: Optional[Path] = None,
     swing_kinematics: Optional[Dict] = None,
     gated_candidates: Optional[List[Dict]] = None,
-    visual_only: bool = True,
+    visual_only: bool = False,
     shuttle_turnarounds: Optional[List[Dict]] = None,
 ) -> Dict:
     """
-    Upload preview clip once to Gemini Files API, run high-FPS Pass 1 shot detection
-    (visual-only by default with fused TrackNetV3 shuttle reversals + pose swings),
+    Upload preview clip once to Gemini Files API, run high-FPS Pass 1 candidate-verified
+    shot detection (audio+pose candidates by default, visual-only opt-out),
     then run Pass 2 on a target-side zoomed 15 fps contact-audit reel.
     """
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
@@ -1581,11 +1643,7 @@ def analyze_shots_with_gemini(
             shuttle_turnarounds=shuttle_turnarounds,
         )
     )
-    peaks_str = (
-        json.dumps(enriched_peaks)
-        if enriched_peaks
-        else "[] (no strong cues flagged; rely entirely on visible swings and shuttle reversals)"
-    )
+    cand_table = _format_candidate_table(enriched_peaks)
 
     try:
         env_fps = float(os.getenv("GEMINI_VIDEO_FPS", "0") or 0.0)
@@ -1612,19 +1670,25 @@ def analyze_shots_with_gemini(
             "Every logged shot must show a real racket contact sending the shuttle across the net."
         )
     else:
-        cand_block = f"""Pose-gated candidate racket-impact, shuttle-reversal & visual-swing peaks (timestamp, audio strength/tier or `shuttle_reversal`/`visual_swing`, `likely_hitter`, `pose_posture`, per-player `swing_scores`, and court `zones`):
-{peaks_str}"""
+        cand_block = f"""**CANDIDATE IMPACT VERIFICATION ({len(enriched_peaks)} candidates across 0.00s..{duration_sec:.2f}s):**
+The timestamps below were detected from sharp racket-string acoustic impacts and player swings across the ENTIRE clip.
+Your primary job is to **verify EVERY candidate from C01 through C{len(enriched_peaks):02d}** in chronological order and classify each confirmed hit:
+{cand_table}
+
+Verification rules:
+- Check EVERY candidate through the end of the clip — NEVER stop early if a spectator walks across the camera or a player is briefly occluded!
+- If a player on THIS court ({', '.join(valid_players)}) contacts the shuttle within ±0.20s of a candidate, INCLUDE it in `shots` (using that exact contact timestamp), assign the hitting `player_label`, `shot_type`, and `contact_posture`.
+- REJECT candidates that are off-court pops, shoe squeaks, pre-serve setup, or after the shuttle is dead on the floor/net.
+- ALSO add any real quiet hit (e.g. soft low serve or delicate net touch) that had no candidate listed."""
         noise_rule = (
-            "- IGNORE off-court pops, shoe squeaks, or music swells unless a player on THIS court "
-            f"({', '.join(valid_players)}) visibly swings and contacts the shuttle at that exact timestamp.\n"
-            '- STILL include quiet visual hits (low serves, net dribbles, fast defensive blocks, gentle drops), especially entries with `source: "shuttle_reversal"` or `"visual_swing"`.'
+            "- Do NOT skip late-clip candidates just because of a brief camera obstruction — keep checking until the rally truly ends at dead ball."
         )
 
     hitter_hint = (
         "Use visible racket contact and body motion to credit the player who ACTUALLY swings or lunges "
         "at contact rather than their partner OR an opponent on the opposite side."
         if visual_only
-        else "Use visible racket contact (and `shuttle_nearest` / `swing_scores` / `likely_hitter` when present) "
+        else "Use visible racket contact (cross-checked against `hint` and `zones` when present) "
         "to credit the player who ACTUALLY swings or lunges at contact rather than their partner OR an opponent on the opposite side."
     )
 
@@ -1641,13 +1705,14 @@ The video already has:
 Instructions:
 - Identify EVERY real shuttlecock hit in the main rally, from the opening **Serve** (`rally_start_sec`) through the final hit (`rally_end_sec`).
 - Shot #1 MUST be the true opening `Serve` — look 1-3 seconds BEFORE the first dynamic lunge/return to check if a far-court player ({'/'.join(far_side)}) served first! NEVER mislabel a dynamic serve return as `Serve`.
+- **ONLY Shot #1 can be `Serve` — NEVER label Shot #2 or any later shot as `Serve`.**
 - {hitter_hint}
 {noise_rule}
 - STOP immediately at dead ball — once the shuttle hits the floor or net, or players stop tracking the shuttle and walk out of ready stance. Do NOT include warm-up bounces or post-rally walking.
 - Enforce realistic badminton alternation: consecutive shots MUST alternate between the near side ({'/'.join(near_side)}) and the far side ({'/'.join(far_side)}). If two near-court hits occur 1-2s apart, look closely for the far-court return between them instead of assigning one of the near-court hits to the far side!
 - Choose `player_label` strictly matching the badge of the player who actually swings and contacts the shuttle on the side where the shuttle currently is (ONLY from {valid_players}).
 - Choose `shot_type` ONLY from ["Serve", "Clear", "Lift", "Drop", "Drive", "Smash", "Net"] using these EXACT disambiguation rules:
-  * `Serve`: Opening hit below waist height behind the service line (gentle low serve or high/flick serve).
+  * `Serve`: Opening hit ONLY (Shot #1), below waist height behind the service line (gentle low serve or high/flick serve).
   * `Drop`: Soft OVERHEAD stroke from the mid/backcourt falling steeply into the opponent's forecourt (NEVER underhand).
   * `Net`: Soft/delicate UNDERHAND or front-court racket-out-in-front touch/tumble shot played close to the net (inside the front service box) dropping softly over the tape into the opponent's frontcourt. NEVER label front-court net touches as `Drive`.
   * `Lift`: UNDERHAND stroke from near the net or mid-court hit high and deep to the opponent's backcourt.
@@ -1664,9 +1729,9 @@ Return ONLY valid JSON matching the required schema."""
         progress_callback(56, "Uploading preview clip to Gemini AI")
 
     try:
-        timeout_sec = max(30.0, float(os.getenv("GEMINI_TIMEOUT_SEC", "120") or 120.0))
+        timeout_sec = max(30.0, float(os.getenv("GEMINI_TIMEOUT_SEC", "65") or 65.0))
     except Exception:
-        timeout_sec = 120.0
+        timeout_sec = 65.0
     client = genai.Client(
         api_key=api_key,
         http_options={
@@ -1710,9 +1775,9 @@ Return ONLY valid JSON matching the required schema."""
         if progress_callback is not None:
             progress_callback(60, "Classifying shots with Gemini AI")
 
-        primary_model = os.getenv("GEMINI_SHOT_MODEL", "gemini-3.6-flash").strip() or "gemini-3.6-flash"
+        primary_model = os.getenv("GEMINI_SHOT_MODEL", "gemini-3.5-flash").strip() or "gemini-3.5-flash"
         models_to_try: List[str] = [primary_model]
-        for fb in ("gemini-3.5-flash", "gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"):
+        for fb in ("gemini-3.6-flash", "gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"):
             if fb not in models_to_try:
                 models_to_try.append(fb)
         thinking_level = os.getenv("GEMINI_THINKING_LEVEL", "low").strip().lower() or "low"
@@ -2320,6 +2385,23 @@ def _validate_and_refine_shot_types(
         land_zone = _court_zone_for_y(ly)
         side_cur = _side_of_player(s["player_label"], match_format)
         is_opp = (i + 1 < n) and (_side_of_player(deduped[i + 1]["player_label"], match_format) != side_cur)
+
+        # 0) Strict Serve invariant: ONLY Shot #1 (i == 0) can ever be a Serve
+        if i > 0 and st == "Serve":
+            if posture == "overhead":
+                if (dt is not None and dt >= 0.75) or land_zone == "rear":
+                    st = "Clear"
+                elif land_zone == "front":
+                    st = "Drop"
+                else:
+                    st = "Smash"
+            elif start_zone == "front" and (land_zone == "front" or dist_m <= 4.6):
+                st = "Net"
+            elif dt is not None and dt <= 0.65:
+                st = "Drive"
+            else:
+                st = "Lift"
+            s["shot_type"] = st
 
         # 1) Opening shot #1 rule: normalize to Serve ONLY if not an aggressive overhead/high-swing return
         if (

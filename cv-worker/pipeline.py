@@ -674,8 +674,29 @@ def estimate_camera_homographies(
         criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 20, 0.03),
     )
 
+    # Restrict static-background corners strictly to the calibrated court-floor polygon
+    # (plus a 0.45m apron) so broadcast overlays, pillarboxes, and crowd never corrupt H_t.
+    court_floor_mask = np.zeros((sh, sw), dtype=np.uint8)
+    floor_pts: List[List[int]] = []
+    for mx in np.linspace(-0.45, COURT_WIDTH_M + 0.45, 13):
+        for my in np.linspace(-0.45, COURT_LENGTH_M + 0.45, 25):
+            denom = float(H_inv_ref[2, 0] * mx + H_inv_ref[2, 1] * my + H_inv_ref[2, 2])
+            if denom <= 0.05:
+                continue
+            px = float(H_inv_ref[0, 0] * mx + H_inv_ref[0, 1] * my + H_inv_ref[0, 2]) / denom
+            py = float(H_inv_ref[1, 0] * mx + H_inv_ref[1, 1] * my + H_inv_ref[1, 2]) / denom
+            if -0.02 * orig_w <= px <= 1.02 * orig_w and -0.02 * orig_h <= py <= 1.02 * orig_h:
+                sx = max(0, min(sw - 1, int(round(px * scale))))
+                sy = max(0, min(sh - 1, int(round(py * scale))))
+                floor_pts.append([sx, sy])
+    if len(floor_pts) >= 4:
+        hull = cv2.convexHull(np.array(floor_pts, dtype=np.int32))
+        cv2.fillConvexPoly(court_floor_mask, hull, 255)
+    else:
+        court_floor_mask[:, :] = 255
+
     def _build_static_mask(f_i: int) -> np.ndarray:
-        mask = np.full((sh, sw), 255, dtype=np.uint8)
+        mask = court_floor_mask.copy()
         pdata = frame_players[f_i] if f_i < len(frame_players) else {}
         for d in pdata.values():
             bb = d.get("bbox")
@@ -734,6 +755,62 @@ def estimate_camera_homographies(
 
     M_list: List[np.ndarray] = [np.eye(3, dtype=np.float64) for _ in range(total)]
     shifts_px: List[float] = [0.0 for _ in range(total)]
+
+    # Fast zero-drift direct-to-reference tripod check across evenly spaced frames:
+    # avoids cumulative frame-to-frame LK drift on moving players/overlays/crowd.
+    ref_gray = grays[ref_idx]
+    ref_mask_0 = _build_static_mask(ref_idx)
+    ref_pts_0 = _detect_corners(ref_gray, ref_mask_0)
+    if ref_pts_0 is not None and len(ref_pts_0) >= 8 and total > 1:
+        n_probe = min(total, 16)
+        probe_indices = sorted(
+            {int(round(x)) for x in np.linspace(0, total - 1, n_probe)} - {ref_idx}
+        )
+        probe_shifts: List[float] = []
+        p0_xy = ref_pts_0.reshape(-1, 2)
+        for f_p in probe_indices:
+            g_p = grays[f_p]
+            nxt_p, st_f, _ = cv2.calcOpticalFlowPyrLK(ref_gray, g_p, ref_pts_0, None, **lk_params)
+            if nxt_p is None or st_f is None:
+                continue
+            bwd_p, st_b, _ = cv2.calcOpticalFlowPyrLK(g_p, ref_gray, nxt_p, None, **lk_params)
+            if bwd_p is None or st_b is None:
+                continue
+            pn_xy = nxt_p.reshape(-1, 2)
+            pb_xy = bwd_p.reshape(-1, 2)
+            fb_e = np.hypot(pb_xy[:, 0] - p0_xy[:, 0], pb_xy[:, 1] - p0_xy[:, 1])
+            ok_p = (st_f.reshape(-1) == 1) & (st_b.reshape(-1) == 1) & (fb_e < 1.5)
+            mask_p = _build_static_mask(f_p)
+            for k in range(len(pn_xy)):
+                if not ok_p[k]:
+                    continue
+                ix = int(round(pn_xy[k, 0]))
+                iy = int(round(pn_xy[k, 1]))
+                if ix < 0 or ix >= sw or iy < 0 or iy >= sh or mask_p[iy, ix] == 0:
+                    ok_p[k] = False
+            if int(np.count_nonzero(ok_p)) >= 8:
+                disp = np.hypot(pn_xy[ok_p, 0] - p0_xy[ok_p, 0], pn_xy[ok_p, 1] - p0_xy[ok_p, 1]) * inv_scale
+                probe_shifts.append(float(np.median(disp)))
+        if len(probe_shifts) >= max(3, len(probe_indices) // 2):
+            med_probe = round(float(np.median(probe_shifts)), 2)
+            p85 = float(np.percentile(probe_shifts, 85))
+            max_probe = round(float(np.max(probe_shifts)), 2)
+            if med_probe < static_thresh_px:
+                print(
+                    f"[FeatherIQ] Camera stabilization: static bypass (direct-ref median={med_probe:.2f}px, "
+                    f"p85={p85:.2f}px, max={max_probe:.2f}px < {static_thresh_px:.1f}px).",
+                    flush=True,
+                )
+                return (
+                    [H_ref.copy() for _ in range(total)],
+                    [H_inv_ref.copy() for _ in range(total)],
+                    {
+                        "camera_stabilized": False,
+                        "moved_frames_pct": 0.0,
+                        "median_shift_px": med_probe,
+                        "max_shift_px": max_probe,
+                    },
+                )
 
     def _track_direction(indices: List[int]) -> None:
         if not indices:
@@ -2281,9 +2358,9 @@ def analyze_video(
     sam_imgsz: Optional[int] = None,
     sam_hz: Optional[float] = None,
     cache_json_path: Optional[Path] = None,
-    use_audio_peaks: bool = False,
+    use_audio_peaks: bool = True,
 ) -> Dict:
-    """Run the decoupled v3.4 pipeline (visual-only shot detection by default)."""
+    """Run the decoupled v3.7 pipeline (audio+pose candidate-verified Gemini by default)."""
     def _report(pct: int, stage: str) -> None:
         if progress_callback is not None:
             progress_callback(max(0, min(100, int(pct))), stage)
@@ -2375,16 +2452,19 @@ def analyze_video(
             )
         f_px, z_far_m = calibrate_camera_pinhole(H_inv, width)
 
-        # Stage 2 (46% - 54%): Pose Swing Signals (for post-audit & tie-breaking) + Preview
-        use_audio_eff = bool(use_audio_peaks) or os.getenv("FEATHERIQ_USE_AUDIO_PEAKS", "").strip() == "1"
+        # Stage 2 (46% - 54%): Audio Impact DSP + Pose Swing Signals + Preview
+        use_audio_eff = bool(use_audio_peaks) and os.getenv("FEATHERIQ_VISUAL_ONLY", "").strip() != "1"
         shuttle_turnarounds = None
         shuttle_moving_times = None
-        if use_audio_eff:
+        has_audio = has_audio_track(work_input_path)
+        if use_audio_eff and has_audio:
             _report(48, "Extracting audio & pose swing signals")
             audio_peaks = detect_audio_impact_peaks(work_input_path)
         else:
             _report(48, "Extracting visual pose swing signals")
             audio_peaks = []
+            if use_audio_eff and not has_audio:
+                use_audio_eff = False
 
         swing_kinematics = extract_player_swing_kinematics(
             video_path=work_input_path,
@@ -2750,7 +2830,13 @@ if __name__ == "__main__":
     parser.add_argument(
         "--use-audio-peaks",
         action="store_true",
-        help="Re-enable audio impact peak DSP alongside visual pose cues (disabled by default).",
+        default=True,
+        help="Use audio impact peak DSP alongside visual pose cues (enabled by default).",
+    )
+    parser.add_argument(
+        "--visual-only",
+        action="store_true",
+        help="Disable audio impact peaks and run pure visual-only Gemini shot detection.",
     )
     args = parser.parse_args()
 
@@ -2782,7 +2868,7 @@ if __name__ == "__main__":
             sam_imgsz=args.sam_imgsz or None,
             sam_hz=args.sam_hz or None,
             cache_json_path=cache_path,
-            use_audio_peaks=bool(args.use_audio_peaks),
+            use_audio_peaks=bool(args.use_audio_peaks) and not bool(args.visual_only),
         )
 
     print("\n=== FeatherIQ Analysis Summary ===")

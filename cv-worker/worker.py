@@ -210,17 +210,17 @@ All-court match summary: {json.dumps(summary)}
 Player {target_player} shots: {json.dumps(player_shots[:60])}
 """
     try:
-        timeout_sec = max(30.0, float(os.getenv("GEMINI_TIMEOUT_SEC", "90") or 90.0))
+        timeout_sec = max(30.0, float(os.getenv("GEMINI_TIMEOUT_SEC", "60") or 60.0))
     except Exception:
-        timeout_sec = 90.0
+        timeout_sec = 60.0
 
     primary_model = (
-        os.getenv("GEMINI_COACHING_MODEL", "gemini-3.6-flash").strip()
-        or "gemini-3.6-flash"
+        os.getenv("GEMINI_COACHING_MODEL", "gemini-3.5-flash").strip()
+        or "gemini-3.5-flash"
     )
     models_to_try: list[str] = [primary_model]
     for fb in (
-        "gemini-3.5-flash",
+        "gemini-3.6-flash",
         "gemini-3.8-flash",
         "gemini-3.5-flash-lite",
         "gemini-3.1-flash-lite",
