@@ -1315,6 +1315,7 @@ class TestV36ShotCountNetAndLatency(unittest.TestCase):
             env_patch = {"GEMINI_API_KEY": "test-key"}
             with mock.patch.dict("os.environ", env_patch, clear=False):
                 os.environ.pop("GEMINI_SHOT_MODEL", None)
+                os.environ.pop("GEMINI_THINKING_LEVEL", None)
                 with mock.patch("gemini_shots.genai.Client", _FakeClient):
                     res = analyze_shots_with_gemini(
                         preview_path=dummy_mp4,
@@ -1329,7 +1330,7 @@ class TestV36ShotCountNetAndLatency(unittest.TestCase):
 
         self.assertEqual(res["shots"], [])
         self.assertEqual(seen_models[0], "gemini-3.5-flash-lite")
-        self.assertEqual(seen_gen_cfg[0], {"thinking_level": "low"})
+        self.assertEqual(seen_gen_cfg[0], {"thinking_level": "medium"})
         self.assertGreaterEqual(len(seen_prompts), 1)
         p1_prompt = seen_prompts[0]
         self.assertNotIn("shuttle_reversal", p1_prompt)
@@ -1728,9 +1729,12 @@ class TestPass3PhysicsAndViterbi(unittest.TestCase):
 
     def test_flash_lite_default_runs_full_pass2_audit(self) -> None:
         calls: list[dict] = []
+        upload_count = 0
 
         class _FakeFiles:
             def upload(self, file, config):
+                nonlocal upload_count
+                upload_count += 1
                 return SimpleNamespace(name="files/abc", uri="https://example.invalid/p.mp4", state="ACTIVE")
 
             def get(self, name):
@@ -1758,7 +1762,27 @@ class TestPass3PhysicsAndViterbi(unittest.TestCase):
                                         "quality_score": 7.0,
                                         "is_unforced_error": False,
                                         "notes": "serve",
-                                    }
+                                    },
+                                    {
+                                        "shot_number": 2,
+                                        "timestamp_sec": 2.4,
+                                        "player_label": "P3",
+                                        "shot_type": "Lift",
+                                        "contact_posture": "overhead",
+                                        "quality_score": 6.0,
+                                        "is_unforced_error": False,
+                                        "notes": "mislabeled smash",
+                                    },
+                                    {
+                                        "shot_number": 3,
+                                        "timestamp_sec": 8.9,
+                                        "player_label": "P2",
+                                        "shot_type": "Drive",
+                                        "contact_posture": "mid",
+                                        "quality_score": 5.0,
+                                        "is_unforced_error": False,
+                                        "notes": "post-rally ghost",
+                                    },
                                 ],
                             }
                         )
@@ -1777,8 +1801,15 @@ class TestPass3PhysicsAndViterbi(unittest.TestCase):
                                     "notes": "missed in pass 1",
                                 }
                             ],
-                            "drop_shot_numbers": [],
-                            "fix_shots": [],
+                            "drop_shot_numbers": [3],
+                            "fix_shots": [
+                                {
+                                    "shot_number": 2,
+                                    "player_label": "P3",
+                                    "shot_type": "Smash",
+                                    "contact_posture": "overhead",
+                                }
+                            ],
                         }
                     )
                 )
@@ -1791,8 +1822,11 @@ class TestPass3PhysicsAndViterbi(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             dummy_mp4 = Path(tmpdir) / "preview.mp4"
             dummy_mp4.write_bytes(b"fake")
+            src_mp4 = Path(tmpdir) / "source.mp4"
+            src_mp4.write_bytes(b"fake-src")
             with mock.patch.dict("os.environ", {"GEMINI_API_KEY": "test-key"}, clear=False):
                 os.environ.pop("GEMINI_SHOT_MODEL", None)
+                os.environ.pop("GEMINI_THINKING_LEVEL", None)
                 with mock.patch("gemini_shots.genai.Client", _FakeClient):
                     res = analyze_shots_with_gemini(
                         preview_path=dummy_mp4,
@@ -1800,12 +1834,143 @@ class TestPass3PhysicsAndViterbi(unittest.TestCase):
                         match_format="doubles",
                         players_tracked=["P1", "P2", "P3", "P4"],
                         audio_peaks=[{"t_sec": 5.0, "strength": 5.0}],
+                        source_video_path=src_mp4,
                     )
 
         self.assertGreaterEqual(len(calls), 2)
+        self.assertEqual(upload_count, 1)  # reuses Pass 1 preview URI (no audit reel upload)
         self.assertEqual(calls[0]["model"], "gemini-3.5-flash-lite")
+        self.assertEqual(calls[0]["generation_config"], {"thinking_level": "medium"})
         self.assertEqual(calls[1]["model"], "gemini-3.5-flash-lite")
+        p2_text = next(p["text"] for p in calls[1]["input"] if p.get("type") == "text")
+        self.assertIn("#1 t=", p2_text)
+        self.assertIn("player=P1(near)", p2_text)
         self.assertTrue(any(abs(float(s["timestamp_sec"]) - 5.0) < 1e-3 for s in res["shots"]))
+        self.assertFalse(any(abs(float(s["timestamp_sec"]) - 8.9) < 1e-3 for s in res["shots"]))
+        shot2 = next(s for s in res["shots"] if abs(float(s["timestamp_sec"]) - 2.4) < 1e-3)
+        self.assertEqual(shot2["shot_type"], "Smash")
+
+
+class TestV310FlashLiteAccuracy(unittest.TestCase):
+    def test_stationary_boundary_ghosts_pruned_despite_loud_offcourt_audio(self) -> None:
+        fps = 30.0
+        dur = 20.8
+        n_frames = int(dur * fps)
+        tracks = []
+        for f_i in range(n_frames):
+            t_s = f_i / fps
+            p2_x = 4.4 if t_s <= 4.55 else (min(5.3, 4.4 + (t_s - 4.55) * 1.4) if t_s < 16.0 else 4.8)
+            tracks.append(
+                {
+                    "P1": {"court_m": (1.8, 10.4)},
+                    "P2": {"court_m": (p2_x, 9.2)},
+                    "P3": {"court_m": (1.8, 3.0)},
+                    "P4": {"court_m": (4.4, 3.2)},
+                }
+            )
+        swing_kin = {
+            "fps": fps,
+            "sampled_hz": 15.0,
+            "players": {
+                "P1": [
+                    {"t_sec": 0.16, "swing_score": 0.10, "wrist_speed": 0.2, "lunge_impulse": 0.1},
+                    {"t_sec": 4.5, "swing_score": 0.30, "wrist_speed": 0.4, "lunge_impulse": 0.2},
+                    {"t_sec": 11.0, "swing_score": 1.35, "wrist_speed": 2.1, "lunge_impulse": 0.9},
+                    {"t_sec": 17.5, "swing_score": 0.12, "wrist_speed": 0.2, "lunge_impulse": 0.1},
+                ],
+                "P4": [
+                    {"t_sec": 0.16, "swing_score": 0.08, "wrist_speed": 0.1, "lunge_impulse": 0.1},
+                    {"t_sec": 4.5, "swing_score": 0.35, "wrist_speed": 0.5, "lunge_impulse": 0.2},
+                    {"t_sec": 17.5, "swing_score": 0.10, "wrist_speed": 0.1, "lunge_impulse": 0.1},
+                ],
+            },
+        }
+        shots = [
+            {"timestamp_sec": 0.16, "player_label": "P3", "shot_type": "Serve", "peak_strength": 5.5},
+            {"timestamp_sec": 4.5, "player_label": "P4", "shot_type": "Serve", "peak_strength": 0.0},
+            {"timestamp_sec": 11.0, "player_label": "P1", "shot_type": "Smash", "peak_strength": 4.8},
+            {"timestamp_sec": 17.5, "player_label": "P2", "shot_type": "Drive", "peak_strength": 5.5},
+        ]
+        pruned = _prune_stationary_boundary_ghosts(shots, tracks, swing_kin, fps, dur)
+        self.assertEqual([s["timestamp_sec"] for s in pruned], [4.5, 11.0])
+
+    def test_kinematics_upgrades_mislabeled_lift_to_smash_and_clear_to_drive(self) -> None:
+        from gemini_shots import _refine_shot_type_with_kinematics
+
+        lift_smash = {
+            "shot_type": "Lift",
+            "contact_posture": "overhead",
+            "start_y_m": 10.5,
+            "landing_y_m": 2.5,
+            "dt_next": 0.52,
+        }
+        kin_smash = {"med_err": 0.25, "raw_speed_kmh": 310.0, "theta_deg": -6.0, "z_max_m": 2.5}
+        self.assertEqual(_refine_shot_type_with_kinematics(lift_smash, kin_smash, 3, True), "Smash")
+
+        clear_drive = {
+            "shot_type": "Clear",
+            "contact_posture": "mid",
+            "start_y_m": 9.8,
+            "landing_y_m": 3.0,
+            "dt_next": 0.50,
+        }
+        kin_drive = {"med_err": 0.30, "raw_speed_kmh": 210.0, "theta_deg": 4.0, "z_max_m": 2.2}
+        self.assertEqual(_refine_shot_type_with_kinematics(clear_drive, kin_drive, 4, True), "Drive")
+
+    def test_validate_shot_types_clear_to_front_becomes_drop(self) -> None:
+        shots = [
+            {
+                "timestamp_sec": 1.0,
+                "player_label": "P1",
+                "shot_type": "Serve",
+                "contact_posture": "underhand",
+                "start_x_m": 3.0,
+                "start_y_m": 9.0,
+                "landing_x_m": 3.0,
+                "landing_y_m": 4.5,
+                "dt_next": 0.70,
+                "dist_m": 4.5,
+            },
+            {
+                "timestamp_sec": 1.7,
+                "player_label": "P3",
+                "shot_type": "Clear",
+                "contact_posture": "overhead",
+                "start_x_m": 3.0,
+                "start_y_m": 2.2,
+                "landing_x_m": 3.0,
+                "landing_y_m": 8.2,
+                "dt_next": 0.72,
+                "dist_m": 6.0,
+            },
+            {
+                "timestamp_sec": 2.42,
+                "player_label": "P1",
+                "shot_type": "Clear",
+                "contact_posture": "overhead",
+                "start_x_m": 3.0,
+                "start_y_m": 10.0,
+                "landing_x_m": 3.0,
+                "landing_y_m": 4.5,
+                "dt_next": 0.50,
+                "dist_m": 5.5,
+            },
+            {
+                "timestamp_sec": 2.92,
+                "player_label": "P3",
+                "shot_type": "Lift",
+                "contact_posture": "underhand",
+                "start_x_m": 3.0,
+                "start_y_m": 4.5,
+                "landing_x_m": 3.0,
+                "landing_y_m": 10.5,
+                "dt_next": None,
+                "dist_m": 6.0,
+            },
+        ]
+        out = _validate_and_refine_shot_types(shots, "doubles")
+        self.assertEqual(out[1]["shot_type"], "Drop")
+        self.assertEqual(out[2]["shot_type"], "Smash")
 
 
 if __name__ == "__main__":
