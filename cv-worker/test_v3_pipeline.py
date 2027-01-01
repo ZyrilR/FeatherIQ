@@ -1685,6 +1685,73 @@ class TestPass3PhysicsAndViterbi(unittest.TestCase):
         self.assertIsNone(events[1].speed_kmh)
         self.assertEqual(events[1].speed_provenance, "unavailable")
 
+    def test_ode_v0_upper_bound_capped_inside_smash_envelope(self) -> None:
+        from shuttle_window import solve_shuttle_kinematics_from_observations
+
+        H_inv = self._sample_h_inv()
+        sx, sy, ex, ey = 3.0, 10.8, 3.0, 2.2
+        # Synthesize an ultra-fast 140 m/s (504 km/h) smash that previously hit 145 m/s -> speed_oob
+        t_arr, s_arr, z_arr, _ = _integrate_trajectory_2d(
+            140.0, np.radians(-6.0), 2.55, 0.50, step_s=0.005
+        )
+        obs = []
+        for t_s in np.linspace(0.015, 0.12, 8):
+            s_i = float(np.interp(t_s, t_arr, s_arr))
+            z_i = float(np.interp(t_s, t_arr, z_arr))
+            proj = project_3d_court_to_image(H_inv, sx, sy - s_i, z_i)
+            obs.append((float(t_s), float(proj[0]), float(proj[1]), 0.9))
+
+        kin = solve_shuttle_kinematics_from_observations(
+            obs=obs,
+            H_inv_list=[H_inv],
+            fps=60.0,
+            hit_frame=0,
+            sx_m=sx,
+            sy_m=sy,
+            ex_m=ex,
+            ey_m=ey,
+            shot_type="Smash",
+            dt_flight=None,
+            start_posture="overhead",
+            end_posture="underhand",
+            has_opp_endpoint=False,
+            log_fallback=False,
+        )
+        self.assertNotEqual(kin["reject_reason"], "speed_oob")
+        self.assertIsNotNone(kin["raw_speed_kmh"])
+        self.assertLessEqual(kin["raw_speed_kmh"], 460.0)
+        self.assertEqual(kin["provenance"], "tracked_drag_ode")
+
+    def test_select_pass2_windows_flash_lite_continuation_only(self) -> None:
+        from gemini_shots import _select_pass2_windows
+
+        windows = [
+            {
+                "start_sec": 0.0,
+                "end_sec": 1.8,
+                "reason": "possible missed opening Serve on far side before shot #1",
+                "unused_peaks": [{"t_sec": 0.9, "strength": 5.0, "pose_confirmed": True}],
+            },
+            {
+                "start_sec": 8.0,
+                "end_sec": 10.5,
+                "reason": "rally continuation check: 2 unused impact candidate(s) after last logged shot #8 (7.50s)",
+                "unused_peaks": [{"t_sec": 8.4, "strength": 4.2, "pose_confirmed": False}],
+            },
+            {
+                "start_sec": 10.8,
+                "end_sec": 12.0,
+                "reason": "rally continuation check: 1 unused impact candidate(s) after last logged shot #8 (7.50s)",
+                "unused_peaks": [{"t_sec": 11.2, "strength": 2.1, "pose_confirmed": False}],
+            },
+        ]
+        # Full Flash keeps all windows
+        self.assertEqual(len(_select_pass2_windows(windows, "gemini-3.5-flash")), 3)
+        # flash-lite keeps only strong/pose-confirmed trailing continuation window
+        lite_wins = _select_pass2_windows(windows, "gemini-3.5-flash-lite")
+        self.assertEqual(len(lite_wins), 1)
+        self.assertEqual(lite_wins[0]["start_sec"], 8.0)
+
 
 if __name__ == "__main__":
     unittest.main()
