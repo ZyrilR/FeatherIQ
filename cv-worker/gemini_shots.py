@@ -1677,6 +1677,70 @@ def _format_candidate_table(candidates: List[Dict]) -> str:
     return "\n".join(lines)
 
 
+def _format_pass1_audit_table(
+    pass1_shots: List[Dict],
+    player_tracks: Optional[List[Dict[str, Dict]]],
+    swing_kinematics: Optional[Dict],
+    fps: float,
+    match_format: str,
+) -> str:
+    """Format Pass 1 shots with court zones, flight time, and pose cues for lite Pass 2 refinement."""
+    if not pass1_shots:
+        return "(none)"
+    fps_safe = max(1.0, float(fps))
+    n_shots = len(pass1_shots)
+    lines: List[str] = []
+    for i, s in enumerate(pass1_shots):
+        if not isinstance(s, dict):
+            continue
+        sn = int(s.get("shot_number") or (i + 1))
+        ts = float(s.get("timestamp_sec", 0.0))
+        pl = str(s.get("player_label") or "?").strip().upper()
+        side = _side_of_player(pl, match_format) if pl != "?" else "?"
+        st = str(s.get("shot_type") or "?")
+        pos = str(s.get("contact_posture") or "mid")
+
+        nxt = pass1_shots[i + 1] if (i + 1 < n_shots and isinstance(pass1_shots[i + 1], dict)) else None
+        if nxt is not None:
+            nxt_ts = float(nxt.get("timestamp_sec", ts))
+            dt_str = f"{max(0.0, nxt_ts - ts):.2f}s"
+        else:
+            dt_str = "end"
+
+        if player_tracks:
+            f_i = max(0, min(len(player_tracks) - 1, int(round(ts * fps_safe))))
+            _, sy = _player_court_pos_at_frame(player_tracks, f_i, pl, match_format)
+            sz = _court_zone_for_y(sy)
+            if nxt is not None:
+                nxt_ts = float(nxt.get("timestamp_sec", ts))
+                nxt_pl = str(nxt.get("player_label") or pl).strip().upper()
+                f_n = max(0, min(len(player_tracks) - 1, int(round(nxt_ts * fps_safe))))
+                _, ey = _player_court_pos_at_frame(player_tracks, f_n, nxt_pl, match_format)
+                lz = _court_zone_for_y(ey)
+                zone_str = f"{sz}->{lz}"
+            else:
+                zone_str = f"{sz}->end"
+        else:
+            zone_str = "n/a"
+
+        act = query_swing_activity(swing_kinematics, ts, half_win_before=0.16, half_win_after=0.16)
+        if pl in act:
+            p_sc = float(act[pl].get("swing_score", 0.0))
+            p_pos = str(act[pl].get("pose_posture") or "mid")
+            pose_str = f"{p_sc:.2f}({p_pos})"
+        elif act:
+            best_p, best_d = max(act.items(), key=lambda kv: float(kv[1].get("swing_score", 0.0)))
+            pose_str = f"0.00(best={best_p}:{float(best_d.get('swing_score', 0.0)):.2f})"
+        else:
+            pose_str = "none"
+
+        lines.append(
+            f"  #{sn} t={ts:6.2f}s player={pl}({side}) type={st} posture={pos} "
+            f"zone={zone_str} dt={dt_str} pose={pose_str}"
+        )
+    return "\n".join(lines) if lines else "(none)"
+
+
 def analyze_shots_with_gemini(
     preview_path: Path,
     duration_sec: float,
@@ -1747,17 +1811,16 @@ def analyze_shots_with_gemini(
             "Every logged shot must show a real racket contact sending the shuttle across the net."
         )
     else:
-        cand_block = f"""**CANDIDATE IMPACT VERIFICATION ({len(enriched_peaks)} candidates across 0.00s..{duration_sec:.2f}s):**
-The timestamps below were detected from sharp racket-string acoustic impacts and player swings across the ENTIRE clip.
-Your primary job is to **verify EVERY candidate from C01 through C{len(enriched_peaks):02d}** in chronological order and classify each confirmed hit:
+        cand_block = f"""**CANDIDATE IMPACT HINTS ({len(enriched_peaks)} noisy hints across 0.00s..{duration_sec:.2f}s):**
+The timestamps below are **noisy hints, NOT guaranteed hits** (busy gyms have loud adjacent-court pops, shoe squeaks, and post-rally sounds).
+Check every candidate from C01 through C{len(enriched_peaks):02d} in chronological order:
 {cand_table}
 
 Verification rules:
-- Check EVERY candidate through the end of the clip — NEVER stop early if a spectator walks across the camera or a player is briefly occluded!
-- If a player on THIS court ({', '.join(valid_players)}) contacts the shuttle within ±0.20s of a candidate, INCLUDE it in `shots` (using that exact contact timestamp), assign the hitting `player_label`, `shot_type`, and `contact_posture`.
-- For sharp racket-string audio impacts (`snr >= 4.5` or `strong`/`medium`) during an active rally, KEEP the hit unless you are clearly certain it is off-court noise or dead ball — even if a far-court player is small or partially occluded.
-- REJECT candidates that are off-court pops, shoe squeaks, pre-serve setup, or after the shuttle is dead on the floor/net.
-- ALSO add any real quiet hit (e.g. soft low serve or delicate net touch) that had no candidate listed."""
+- Check through the full clip — do NOT stop early if a spectator crosses the camera or a player is briefly occluded.
+- **ONLY include a candidate** if a player on THIS court ({', '.join(valid_players)}) visually swings, lunges, or contacts the shuttle within ±0.20s while the rally is actively in play.
+- **REJECT** candidates before the opening serve (standing ready stance), after dead ball (players walking/relaxing), or when no player on THIS court swings — **even if audio `snr` is high**.
+- ALSO add any real quiet hit on THIS court (e.g. soft low serve or delicate front-court net touch) that had no candidate listed."""
         noise_rule = (
             "- Do NOT skip late-clip candidates just because of a brief camera obstruction — keep checking until the rally truly ends at dead ball."
         )
@@ -1858,7 +1921,7 @@ Return ONLY valid JSON matching the required schema."""
         for fb in ("gemini-3.5-flash-lite", "gemini-3.1-flash-lite"):
             if fb not in models_to_try:
                 models_to_try.append(fb)
-        thinking_level = os.getenv("GEMINI_THINKING_LEVEL", "low").strip().lower() or "low"
+        thinking_level = os.getenv("GEMINI_THINKING_LEVEL", "medium").strip().lower() or "medium"
 
         parsed, model_used = _call_gemini_with_retries(
             client=client,
@@ -1875,7 +1938,9 @@ Return ONLY valid JSON matching the required schema."""
         )
         parsed["_model_used"] = model_used
 
-        # Pass 2: high-FPS (15 fps) target-side zoomed contact-window audit reel (fallback to Pass 1 URI at 7.5 fps)
+        # Pass 2: on flash-lite, run a fast ghost-drop & shot-type refinement directly on the
+        # already-uploaded preview URI (no stitched reel re-encode/re-upload). On full Flash models,
+        # keep the zoomed 15 fps contact-window audit reel.
         pass1_shots = parsed.get("shots") if isinstance(parsed.get("shots"), list) else []
         for idx_s, s_obj in enumerate(pass1_shots):
             if isinstance(s_obj, dict) and not s_obj.get("shot_number"):
@@ -1888,20 +1953,31 @@ Return ONLY valid JSON matching the required schema."""
             swing_kinematics=swing_kinematics,
             shuttle_turnarounds=shuttle_turnarounds,
         )
-        if gap_windows:
-            if progress_callback is not None:
-                progress_callback(63, "Auditing missed & conflicting shots (15 fps Pass 2)")
-            print(
-                f"[FeatherIQ] Pass 2 auditing {len(gap_windows)} suspicious window(s)...",
-                flush=True,
-            )
+        is_lite_model = "lite" in str(model_used or "").lower()
+        should_run_pass2 = (bool(pass1_shots) or bool(gap_windows)) if is_lite_model else bool(gap_windows)
+        if should_run_pass2:
+            if is_lite_model:
+                if progress_callback is not None:
+                    progress_callback(63, "Auditing ghost shots & refining shot types (Pass 2)")
+                print(
+                    f"[FeatherIQ] Pass 2 (lite preview refinement): auditing {len(pass1_shots)} shot(s) "
+                    f"and {len(gap_windows)} gap window(s)...",
+                    flush=True,
+                )
+            else:
+                if progress_callback is not None:
+                    progress_callback(63, "Auditing missed & conflicting shots (15 fps Pass 2)")
+                print(
+                    f"[FeatherIQ] Pass 2 auditing {len(gap_windows)} suspicious window(s)...",
+                    flush=True,
+                )
 
             window_map: List[Dict] = []
             pass2_uri = uploaded.uri
-            pass2_fps = 7.5
+            pass2_fps = video_fps if is_lite_model else 7.5
             use_reel = False
 
-            if source_video_path is not None and source_video_path.exists():
+            if (not is_lite_model) and source_video_path is not None and source_video_path.exists():
                 try:
                     with tempfile.TemporaryDirectory(prefix="feiq_audit_") as audit_tmp:
                         audit_path = Path(audit_tmp) / "audit_windows.mp4"
@@ -1944,23 +2020,56 @@ Return ONLY valid JSON matching the required schema."""
                     window_map = []
                     use_reel = False
 
-            ts_rule = (
-                "\n**CRITICAL TIMESTAMP RULE:** This video is a stitched reel of zoomed windows separated by dark title slates. "
-                "For every `timestamp_sec` you output, you MUST read and output the EXACT burned-in `ORIG t = XX.XXXs` value "
-                "shown at the top-center of that frame — NEVER output the stitched reel's local playback timestamp! "
-                "Also set `window_id` to the integer `W#` shown on the frame/slate.\n"
-                if use_reel
-                else ""
-            )
-            annotated_windows = [
-                {**gw, "window_id": idx_w} for idx_w, gw in enumerate(gap_windows, start=1)
-            ]
             inspect_hint = (
                 "VISUAL-ONLY — look closely at racket contact frames, wrist swings, and shuttle reversals (no audio track)."
                 if visual_only
                 else "look closely at contact frames and listen for racket pops."
             )
-            pass2_prompt = f"""Inspect ONLY these specific time windows of the {match_format} badminton clip ({inspect_hint}).
+            if is_lite_model:
+                audit_table = _format_pass1_audit_table(
+                    pass1_shots=pass1_shots,
+                    player_tracks=player_tracks,
+                    swing_kinematics=swing_kinematics,
+                    fps=fps,
+                    match_format=match_format,
+                )
+                gap_block = json.dumps(
+                    [{**gw, "window_id": idx_w} for idx_w, gw in enumerate(gap_windows, start=1)]
+                ) if gap_windows else "None"
+                pass2_prompt = f"""Re-audit this {match_format} badminton preview clip ({inspect_hint}) using the top-center `t = XX.XXs` clock watermark.
+Valid player IDs: {', '.join(valid_players)} (near: {', '.join(near_side)}, far: {', '.join(far_side)}).
+
+Pass 1 shots with court zone transitions, flight times, and pose cues:
+{audit_table}
+
+Suspicious gap windows (check ONLY these windows for missed shots):
+{gap_block}
+
+Return JSON with:
+1. `drop_shot_numbers`: drop ANY Pass 1 shot where NO player on THIS court ({', '.join(valid_players)}) actually swings/contacts the shuttle at that timestamp (adjacent-court audio ghost, standing pre-serve ready stance, or post-rally walking/dead ball).
+2. `fix_shots`: audit EVERY remaining shot's `shot_type`, `contact_posture`, and `player_label` using the video + `zone` + `dt` + `pose` cues:
+   - Do NOT default everything to `Clear` or `Lift`.
+   - Steep fast downward overhead attack = `Smash` (NOT `Lift` or `Clear`).
+   - Soft overhead shot from `mid`/`rear` landing in opponent's `front` zone = `Drop` (NOT `Clear` or `Lift`).
+   - Delicate front-court touch near the net (`front->front` or low lunge near net) = `Net` (NOT `Lift` or `Drive`).
+   - Fast flat mid-court exchange (`dt <= 0.65s`, `mid` posture) = `Drive` (NOT `Clear` or `Lift`).
+   - Only Shot #1 can be `Serve`.
+   - Verify Near ({'/'.join(near_side)}) vs Far ({'/'.join(far_side)}) alternation against visible racket swings and `pose` cues.
+3. `missed_shots`: ONLY add clearly missed real on-court hits inside the listed gap windows (if any), using the exact `t = XX.XXs` timestamp. Leave empty if gap windows is None."""
+                p2_label = f"Pass 2 lite refinement ({pass2_fps:.1f}fps preview)"
+            else:
+                ts_rule = (
+                    "\n**CRITICAL TIMESTAMP RULE:** This video is a stitched reel of zoomed windows separated by dark title slates. "
+                    "For every `timestamp_sec` you output, you MUST read and output the EXACT burned-in `ORIG t = XX.XXXs` value "
+                    "shown at the top-center of that frame — NEVER output the stitched reel's local playback timestamp! "
+                    "Also set `window_id` to the integer `W#` shown on the frame/slate.\n"
+                    if use_reel
+                    else ""
+                )
+                annotated_windows = [
+                    {**gw, "window_id": idx_w} for idx_w, gw in enumerate(gap_windows, start=1)
+                ]
+                pass2_prompt = f"""Inspect ONLY these specific time windows of the {match_format} badminton clip ({inspect_hint}).
 Valid player IDs: {', '.join(valid_players)} (near: {', '.join(near_side)}, far: {', '.join(far_side)}).
 {ts_rule}
 Suspicious windows to audit (missed hits, rapid same-side pairs/blocks, hitter-pose conflicts, or trailing dead ball):
@@ -1979,6 +2088,7 @@ Return JSON with:
 1. `missed_shots`: ONLY real shuttlecock hits missing inside the listed windows (with exact original `timestamp_sec` and `window_id`).
 2. `drop_shot_numbers`: shot numbers from the listed windows that are ghost hits or dead-ball / post-rally movement.
 3. `fix_shots`: corrections (`shot_number`, optional `window_id`, optional refined original `timestamp_sec`, `player_label`, `shot_type`, `contact_posture`) for listed shots whose hitter badge, contact timestamp, shot type, or posture was wrong."""
+                p2_label = f"Pass 2 audit/repair ({'15fps zoom reel' if use_reel else '7.5fps preview'})"
             try:
                 p2_parsed, p2_model = _call_gemini_with_retries(
                     client=client,
@@ -1987,7 +2097,7 @@ Return JSON with:
                     prompt=pass2_prompt,
                     schema=PASS2_SCHEMA,
                     video_fps=pass2_fps,
-                    label=f"Pass 2 audit/repair ({'15fps zoom reel' if use_reel else '7.5fps preview'})",
+                    label=p2_label,
                     exhausted_models=exhausted_models,
                     timeout_sec=timeout_sec,
                     include_audio=include_audio,
@@ -2561,6 +2671,18 @@ def _validate_and_refine_shot_types(
             s["shot_type"] = "Drop"
             continue
 
+        # 2b) Clear-to-front disambiguation (overhead shot landing in opponent's forecourt is a Drop)
+        if (
+            st == "Clear"
+            and posture == "overhead"
+            and start_zone in ("mid", "rear")
+            and land_zone == "front"
+            and abs(ly - NET_Y_M) <= 2.6
+            and 0.55 < dt <= 0.90
+        ):
+            s["shot_type"] = "Drop"
+            continue
+
         # 3) Drive vs Lift/Clear disambiguation (fast flat mid-court exchange cannot be a high lift/clear)
         if st in ("Lift", "Clear") and posture == "mid" and dt <= 0.62 and dist_m >= 4.0:
             s["shot_type"] = "Drive"
@@ -2582,6 +2704,18 @@ def _validate_and_refine_shot_types(
         # 5) Clear vs Smash disambiguation (a smash cannot hang in the air >= 0.95s to the back baseline)
         if st == "Smash" and dt >= 0.95 and land_zone == "rear" and abs(ly - NET_Y_M) >= 4.2:
             s["shot_type"] = "Clear"
+            continue
+
+        # 5b) Fast overhead non-rear Clear -> Smash
+        if (
+            st == "Clear"
+            and posture == "overhead"
+            and start_zone in ("mid", "rear")
+            and land_zone != "rear"
+            and dt <= 0.55
+            and dist_m >= 4.5
+        ):
+            s["shot_type"] = "Smash"
             continue
 
     return deduped
@@ -2655,13 +2789,11 @@ def _prune_stationary_boundary_ghosts(
         for s in items
     )
 
-    # 1) Leading pre-serve stationary ghost guard
+    # 1) Leading pre-serve stationary ghost guard (do not bypass on loud off-court audio peaks)
     if clip_has_movement:
         while len(items) >= 2:
             first = items[0]
             t0 = float(first["timestamp_sec"])
-            if float(first.get("peak_strength", 0.0)) >= 3.5:
-                break
             if not _has_pose_near(t0, tol=0.25):
                 break
             max_sc, _, _ = _peak_kinematics(t0)
@@ -2677,13 +2809,11 @@ def _prune_stationary_boundary_ghosts(
             else:
                 break
 
-    # 2) Trailing post-rally stationary ghost guard
+    # 2) Trailing post-rally stationary ghost guard (4.5s window; do not bypass on off-court audio)
     while len(items) >= 2:
         last = items[-1]
         tl = float(last["timestamp_sec"])
-        if (duration_sec - tl) > 1.80:
-            break
-        if float(last.get("peak_strength", 0.0)) >= 3.0:
+        if (duration_sec - tl) > 4.50:
             break
         if not _has_pose_near(tl, tol=0.25):
             break
@@ -3099,16 +3229,31 @@ def _refine_shot_type_with_kinematics(
     lz = _court_zone_for_y(float(s.get("landing_y_m", 6.7)))
     dt = s.get("dt_next") if has_opp_next else None
 
-    # High-speed downward mid/rear attack -> Smash
+    # High-speed downward mid/rear attack -> Smash (also recovers Smash mislabeled as Lift)
+    if st in ("Drive", "Drop", "Clear", "Lift") and sz in ("mid", "rear"):
+        if (
+            pos in ("overhead", "mid")
+            and v0_f >= 235.0
+            and th_f <= 6.0
+            and (dt is None or float(dt) <= 0.85)
+        ) or (
+            pos == "underhand"
+            and v0_f >= 250.0
+            and th_f <= 4.0
+            and (dt is None or float(dt) <= 0.80)
+        ):
+            return "Smash"
+
+    # Fast flat mid/rear drive -> Drive
     if (
-        st in ("Drive", "Drop", "Clear")
+        st in ("Clear", "Lift")
         and sz in ("mid", "rear")
-        and pos in ("overhead", "mid")
-        and v0_f >= 235.0
-        and th_f <= 6.0
-        and (dt is None or float(dt) <= 0.85)
+        and 140.0 <= v0_f <= 310.0
+        and -6.0 <= th_f <= 16.0
+        and (dt is not None and float(dt) <= 0.65)
+        and (z_max is None or float(z_max) <= 2.9)
     ):
-        return "Smash"
+        return "Drive"
 
     # High-arc deep shot -> Clear / Lift
     if (
@@ -3123,22 +3268,22 @@ def _refine_shot_type_with_kinematics(
 
     # Soft front-to-front shot -> Net
     if (
-        st in ("Drive", "Lift")
+        st in ("Drive", "Lift", "Clear", "Drop")
         and sz == "front"
         and lz == "front"
-        and v0_f <= 85.0
+        and v0_f <= 95.0
         and (z_max is None or float(z_max) <= 2.7)
     ):
         return "Net"
 
     # Soft overhead mid/rear to front -> Drop
     if (
-        st in ("Clear", "Smash")
+        st in ("Clear", "Smash", "Lift")
         and sz in ("mid", "rear")
         and lz == "front"
         and pos == "overhead"
-        and 45.0 <= v0_f <= 130.0
-        and th_f <= 22.0
+        and 45.0 <= v0_f <= 165.0
+        and th_f <= 24.0
     ):
         return "Drop"
 

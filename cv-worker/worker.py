@@ -225,7 +225,7 @@ Player {target_player} shots: {json.dumps(player_shots[:60])}
     ):
         if fb not in models_to_try:
             models_to_try.append(fb)
-    thinking_level = os.getenv("GEMINI_THINKING_LEVEL", "low").strip().lower() or "low"
+    thinking_level = os.getenv("GEMINI_THINKING_LEVEL", "medium").strip().lower() or "medium"
 
     client = genai.Client(
         api_key=GEMINI_API_KEY,
