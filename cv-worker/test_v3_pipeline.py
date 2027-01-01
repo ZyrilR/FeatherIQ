@@ -2644,6 +2644,307 @@ class TestV4DeterministicCvDetector(unittest.TestCase):
             "Drop",
         )
 
+    def test_v42_adjacent_court_and_walking_boundary_ghosts_pruned(self) -> None:
+        from cv_shot_detector import detect_shots_deterministic
+
+        fps = 30.0
+        dur = 21.0
+        n_frames = int(dur * fps)
+        tracks = []
+        for f_i in range(n_frames):
+            t_s = f_i / fps
+            # Near-side P1 walks slightly pre-serve (0..2s), then moves actively on Serve return (2.0..3.1s)
+            if t_s < 2.0:
+                p1_x = 2.0 + 0.15 * t_s
+                p1_y = 9.8
+            elif t_s < 3.2:
+                p1_x = 2.3 + 0.65 * (t_s - 2.0)
+                p1_y = 9.8 - 0.55 * (t_s - 2.0)
+            else:
+                p1_x = 3.0
+                p1_y = 9.2
+            # Far-side P4 stands slightly swaying pre-serve
+            p4_x = 4.4 if t_s < 2.0 else 4.2
+            tracks.append(
+                {
+                    "P1": {"court_m": (p1_x, p1_y), "foot_px": (500.0, 620.0), "head_px": (500.0, 440.0), "bbox": (450.0, 440.0, 550.0, 620.0)},
+                    "P2": {"court_m": (4.2, 9.8), "foot_px": (760.0, 620.0), "head_px": (760.0, 440.0), "bbox": (710.0, 440.0, 810.0, 620.0)},
+                    "P3": {"court_m": (2.2, 3.0), "foot_px": (480.0, 320.0), "head_px": (480.0, 220.0), "bbox": (450.0, 220.0, 510.0, 320.0)},
+                    "P4": {"court_m": (p4_x, 3.2), "foot_px": (780.0, 320.0), "head_px": (780.0, 220.0), "bbox": (750.0, 220.0, 810.0, 320.0)},
+                }
+            )
+        full_tracknet = {
+            "moving_times": [round(0.1 * k, 2) for k in range(206)],  # 0.0..20.5s (adjacent-court motion)
+            "turnarounds": [
+                {"t_sec": 0.20, "side": "near", "nearest_player": "P1", "player_norm_d": 1.35, "angle_deg": 180.0, "conf": 0.68, "is_launch_start": True},
+                {"t_sec": 0.80, "side": "near", "nearest_player": "P1", "player_norm_d": 1.30, "angle_deg": 95.0, "conf": 0.65},
+                {"t_sec": 2.00, "side": "far", "nearest_player": "P4", "player_norm_d": 0.65, "angle_deg": 110.0, "conf": 0.78},
+                # Adjacent-court turnaround + audio without pose -> must be rejected by gating
+                {"t_sec": 5.00, "side": "near", "nearest_player": "P1", "player_norm_d": 2.00, "angle_deg": 115.0, "conf": 0.72},
+                {"t_sec": 16.05, "side": "near", "nearest_player": "P1", "player_norm_d": 0.55, "angle_deg": 120.0, "conf": 0.82},
+                {"t_sec": 16.95, "side": "far", "nearest_player": "P3", "player_norm_d": 0.60, "angle_deg": 98.0, "conf": 0.72},
+                {"t_sec": 17.40, "side": "near", "nearest_player": "P1", "player_norm_d": 1.30, "angle_deg": 92.0, "conf": 0.62},
+                {"t_sec": 18.48, "side": "far", "nearest_player": "P3", "player_norm_d": 1.25, "angle_deg": 90.0, "conf": 0.60},
+                {"t_sec": 19.56, "side": "near", "nearest_player": "P1", "player_norm_d": 1.35, "angle_deg": 95.0, "conf": 0.58},
+            ],
+        }
+        audio_peaks = [
+            {"t_sec": 5.00, "strength": 6.5, "onset": 2.8, "tier": "strong"},   # pairs with distant TN (nd=2.0) -> reject
+            {"t_sec": 6.50, "strength": 6.0, "onset": 2.5, "tier": "medium"},   # pairs with walking pose -> reject
+        ]
+        swing_kin = {
+            "fps": fps,
+            "sampled_hz": 12.0,
+            "players": {
+                "P1": [
+                    {"t_sec": 0.20, "swing_score": 0.30, "wrist_speed": 0.45, "lunge_impulse": 0.90, "pose_posture": "mid"},
+                    {"t_sec": 0.80, "swing_score": 0.60, "wrist_speed": 0.80, "lunge_impulse": 1.30, "pose_posture": "mid"},
+                    {"t_sec": 6.50, "swing_score": 0.72, "wrist_speed": 0.85, "lunge_impulse": 1.35, "pose_posture": "mid"},
+                    {"t_sec": 16.05, "swing_score": 1.60, "wrist_speed": 2.40, "lunge_impulse": 0.80, "pose_posture": "overhead"},
+                    {"t_sec": 17.40, "swing_score": 0.30, "wrist_speed": 0.50, "lunge_impulse": 1.40, "pose_posture": "mid"},
+                    {"t_sec": 19.56, "swing_score": 0.40, "wrist_speed": 0.60, "lunge_impulse": 1.35, "pose_posture": "mid"},
+                ],
+                "P3": [
+                    {"t_sec": 16.95, "swing_score": 0.55, "wrist_speed": 1.00, "lunge_impulse": 0.60, "pose_posture": "underhand"},
+                    {"t_sec": 18.48, "swing_score": 0.55, "wrist_speed": 0.85, "lunge_impulse": 1.50, "pose_posture": "mid"},
+                ],
+                "P4": [
+                    {"t_sec": 2.00, "swing_score": 0.85, "wrist_speed": 1.30, "lunge_impulse": 0.35, "pose_posture": "underhand"},
+                ],
+            },
+        }
+        shots, r_start, r_end = detect_shots_deterministic(
+            full_tracknet=full_tracknet,
+            audio_peaks=audio_peaks,
+            swing_kinematics=swing_kin,
+            player_tracks=tracks,
+            fps=fps,
+            total_frames=n_frames,
+            match_format="doubles",
+        )
+        self.assertEqual([s["timestamp_sec"] for s in shots], [2.0, 16.05, 16.95])
+        self.assertEqual(r_start, 2.0)
+        self.assertLessEqual(r_end, 17.9)
+
+    def test_v42_front_to_front_net_protected_from_inflated_provisional_ode(self) -> None:
+        import math
+        from cv_shot_detector import _classify_single_shot, classify_shots_kinematics
+
+        # Inflated provisional ODE (v0=355 km/h) must NOT block front -> front Net
+        self.assertEqual(
+            _classify_single_shot(
+                shot_idx=4,
+                posture="underhand",
+                start_zone="front",
+                land_zone="front",
+                dist_m=3.2,
+                dt=0.65,
+                has_ode=True,
+                v0=355.0,
+                theta=8.0,
+                z_max=2.1,
+                arc={"has_arc": False},
+                d_net_start=1.4,
+                d_net_land=1.8,
+            ),
+            "Net",
+        )
+        # Fast front -> mid punch drive must remain Drive
+        self.assertEqual(
+            _classify_single_shot(
+                shot_idx=5,
+                posture="mid",
+                start_zone="front",
+                land_zone="mid",
+                dist_m=4.2,
+                dt=0.35,
+                has_ode=True,
+                v0=155.0,
+                theta=4.0,
+                z_max=1.9,
+                arc={"has_arc": False},
+                d_net_start=1.5,
+                d_net_land=2.7,
+            ),
+            "Drive",
+        )
+
+        # Synthetic front -> front Net classified via classify_shots_kinematics (provisional Net priors)
+        H_inv = self._sample_h_inv()
+        fps = 60.0
+        total_frames = 240
+        sx, sy, ex, ey = 3.0, 8.1, 3.0, 5.1
+        t_arr, s_arr, z_arr, _ = _integrate_trajectory_2d(14.0, np.radians(35.0), 1.20, 0.70, step_s=0.005)
+        obs_net = []
+        for t_s in np.linspace(0.015, 0.16, 8):
+            s_i = float(np.interp(t_s, t_arr, s_arr))
+            z_i = float(np.interp(t_s, t_arr, z_arr))
+            proj = project_3d_court_to_image(H_inv, sx, sy - s_i, z_i)
+            obs_net.append((float(t_s), float(proj[0]), float(proj[1]), 0.90))
+
+        tracks = [{} for _ in range(total_frames)]
+        for hf, lbl, x_m, y_m in ((60, "P1", sx, sy), (102, "P2", ex, ey)):
+            pf = project_3d_court_to_image(H_inv, x_m, y_m, 0.0)
+            ph = project_3d_court_to_image(H_inv, x_m, y_m, 1.75)
+            fx, fy = float(pf[0]), float(pf[1])
+            hx, hy = float(ph[0]), float(ph[1])
+            bw = max(28.0, 0.30 * abs(fy - hy))
+            tracks[hf][lbl] = {
+                "court_m": (x_m, y_m),
+                "foot_px": (fx, fy),
+                "head_px": (hx, hy),
+                "bbox": (fx - bw, min(hy, fy - 24.0), fx + bw, fy),
+            }
+        # Fill other frames so Viterbi/geometry always see both players
+        for f_i in range(total_frames):
+            tracks[f_i].setdefault("P1", tracks[60]["P1"])
+            tracks[f_i].setdefault("P2", tracks[102]["P2"])
+
+        prepared = [
+            {
+                "t_sec": 0.2,
+                "timestamp_sec": 0.2,
+                "hit_frame": 12,
+                "end_frame": 60,
+                "player_label": "P2",
+                "shot_type": "Serve",
+                "contact_posture": "underhand",
+                "pose_score": 1.0,
+                "start_x_m": ex,
+                "start_y_m": ey,
+                "landing_x_m": sx,
+                "landing_y_m": sy,
+                "dt_next": 0.8,
+                "dist_m": math.hypot(ex - sx, ey - sy),
+                "turnaround": {"side": "far", "nearest_player": "P2", "conf": 0.85},
+                "sensors": ["tracknet", "pose"],
+            },
+            {
+                "t_sec": 1.0,
+                "timestamp_sec": 1.0,
+                "hit_frame": 60,
+                "end_frame": 102,
+                "player_label": "P1",
+                "shot_type": "Drive",
+                "contact_posture": "underhand",
+                "pose_score": 1.0,
+                "start_x_m": sx,
+                "start_y_m": sy,
+                "landing_x_m": ex,
+                "landing_y_m": ey,
+                "dt_next": 0.7,
+                "dist_m": math.hypot(ex - sx, ey - sy),
+                "turnaround": {"side": "near", "nearest_player": "P1", "conf": 0.85},
+                "sensors": ["tracknet", "pose"],
+            },
+        ]
+        shuttle_wins = [
+            {"obs": [], "source": "none", "wrist_px": None},
+            {"obs": obs_net, "source": "tracknet", "wrist_px": None},
+        ]
+        cv_res, _ = classify_shots_kinematics(
+            prepared_shots=prepared,
+            shuttle_windows=shuttle_wins,
+            player_tracks=tracks,
+            H_inv_list=[H_inv] * total_frames,
+            H_list=[],
+            swing_kinematics=None,
+            fps=fps,
+            total_frames=total_frames,
+            match_format="singles",
+        )
+        self.assertEqual([s["shot_type"] for s in cv_res["shots"]], ["Serve", "Net"])
+
+    def test_v42_flight_direction_anchors_viterbi_parity_and_guards_far_lift(self) -> None:
+        from cv_shot_detector import _assign_hitters_viterbi_cv
+        from shuttle_window import infer_shuttle_flight_side
+
+        H_inv = self._sample_h_inv()
+        fps = 30.0
+        total_frames = 180
+        base_frame = {
+            "P1": {"foot_px": (520.0, 620.0), "head_px": (520.0, 440.0), "court_m": (2.5, 10.2), "bbox": (470.0, 440.0, 570.0, 620.0)},
+            "P2": {"foot_px": (760.0, 620.0), "head_px": (760.0, 440.0), "court_m": (4.0, 10.2), "bbox": (710.0, 440.0, 810.0, 620.0)},
+            "P3": {"foot_px": (580.0, 320.0), "head_px": (580.0, 220.0), "court_m": (2.6, 3.0), "bbox": (550.0, 220.0, 610.0, 320.0)},
+            "P4": {"foot_px": (740.0, 320.0), "head_px": (740.0, 220.0), "court_m": (4.2, 3.0), "bbox": (710.0, 220.0, 770.0, 320.0)},
+        }
+        tracks = [base_frame for _ in range(total_frames)]
+
+        # 1) Far -> Near downward arc -> "far"
+        obs_far_to_near = [
+            (0.00, 585.0, 265.0, 0.9),
+            (0.05, 570.0, 330.0, 0.9),
+            (0.10, 555.0, 405.0, 0.9),
+            (0.15, 535.0, 480.0, 0.9),
+        ]
+        side_fn, conf_fn = infer_shuttle_flight_side(obs_far_to_near, tracks, 30, H_inv=H_inv, match_format="doubles", fps=fps)
+        self.assertEqual(side_fn, "far")
+        self.assertGreater(conf_fn, 0.4)
+
+        # 2) Near -> Far upward arc approaching far court -> "near"
+        obs_near_to_far = [
+            (0.00, 525.0, 495.0, 0.9),
+            (0.05, 540.0, 420.0, 0.9),
+            (0.10, 560.0, 345.0, 0.9),
+            (0.15, 578.0, 275.0, 0.9),
+        ]
+        side_nf, conf_nf = infer_shuttle_flight_side(obs_near_to_far, tracks, 60, H_inv=H_inv, match_format="doubles", fps=fps)
+        self.assertEqual(side_nf, "near")
+        self.assertGreater(conf_nf, 0.4)
+
+        # 3) Far-court Lift rising into sky away from far player -> (None, 0.0)
+        obs_far_lift_sky = [
+            (0.00, 585.0, 260.0, 0.9),
+            (0.05, 585.0, 180.0, 0.9),
+            (0.10, 585.0, 110.0, 0.9),
+            (0.15, 585.0, 50.0, 0.9),
+        ]
+        self.assertEqual(
+            infer_shuttle_flight_side(obs_far_lift_sky, tracks, 60, H_inv=H_inv, match_format="doubles", fps=fps),
+            (None, 0.0),
+        )
+
+        # 4) Distant adjacent-court arc -> (None, 0.0)
+        obs_adj = [
+            (0.00, 60.0, 450.0, 0.9),
+            (0.05, 65.0, 360.0, 0.9),
+            (0.10, 70.0, 270.0, 0.9),
+            (0.15, 75.0, 190.0, 0.9),
+        ]
+        self.assertEqual(
+            infer_shuttle_flight_side(obs_adj, tracks, 60, H_inv=H_inv, match_format="doubles", fps=fps),
+            (None, 0.0),
+        )
+
+        # 5) Pure-CV Viterbi with unbiased full_tracknet["track_points"] overrides noisy turnaround sides
+        track_points = (
+            [(int(round((1.0 + dt) * fps)), 1.0 + dt, u, v, c) for dt, u, v, c in obs_near_to_far]
+            + [(int(round((2.0 + dt) * fps)), 2.0 + dt, u, v, c) for dt, u, v, c in obs_far_to_near]
+            + [(int(round((3.0 + dt) * fps)), 3.0 + dt, u, v, c) for dt, u, v, c in obs_near_to_far]
+            + [(int(round((4.0 + dt) * fps)), 4.0 + dt, u, v, c) for dt, u, v, c in obs_far_to_near]
+        )
+        full_tn = {"track_points": track_points, "turnarounds": []}
+        hits = [
+            # All 4 turnarounds report inverted side with modest conf
+            {"t_sec": 1.0, "turnaround": {"side": "far", "nearest_player": "P3", "conf": 0.48, "player_norm_d": 1.2}},
+            {"t_sec": 2.0, "turnaround": {"side": "near", "nearest_player": "P1", "conf": 0.48, "player_norm_d": 1.2}},
+            {"t_sec": 3.0, "turnaround": {"side": "far", "nearest_player": "P3", "conf": 0.48, "player_norm_d": 1.2}},
+            {"t_sec": 4.0, "turnaround": {"side": "near", "nearest_player": "P1", "conf": 0.48, "player_norm_d": 1.2}},
+        ]
+        _assign_hitters_viterbi_cv(
+            hits=hits,
+            match_format="doubles",
+            player_tracks=tracks,
+            swing_kinematics=None,
+            fps=fps,
+            total_frames=total_frames,
+            shuttle_windows=None,
+            full_tracknet=full_tn,
+            H_inv_list=[H_inv] * total_frames,
+        )
+        sides = [("near" if h["player_label"] in ("P1", "P2") else "far") for h in hits]
+        self.assertEqual(sides, ["near", "far", "near", "far"])
+
 
 if __name__ == "__main__":
     unittest.main()
