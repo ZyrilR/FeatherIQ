@@ -215,13 +215,11 @@ Player {target_player} shots: {json.dumps(player_shots[:60])}
         timeout_sec = 60.0
 
     primary_model = (
-        os.getenv("GEMINI_COACHING_MODEL", "gemini-3.5-flash").strip()
-        or "gemini-3.5-flash"
+        os.getenv("GEMINI_COACHING_MODEL", "gemini-3.5-flash-lite").strip()
+        or "gemini-3.5-flash-lite"
     )
     models_to_try: list[str] = [primary_model]
     for fb in (
-        "gemini-3.6-flash",
-        "gemini-3.8-flash",
         "gemini-3.5-flash-lite",
         "gemini-3.1-flash-lite",
     ):

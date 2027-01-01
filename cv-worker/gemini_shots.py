@@ -1275,27 +1275,6 @@ def _find_suspicious_gap_windows(
     return dedup_windows
 
 
-def _select_pass2_windows(gap_windows: List[Dict], model_used: Optional[str]) -> List[Dict]:
-    """
-    Filter Pass 2 windows when Pass 1 fell back to flash-lite: keep ONLY trailing
-    rally-continuation windows that have strong unused audio/pose peaks after the
-    last logged shot, preventing mid-rally truncation without wasting full audit calls.
-    """
-    if not gap_windows:
-        return []
-    if "lite" not in str(model_used or "").lower():
-        return gap_windows
-    return [
-        gw
-        for gw in gap_windows
-        if str(gw.get("reason", "")).startswith("rally continuation check:")
-        and any(
-            float(p.get("strength", 0.0)) >= 3.5 or bool(p.get("pose_confirmed", False))
-            for p in (gw.get("unused_peaks") or [])
-        )
-    ]
-
-
 def _resolve_audit_timestamp(
     raw_ts: float,
     window_id: Optional[int],
@@ -1874,9 +1853,9 @@ Return ONLY valid JSON matching the required schema."""
         if progress_callback is not None:
             progress_callback(60, "Classifying shots with Gemini AI")
 
-        primary_model = os.getenv("GEMINI_SHOT_MODEL", "gemini-3.5-flash").strip() or "gemini-3.5-flash"
+        primary_model = os.getenv("GEMINI_SHOT_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
         models_to_try: List[str] = [primary_model]
-        for fb in ("gemini-3.6-flash", "gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"):
+        for fb in ("gemini-3.5-flash-lite", "gemini-3.1-flash-lite"):
             if fb not in models_to_try:
                 models_to_try.append(fb)
         thinking_level = os.getenv("GEMINI_THINKING_LEVEL", "low").strip().lower() or "low"
@@ -1901,7 +1880,7 @@ Return ONLY valid JSON matching the required schema."""
         for idx_s, s_obj in enumerate(pass1_shots):
             if isinstance(s_obj, dict) and not s_obj.get("shot_number"):
                 s_obj["shot_number"] = idx_s + 1
-        raw_gap_windows = _find_suspicious_gap_windows(
+        gap_windows = _find_suspicious_gap_windows(
             pass1_shots,
             enriched_peaks,
             duration_sec,
@@ -1909,19 +1888,6 @@ Return ONLY valid JSON matching the required schema."""
             swing_kinematics=swing_kinematics,
             shuttle_turnarounds=shuttle_turnarounds,
         )
-        gap_windows = _select_pass2_windows(raw_gap_windows, model_used)
-        if raw_gap_windows and "lite" in str(model_used or "").lower():
-            if gap_windows:
-                print(
-                    f"[FeatherIQ] Pass 1 fell back to {model_used}; keeping {len(gap_windows)} "
-                    f"trailing rally-continuation window(s) for Pass 2.",
-                    flush=True,
-                )
-            else:
-                print(
-                    f"[FeatherIQ] Skipping Pass 2 audit reel (Pass 1 already fell back to {model_used}).",
-                    flush=True,
-                )
         if gap_windows:
             if progress_callback is not None:
                 progress_callback(63, "Auditing missed & conflicting shots (15 fps Pass 2)")
