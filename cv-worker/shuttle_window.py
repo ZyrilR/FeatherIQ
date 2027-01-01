@@ -414,7 +414,12 @@ class _TrackNetWindowRunner:
                     batch_meta.append((st, chunk_indices))
 
                 tensor = torch.from_numpy(np.stack(batch_arrs, axis=0)).to(self.device)
-                preds_batch = self.model(tensor).detach().cpu().numpy()
+                with torch.amp.autocast(
+                    "cuda",
+                    dtype=torch.float16,
+                    enabled=(self.device.type == "cuda"),
+                ):
+                    preds_batch = self.model(tensor).float().detach().cpu().numpy()
 
                 for b_k, (st, chunk_indices) in enumerate(batch_meta):
                     preds = preds_batch[b_k]
@@ -739,6 +744,7 @@ def extract_shuttle_turnaround_events(
     orig_w: int,
     orig_h: int,
     match_format: str = "doubles",
+    min_conf: float = 0.45,
 ) -> Dict:
     """
     Link active-court TrackNetV3 shuttle detections across the full clip and extract:
@@ -757,13 +763,13 @@ def extract_shuttle_turnaround_events(
     if not detections_by_frame:
         return empty
 
-    # 1) Greedy kinematic continuity linking across sampled frames
+    # 1) Greedy kinematic continuity linking across sampled frames (high-conf only)
     sorted_frames = sorted(detections_by_frame.keys())
     max_speed_px_s = max(1400.0, 2.6 * float(max(orig_w, orig_h)))
     linked: List[Tuple[int, float, float, float, float]] = []  # (f, t, u, v, conf)
 
     for f_i in sorted_frames:
-        cands = detections_by_frame.get(f_i) or []
+        cands = [c for c in (detections_by_frame.get(f_i) or []) if float(c[2]) >= float(min_conf)]
         if not cands:
             continue
         t_cur = float(f_i) / fps_safe
@@ -842,7 +848,7 @@ def extract_shuttle_turnaround_events(
     moving_times = sorted(p[1] for p in moving_pts)
     active_bounds = (round(moving_times[0], 3), round(moving_times[-1], 3))
 
-    def _nearest_player_and_side(f_idx: int, u_px: float, v_px: float) -> Tuple[Optional[str], str]:
+    def _nearest_player_and_side(f_idx: int, u_px: float, v_px: float) -> Tuple[Optional[str], str, float]:
         best_lbl: Optional[str] = None
         best_norm_d = float("inf")
         if player_tracks and 0 <= f_idx < len(player_tracks):
@@ -850,9 +856,11 @@ def extract_shuttle_turnaround_events(
             for lbl, d in pdata.items():
                 bb = d.get("bbox")
                 if isinstance(bb, (list, tuple)) and len(bb) == 4:
-                    cx = 0.5 * (float(bb[0]) + float(bb[2]))
-                    cy = float(bb[1]) + 0.35 * (float(bb[3]) - float(bb[1]))
-                    bh = max(40.0, float(bb[3]) - float(bb[1]))
+                    x1, y1, x2, y2 = float(bb[0]), float(bb[1]), float(bb[2]), float(bb[3])
+                    bh = max(40.0, y2 - y1)
+                    cx = 0.5 * (x1 + x2)
+                    # Full vertical racket-reach segment so overhead contacts are not penalized
+                    cy = max(y1 - 0.35 * bh, min(y1 + 0.65 * bh, v_px))
                 else:
                     hp = d.get("head_px") or d.get("foot_px")
                     if hp is None:
@@ -865,7 +873,7 @@ def extract_shuttle_turnaround_events(
                     best_lbl = lbl
 
         if best_lbl is not None and best_norm_d <= 2.35:
-            return best_lbl, _side_of_slot(best_lbl, match_format)
+            return best_lbl, _side_of_slot(best_lbl, match_format), best_norm_d
 
         # Geometric fallback via net floor line
         y_net_px = 0.52 * float(orig_h)
@@ -875,7 +883,7 @@ def extract_shuttle_turnaround_events(
             if np_pt is not None:
                 y_net_px = float(np_pt[1])
         side_geo = "far" if v_px <= (y_net_px + 20.0) else "near"
-        return best_lbl if best_norm_d <= 3.5 else None, side_geo
+        return (best_lbl if best_norm_d <= 3.5 else None), side_geo, best_norm_d
 
     # 3) Detect direction reversals & launch kinks inside moving flight segments
     raw_events: List[Dict] = []
@@ -887,7 +895,8 @@ def extract_shuttle_turnaround_events(
                 dt0 = max(1e-3, seg[2][1] - seg[0][1])
                 sp0 = math.hypot(seg[2][2] - seg[0][2], seg[2][3] - seg[0][3]) / dt0
                 if sp0 >= 140.0:
-                    lbl0, side0 = _nearest_player_and_side(seg[0][0], seg[0][2], seg[0][3])
+                    vy_out0 = (seg[2][3] - seg[0][3]) / dt0
+                    lbl0, side0, nd0 = _nearest_player_and_side(seg[0][0], seg[0][2], seg[0][3])
                     raw_events.append(
                         {
                             "t_sec": round(seg[0][1], 3),
@@ -896,7 +905,13 @@ def extract_shuttle_turnaround_events(
                             "v_px": round(seg[0][3], 1),
                             "side": side0,
                             "nearest_player": lbl0,
+                            "player_norm_d": round(nd0, 3) if math.isfinite(nd0) else 9.9,
                             "angle_deg": 180.0,
+                            "vy_in": 0.0,
+                            "vy_out": round(vy_out0, 1),
+                            "sp_in": 0.0,
+                            "sp_out": round(sp0, 1),
+                            "is_launch_start": True,
                             "conf": round(seg[0][4], 3),
                             "score": 1.6 + min(1.5, sp0 / 400.0),
                         }
@@ -926,7 +941,17 @@ def extract_shuttle_turnaround_events(
             if not (sharp_reversal or upward_kink or speed_burst):
                 continue
 
-            lbl_k, side_k = _nearest_player_and_side(seg[k][0], seg[k][2], seg[k][3])
+            lbl_k, side_k, norm_d_k = _nearest_player_and_side(seg[k][0], seg[k][2], seg[k][3])
+            # Reject mid-air parabolic gravity apexes far from any player
+            is_gravity_apex = (
+                vy_in < -15.0
+                and vy_out > 15.0
+                and sp_out < 1.65 * sp_in
+                and norm_d_k > 1.10
+            )
+            if is_gravity_apex:
+                continue
+
             score_k = (ang_deg / 90.0) + (0.6 if upward_kink else 0.0) + min(1.0, sp_out / 500.0)
             raw_events.append(
                 {
@@ -936,7 +961,13 @@ def extract_shuttle_turnaround_events(
                     "v_px": round(seg[k][3], 1),
                     "side": side_k,
                     "nearest_player": lbl_k,
+                    "player_norm_d": round(norm_d_k, 3) if math.isfinite(norm_d_k) else 9.9,
                     "angle_deg": round(ang_deg, 1),
+                    "vy_in": round(vy_in, 1),
+                    "vy_out": round(vy_out, 1),
+                    "sp_in": round(sp_in, 1),
+                    "sp_out": round(sp_out, 1),
+                    "is_launch_start": False,
                     "conf": round(seg[k][4], 3),
                     "score": score_k,
                 }
@@ -998,7 +1029,7 @@ def track_shuttle_full_clip(
     duration_sec = float(total_frames) / fps_safe
     eff_target_fps = float(target_fps) if duration_sec <= 45.0 else min(float(target_fps), 20.0)
     step = max(1, int(round(fps_safe / max(10.0, eff_target_fps))))
-    med_bgr, med_gray = _estimate_median_background(video_path, total_frames, max_samples=30)
+    med_bgr, med_gray = _estimate_median_background(video_path, total_frames, max_samples=15)
     if med_bgr is None or med_gray is None:
         return None
 
@@ -1481,9 +1512,9 @@ def infer_shuttle_release_side(
         if isinstance(bb, (list, tuple)) and len(bb) == 4:
             x1, y1, x2, y2 = float(bb[0]), float(bb[1]), float(bb[2]), float(bb[3])
             bh = max(24.0, y2 - y1)
-            # Racket contact zone sits around upper torso / head level
+            # Full vertical racket-reach segment so overhead hits on near players aren't penalized
             cx = 0.5 * (x1 + x2)
-            cy = y1 + 0.25 * bh
+            cy = max(y1 - 0.35 * bh, min(y1 + 0.65 * bh, v0))
         else:
             fp = d.get("foot_px")
             hp = d.get("head_px")
@@ -1492,7 +1523,8 @@ def infer_shuttle_release_side(
             hx = float(hp[0]) if hp is not None else float(fp[0])
             hy = float(hp[1]) if hp is not None else float(fp[1]) - 90.0
             bh = max(24.0, float(fp[1]) - hy)
-            cx, cy = hx, hy + 0.20 * bh
+            cx = hx
+            cy = max(hy - 0.35 * bh, min(hy + 0.65 * bh, v0))
 
         norm_d = math.hypot(u0 - cx, v0 - cy) / bh
         sd = _slot_side(lbl)
