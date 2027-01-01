@@ -343,6 +343,12 @@ def main() -> int:
         help="Disable audio impact peaks and run pure visual-only Gemini shot detection.",
     )
     parser.add_argument(
+        "--shot-detector",
+        default="gemini",
+        choices=["gemini", "cv"],
+        help="Shot detection backend: gemini (default) or cv (deterministic v4.0).",
+    )
+    parser.add_argument(
         "--report-json",
         default="",
         help="Optional path to save full numeric benchmark JSON report.",
@@ -410,6 +416,7 @@ def main() -> int:
                     cache_json_path=cache_json,
                     use_audio_peaks=bool(args.use_audio_peaks) and not bool(args.visual_only),
                     skip_render=(render_dir is None),
+                    shot_detector=args.shot_detector,
                 )
                 elapsed = time.monotonic() - t0
                 player_tracks = None

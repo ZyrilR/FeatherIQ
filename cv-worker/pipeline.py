@@ -41,12 +41,23 @@ from gemini_shots import (
     prepare_shot_candidates,
     render_labeled_preview_video,
 )
+from cv_shot_detector import (
+    classify_shots_kinematics,
+    detect_shots_deterministic,
+)
 from sam_tracker import (
     extract_player_swing_kinematics,
     reproject_tracks_with_homographies,
     track_players_sam2,
 )
-from shuttle_window import track_shuttle_post_hit_windows
+from shuttle_window import track_shuttle_full_clip, track_shuttle_post_hit_windows
+
+
+def _resolve_shot_detector(shot_detector: Optional[str]) -> str:
+    raw = (shot_detector or os.getenv("FEATHERIQ_SHOT_DETECTOR", "gemini") or "gemini").strip().lower()
+    if raw not in ("gemini", "cv"):
+        raise ValueError(f"Unsupported shot_detector '{raw}'. Expected 'gemini' or 'cv'.")
+    return raw
 
 COURT_WIDTH_M = 6.1
 COURT_LENGTH_M = 13.4
@@ -1186,6 +1197,7 @@ def draw_hud(
     recent_shots: Optional[List[ShotEvent]] = None,
     player_alpha: Optional[Dict[str, float]] = None,
     prev_pill_offsets: Optional[Dict[str, Tuple[float, float]]] = None,
+    engine_footer: Optional[str] = None,
 ) -> np.ndarray:
     """
     Render clean @badmintines-style HUD (with live SHOT FLOW feed replacing Shot Types):
@@ -1657,7 +1669,7 @@ def draw_hud(
 
     cv2.putText(
         frame,
-        "SAM 2.1 + GEMINI  DRAG PHYSICS EST.",
+        engine_footer or "SAM 2.1 + GEMINI  DRAG PHYSICS EST.",
         (bl_x0 + int(round(14 * bl_s)), bl_y0 + bl_h - int(round(9 * bl_s))),
         cv2.FONT_HERSHEY_DUPLEX,
         0.28 * bl_s,
@@ -2185,6 +2197,7 @@ def _render_hud_video(
     total_frames: int,
     progress_callback: Optional[Callable[[int, str], None]] = None,
     H_inv_list: Optional[List[np.ndarray]] = None,
+    engine_footer: Optional[str] = None,
 ) -> None:
     output_path.parent.mkdir(parents=True, exist_ok=True)
     src_has_audio = has_audio_track(work_input_path)
@@ -2316,6 +2329,7 @@ def _render_hud_video(
                     recent_shots=shots[:shot_ptr],
                     player_alpha=p_alpha,
                     prev_pill_offsets=prev_pill_offsets,
+                    engine_footer=engine_footer,
                 )
                 if proc.stdin is not None:
                     try:
@@ -2382,8 +2396,10 @@ def analyze_video(
     cache_json_path: Optional[Path] = None,
     use_audio_peaks: bool = True,
     skip_render: bool = False,
+    shot_detector: Optional[str] = None,
 ) -> Dict:
-    """Run the decoupled v3.8 pipeline (audio+pose candidate-verified Gemini by default)."""
+    """Run the FeatherIQ pipeline (`gemini` v3.10.1 or deterministic `cv` v4.0)."""
+    detector_mode = _resolve_shot_detector(shot_detector)
     t_pipe_start = time.monotonic()
     stage_timings: Dict[str, float] = {}
 
@@ -2514,94 +2530,189 @@ def analyze_video(
             match_format=match_format,
         )
         stage_timings["pose"] = round(time.monotonic() - t0, 1)
-        if use_audio_eff:
-            print(
-                f"[FeatherIQ] Audio peaks: {len(audio_peaks)} raw -> "
-                f"{len(gated_candidates)} pose-gated candidate(s)."
-            )
-        else:
-            print(
-                "[FeatherIQ] Shot detection mode: visual_only "
-                "(clean video pass; pose kinematics used for post-audit & tie-breaking)."
-            )
 
-        with tempfile.TemporaryDirectory(prefix="feiq_gem_") as tmpdir:
+        full_tracknet: Optional[Dict] = None
+        if detector_mode == "cv":
             t0 = time.monotonic()
-            preview_path = Path(tmpdir) / "preview_labeled.mp4"
-            render_labeled_preview_video(
+            _report(52, "Scanning shuttle trajectory (TrackNetV3)")
+            full_tracknet = track_shuttle_full_clip(
                 video_path=work_input_path,
                 player_tracks=frame_players,
+                H_inv_list=H_inv_list,
                 fps=fps,
-                out_preview_path=preview_path,
-                include_audio=use_audio_eff,
-                H_inv=H_inv,
-            )
-            stage_timings["preview"] = round(time.monotonic() - t0, 1)
-
-            # Stage 3 (54% - 65%): Gemini Multimodal Pass 1 + 15 fps Target-Side Zoomed Audit Pass 2
-            t0 = time.monotonic()
-            _report(54, "Analyzing shots with Gemini AI")
-            gemini_result = analyze_shots_with_gemini(
-                preview_path=preview_path,
-                duration_sec=duration_sec,
+                total_frames=total_frames,
+                orig_w=width,
+                orig_h=height,
                 match_format=match_format,
-                players_tracked=players_tracked,
+                f_px=f_px,
+                z_far_m=z_far_m,
+                target_fps=30.0,
+                force_cpu=True,
+            )
+            stage_timings["tracknet_full"] = round(time.monotonic() - t0, 1)
+            if isinstance(full_tracknet, dict):
+                shuttle_turnarounds = full_tracknet.get("turnarounds")
+                shuttle_moving_times = full_tracknet.get("moving_times")
+            stage_timings["preview"] = 0.0
+            stage_timings["gemini"] = 0.0
+
+            # Stage 3 (54% - 65%): Deterministic CV Multi-Sensor Shot Detection
+            t0 = time.monotonic()
+            _report(56, "Detecting shots deterministically (CV)")
+            prepared_shots, cv_r_start, cv_r_end = detect_shots_deterministic(
+                full_tracknet=full_tracknet,
                 audio_peaks=audio_peaks,
+                swing_kinematics=swing_kinematics,
                 player_tracks=frame_players,
                 fps=fps,
-                progress_callback=_report,
-                source_video_path=work_input_path,
-                swing_kinematics=swing_kinematics,
-                gated_candidates=gated_candidates,
-                visual_only=not use_audio_eff,
-                shuttle_turnarounds=shuttle_turnarounds,
+                total_frames=total_frames,
+                match_format=match_format,
             )
-            stage_timings["gemini"] = round(time.monotonic() - t0, 1)
+            stage_timings["cv_shots"] = round(time.monotonic() - t0, 1)
+            print(
+                f"[FeatherIQ] Deterministic CV detector: {len(prepared_shots)} shot(s) "
+                f"(audio={len(audio_peaks)}, turnarounds={len(shuttle_turnarounds or [])}, "
+                f"rally={cv_r_start:.2f}s..{cv_r_end:.2f}s).",
+                flush=True,
+            )
 
-        # Stage 3b (65% - 72%): Pose Tie-Breaker + Post-Hit Shuttle Windows + 2D Drag ODE
-        t0 = time.monotonic()
-        _report(66, "Tracking post-hit shuttle windows")
-        prepared_shots = prepare_shot_candidates(
-            gemini_result=gemini_result,
-            player_tracks=frame_players,
-            audio_peaks=gated_candidates,
-            fps=fps,
-            total_frames=total_frames,
-            match_format=match_format,
-            swing_kinematics=swing_kinematics,
-            shuttle_turnarounds=shuttle_turnarounds,
-            shuttle_moving_times=shuttle_moving_times,
-        )
-        shuttle_windows = track_shuttle_post_hit_windows(
-            video_path=work_input_path,
-            shots_raw=prepared_shots,
-            player_tracks=frame_players,
-            H_inv_list=H_inv_list,
-            fps=fps,
-            total_frames=total_frames,
-            orig_w=width,
-            orig_h=height,
-            f_px=f_px,
-            z_far_m=z_far_m,
-            swing_kinematics=swing_kinematics,
-        )
-        shots, rally_start_sec, rally_end_sec = build_shots_and_speeds(
-            gemini_result=gemini_result,
-            player_tracks=frame_players,
-            audio_peaks=gated_candidates,
-            fps=fps,
-            total_frames=total_frames,
-            match_format=match_format,
-            shot_event_cls=ShotEvent,
-            swing_kinematics=swing_kinematics,
-            shuttle_windows=shuttle_windows,
-            H_inv_list=H_inv_list,
-            prepared_shots=prepared_shots,
-            H_list=H_list,
-            shuttle_turnarounds=shuttle_turnarounds,
-            shuttle_moving_times=shuttle_moving_times,
-        )
-        stage_timings["shuttle"] = round(time.monotonic() - t0, 1)
+            # Stage 3b (65% - 72%): Reuse precomputed TrackNetV3 in Post-Hit Windows + 7-Class Kinematics
+            t0 = time.monotonic()
+            _report(66, "Tracking post-hit shuttle windows")
+            shuttle_windows = track_shuttle_post_hit_windows(
+                video_path=work_input_path,
+                shots_raw=prepared_shots,
+                player_tracks=frame_players,
+                H_inv_list=H_inv_list,
+                fps=fps,
+                total_frames=total_frames,
+                orig_w=width,
+                orig_h=height,
+                f_px=f_px,
+                z_far_m=z_far_m,
+                swing_kinematics=swing_kinematics,
+                precomputed_tracknet=full_tracknet,
+            )
+            gemini_result, prepared_shots = classify_shots_kinematics(
+                prepared_shots=prepared_shots,
+                shuttle_windows=shuttle_windows,
+                player_tracks=frame_players,
+                H_inv_list=H_inv_list,
+                H_list=H_list,
+                swing_kinematics=swing_kinematics,
+                fps=fps,
+                total_frames=total_frames,
+                match_format=match_format,
+                rally_start_sec=cv_r_start,
+                rally_end_sec=cv_r_end,
+            )
+            shots, rally_start_sec, rally_end_sec = build_shots_and_speeds(
+                gemini_result=gemini_result,
+                player_tracks=frame_players,
+                audio_peaks=gated_candidates,
+                fps=fps,
+                total_frames=total_frames,
+                match_format=match_format,
+                shot_event_cls=ShotEvent,
+                swing_kinematics=swing_kinematics,
+                shuttle_windows=shuttle_windows,
+                H_inv_list=H_inv_list,
+                prepared_shots=prepared_shots,
+                H_list=H_list,
+                shuttle_turnarounds=shuttle_turnarounds,
+                shuttle_moving_times=shuttle_moving_times,
+                skip_viterbi=True,
+            )
+            stage_timings["shuttle"] = round(time.monotonic() - t0, 1)
+        else:
+            if use_audio_eff:
+                print(
+                    f"[FeatherIQ] Audio peaks: {len(audio_peaks)} raw -> "
+                    f"{len(gated_candidates)} pose-gated candidate(s)."
+                )
+            else:
+                print(
+                    "[FeatherIQ] Shot detection mode: visual_only "
+                    "(clean video pass; pose kinematics used for post-audit & tie-breaking)."
+                )
+
+            with tempfile.TemporaryDirectory(prefix="feiq_gem_") as tmpdir:
+                t0 = time.monotonic()
+                preview_path = Path(tmpdir) / "preview_labeled.mp4"
+                render_labeled_preview_video(
+                    video_path=work_input_path,
+                    player_tracks=frame_players,
+                    fps=fps,
+                    out_preview_path=preview_path,
+                    include_audio=use_audio_eff,
+                    H_inv=H_inv,
+                )
+                stage_timings["preview"] = round(time.monotonic() - t0, 1)
+
+                # Stage 3 (54% - 65%): Gemini Multimodal Pass 1 + 15 fps Target-Side Zoomed Audit Pass 2
+                t0 = time.monotonic()
+                _report(54, "Analyzing shots with Gemini AI")
+                gemini_result = analyze_shots_with_gemini(
+                    preview_path=preview_path,
+                    duration_sec=duration_sec,
+                    match_format=match_format,
+                    players_tracked=players_tracked,
+                    audio_peaks=audio_peaks,
+                    player_tracks=frame_players,
+                    fps=fps,
+                    progress_callback=_report,
+                    source_video_path=work_input_path,
+                    swing_kinematics=swing_kinematics,
+                    gated_candidates=gated_candidates,
+                    visual_only=not use_audio_eff,
+                    shuttle_turnarounds=shuttle_turnarounds,
+                )
+                stage_timings["gemini"] = round(time.monotonic() - t0, 1)
+
+            # Stage 3b (65% - 72%): Pose Tie-Breaker + Post-Hit Shuttle Windows + 2D Drag ODE
+            t0 = time.monotonic()
+            _report(66, "Tracking post-hit shuttle windows")
+            prepared_shots = prepare_shot_candidates(
+                gemini_result=gemini_result,
+                player_tracks=frame_players,
+                audio_peaks=gated_candidates,
+                fps=fps,
+                total_frames=total_frames,
+                match_format=match_format,
+                swing_kinematics=swing_kinematics,
+                shuttle_turnarounds=shuttle_turnarounds,
+                shuttle_moving_times=shuttle_moving_times,
+            )
+            shuttle_windows = track_shuttle_post_hit_windows(
+                video_path=work_input_path,
+                shots_raw=prepared_shots,
+                player_tracks=frame_players,
+                H_inv_list=H_inv_list,
+                fps=fps,
+                total_frames=total_frames,
+                orig_w=width,
+                orig_h=height,
+                f_px=f_px,
+                z_far_m=z_far_m,
+                swing_kinematics=swing_kinematics,
+            )
+            shots, rally_start_sec, rally_end_sec = build_shots_and_speeds(
+                gemini_result=gemini_result,
+                player_tracks=frame_players,
+                audio_peaks=gated_candidates,
+                fps=fps,
+                total_frames=total_frames,
+                match_format=match_format,
+                shot_event_cls=ShotEvent,
+                swing_kinematics=swing_kinematics,
+                shuttle_windows=shuttle_windows,
+                H_inv_list=H_inv_list,
+                prepared_shots=prepared_shots,
+                H_list=H_list,
+                shuttle_turnarounds=shuttle_turnarounds,
+                shuttle_moving_times=shuttle_moving_times,
+            )
+            stage_timings["shuttle"] = round(time.monotonic() - t0, 1)
 
         r_start_f = max(0, min(max(0, total_frames - 1), int(round(rally_start_sec * fps))))
         r_end_f = max(r_start_f, min(max(0, total_frames - 1), int(round(rally_end_sec * fps))))
@@ -2622,7 +2733,20 @@ def analyze_video(
         tracked_speed_shots = sum(1 for s in shots if s.speed_provenance == "tracked_drag_ode")
         speed_method = "tracked_drag_ode" if tracked_speed_shots > 0 else "unavailable"
         model_used = gemini_result.get("_model_used") if isinstance(gemini_result, dict) else None
-        engine_label = f"SAM 2.1 + {model_used}" if model_used else "SAM 2.1 + Gemini Video"
+        if detector_mode == "cv":
+            engine_label = "SAM 2.1 + TrackNetV3 + Pose (CV)"
+            shuttle_tracker_label = (
+                "TrackNetV3 Full+Windowed"
+                if full_tracknet
+                else ("TrackNetV3 Windowed" if tracked_speed_shots > 0 else "Windowed Motion-Blob")
+            )
+            shot_det_mode = "cv_deterministic"
+            hud_footer = "SAM 2.1 + TRACKNETV3  DRAG PHYSICS EST."
+        else:
+            engine_label = f"SAM 2.1 + {model_used}" if model_used else "SAM 2.1 + Gemini Video"
+            shuttle_tracker_label = "TrackNetV3 Windowed" if tracked_speed_shots > 0 else engine_label
+            shot_det_mode = "audio_plus_pose" if use_audio_eff else "visual_only"
+            hud_footer = "SAM 2.1 + GEMINI  DRAG PHYSICS EST."
 
         summary = {
             "fps": round(fps, 2),
@@ -2630,7 +2754,7 @@ def analyze_video(
             "speed_method": speed_method,
             "tracked_speed_shots": tracked_speed_shots,
             "engine": engine_label,
-            "shuttle_tracker": "TrackNetV3 Windowed" if tracked_speed_shots > 0 else engine_label,
+            "shuttle_tracker": shuttle_tracker_label,
             "total_shots": len(shots),
             "max_speed_kmh": max(speeds) if speeds else None,
             "avg_quality_score": round(
@@ -2643,7 +2767,7 @@ def analyze_video(
             "players_tracked": players_tracked,
             "player_observed_pct": observed_pct,
             "audio_peaks_count": len(audio_peaks),
-            "shot_detection_mode": "audio_plus_pose" if use_audio_eff else "visual_only",
+            "shot_detection_mode": shot_det_mode,
             "pose_gated_peaks_count": len(gated_candidates),
             "camera_stabilized": bool(cam_stats.get("camera_stabilized", False)),
             "camera_median_shift_px": float(cam_stats.get("median_shift_px", 0.0)),
@@ -2685,6 +2809,7 @@ def analyze_video(
                 total_frames=total_frames,
                 progress_callback=_report,
                 H_inv_list=H_inv_list,
+                engine_footer=hud_footer,
             )
         stage_timings["render"] = round(time.monotonic() - t0, 1)
         stage_timings["total"] = round(time.monotonic() - t_pipe_start, 1)
@@ -2893,6 +3018,12 @@ if __name__ == "__main__":
         action="store_true",
         help="Disable audio impact peaks and run pure visual-only Gemini shot detection.",
     )
+    parser.add_argument(
+        "--shot-detector",
+        default="",
+        choices=["", "gemini", "cv"],
+        help="Shot detection backend: gemini (default) or cv (deterministic v4.0).",
+    )
     args = parser.parse_args()
 
     in_path = Path(args.video)
@@ -2924,6 +3055,7 @@ if __name__ == "__main__":
             sam_hz=args.sam_hz or None,
             cache_json_path=cache_path,
             use_audio_peaks=bool(args.use_audio_peaks) and not bool(args.visual_only),
+            shot_detector=args.shot_detector or None,
         )
 
     print("\n=== FeatherIQ Analysis Summary ===")

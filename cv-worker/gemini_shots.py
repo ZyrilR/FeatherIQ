@@ -3340,6 +3340,7 @@ def build_shots_and_speeds(
     shuttle_turnarounds: Optional[List[Dict]] = None,
     shuttle_moving_times: Optional[List[float]] = None,
     allow_endpoint_fallback: bool = False,
+    skip_viterbi: bool = False,
 ) -> Tuple[List, float, float]:
     """
     Build ShotEvent objects, align Near/Far sides via Viterbi DP (fusing Gemini, pose,
@@ -3365,16 +3366,17 @@ def build_shots_and_speeds(
         )
     )
 
-    _align_shot_sides_viterbi(
-        deduped=deduped,
-        match_format=match_format,
-        player_tracks=player_tracks,
-        swing_kinematics=swing_kinematics,
-        shuttle_windows=shuttle_windows,
-        model_used=model_used,
-        total_frames=total_frames,
-        fps=fps,
-    )
+    if not skip_viterbi:
+        _align_shot_sides_viterbi(
+            deduped=deduped,
+            match_format=match_format,
+            player_tracks=player_tracks,
+            swing_kinematics=swing_kinematics,
+            shuttle_windows=shuttle_windows,
+            model_used=model_used,
+            total_frames=total_frames,
+            fps=fps,
+        )
 
     n = len(deduped)
     shot_events = []
