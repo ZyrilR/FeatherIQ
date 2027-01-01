@@ -1972,6 +1972,128 @@ class TestV310FlashLiteAccuracy(unittest.TestCase):
         self.assertEqual(out[1]["shot_type"], "Drop")
         self.assertEqual(out[2]["shot_type"], "Smash")
 
+    def test_pre_serve_window_covers_early_rally_when_first_shot_is_late(self) -> None:
+        raw_shots = [
+            {"shot_number": 1, "timestamp_sec": 3.96, "player_label": "P2", "shot_type": "Serve"},
+            {"shot_number": 2, "timestamp_sec": 4.60, "player_label": "P1", "shot_type": "Lift"},
+        ]
+        audio_peaks = [
+            {"t_sec": 1.33, "strength": 4.5, "pose_confirmed": False},
+            {"t_sec": 2.00, "strength": 4.0, "pose_confirmed": False},
+        ]
+        windows = _find_suspicious_gap_windows(
+            raw_shots, audio_peaks, duration_sec=20.0, match_format="singles"
+        )
+        serve_win = next((w for w in windows if "opening Serve" in w["reason"]), None)
+        self.assertIsNotNone(serve_win)
+        self.assertLessEqual(serve_win["start_sec"], 1.15)
+        peak_ts = [float(p["t_sec"]) for p in serve_win["unused_peaks"]]
+        self.assertIn(1.33, peak_ts)
+
+    def test_lite_pass2_counts_real_edits_only_and_blocks_fast_smash_to_clear(self) -> None:
+        calls: list[dict] = []
+
+        class _FakeFiles:
+            def upload(self, file, config):
+                return SimpleNamespace(name="files/abc", uri="https://example.invalid/p.mp4", state="ACTIVE")
+
+            def get(self, name):
+                return SimpleNamespace(name=name, uri="https://example.invalid/p.mp4", state="ACTIVE")
+
+            def delete(self, name):
+                return None
+
+        class _FakeInteractions:
+            def create(self, **kwargs):
+                calls.append(kwargs)
+                if len(calls) == 1:
+                    return SimpleNamespace(
+                        output_text=json.dumps(
+                            {
+                                "rally_start_sec": 1.0,
+                                "rally_end_sec": 4.0,
+                                "shots": [
+                                    {
+                                        "shot_number": 1,
+                                        "timestamp_sec": 1.0,
+                                        "player_label": "P1",
+                                        "shot_type": "Serve",
+                                        "contact_posture": "underhand",
+                                        "quality_score": 7.0,
+                                        "is_unforced_error": False,
+                                        "notes": "serve",
+                                    },
+                                    {
+                                        "shot_number": 2,
+                                        "timestamp_sec": 2.0,
+                                        "player_label": "P2",
+                                        "shot_type": "Smash",
+                                        "contact_posture": "overhead",
+                                        "quality_score": 8.0,
+                                        "is_unforced_error": False,
+                                        "notes": "smash",
+                                    },
+                                    {
+                                        "shot_number": 3,
+                                        "timestamp_sec": 2.55,
+                                        "player_label": "P1",
+                                        "shot_type": "Lift",
+                                        "contact_posture": "underhand",
+                                        "quality_score": 6.5,
+                                        "is_unforced_error": False,
+                                        "notes": "lift",
+                                    },
+                                ],
+                            }
+                        )
+                    )
+                return SimpleNamespace(
+                    output_text=json.dumps(
+                        {
+                            "missed_shots": [],
+                            "drop_shot_numbers": [],
+                            "fix_shots": [
+                                {
+                                    "shot_number": 1,
+                                    "player_label": "P1",
+                                    "shot_type": "Serve",
+                                    "contact_posture": "underhand",
+                                },
+                                {
+                                    "shot_number": 2,
+                                    "player_label": "P2",
+                                    "shot_type": "Clear",
+                                    "contact_posture": "overhead",
+                                },
+                            ],
+                        }
+                    )
+                )
+
+        class _FakeClient:
+            def __init__(self, *args, **kwargs):
+                self.files = _FakeFiles()
+                self.interactions = _FakeInteractions()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            dummy_mp4 = Path(tmpdir) / "preview.mp4"
+            dummy_mp4.write_bytes(b"fake")
+            with mock.patch.dict("os.environ", {"GEMINI_API_KEY": "test-key"}, clear=False):
+                os.environ.pop("GEMINI_SHOT_MODEL", None)
+                os.environ.pop("GEMINI_THINKING_LEVEL", None)
+                with mock.patch("gemini_shots.genai.Client", _FakeClient):
+                    res = analyze_shots_with_gemini(
+                        preview_path=dummy_mp4,
+                        duration_sec=5.0,
+                        match_format="singles",
+                        players_tracked=["P1", "P2"],
+                        audio_peaks=[],
+                    )
+
+        shot2 = next(s for s in res["shots"] if s["shot_number"] == 2)
+        self.assertEqual(shot2["shot_type"], "Smash")
+        self.assertEqual(res["_pass2_fixed"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()
