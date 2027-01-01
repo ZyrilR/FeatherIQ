@@ -985,8 +985,11 @@ def _prune_boundary_dead_time_hits(
             tight_tn = _has_tight_tn(items[0])
             sensors = items[0].get("sensors") or []
 
+            # L0: Frozen court — nobody on either side moved >= 0.35m in the next 0.90s
+            if disp is not None and disp < 0.35:
+                items.pop(0)
             # L1: Stationary pre-serve
-            if disp is not None and disp < 0.45 and max_sc < 0.65:
+            elif disp is not None and disp < 0.45 and max_sc < 0.65:
                 items.pop(0)
             # L2: Walking pre-serve without real swing or tight on-court launch
             elif (
@@ -1054,6 +1057,44 @@ def _prune_boundary_dead_time_hits(
     return items
 
 
+def _dedup_post_viterbi_same_side_hits(
+    hits: List[Dict],
+    match_format: str,
+    max_dt: float = 0.65,
+    hard_min_dt: float = 0.35,
+) -> List[Dict]:
+    """
+    Remove consecutive same-side ghosts within max_dt after Viterbi assigns sides
+    (keeping the stronger multi-sensor hit; preserves rapid 3-sensor exchanges >= hard_min_dt).
+    """
+    if len(hits) < 2:
+        return hits
+    out: List[Dict] = []
+    for cur in hits:
+        if not out:
+            out.append(cur)
+            continue
+        prev = out[-1]
+        t_cur = float(cur.get("timestamp_sec", cur.get("t_sec", 0.0)))
+        t_prev = float(prev.get("timestamp_sec", prev.get("t_sec", 0.0)))
+        dt = t_cur - t_prev
+        same_side = (
+            _side_of_player(str(cur.get("player_label", "P1")), match_format)
+            == _side_of_player(str(prev.get("player_label", "P1")), match_format)
+        )
+        if same_side and dt < max_dt:
+            both_3sensor = (
+                len(cur.get("sensors") or []) >= 3
+                and len(prev.get("sensors") or []) >= 3
+            )
+            if not (dt >= hard_min_dt and both_3sensor):
+                if float(cur.get("score", 0.0)) > float(prev.get("score", 0.0)):
+                    out[-1] = cur
+                continue
+        out.append(cur)
+    return out
+
+
 def detect_shots_deterministic(
     full_tracknet: Optional[Dict],
     audio_peaks: Optional[List[Dict]],
@@ -1096,6 +1137,7 @@ def detect_shots_deterministic(
         shuttle_windows=None,
         full_tracknet=full_tracknet,
     )
+    selected = _dedup_post_viterbi_same_side_hits(selected, match_format)
     _populate_shot_geometry(selected, player_tracks, fps_safe, total_frames, match_format)
 
     before_n = len(selected)
@@ -1219,14 +1261,13 @@ def _classify_single_shot(
     ):
         return "Net" if (dn_s <= 3.3 and dist_m <= 5.2) else "Drop"
 
-    # 3) Smash: high-speed downward mid/rear attack or fast overhead downward arc
-    if start_zone in ("mid", "rear") and dn_s > 2.3:
+    # 3) Smash: high-speed downward mid/rear attack or fast overhead downward arc (never underhand or same-side short)
+    if start_zone in ("mid", "rear") and dn_s > 2.3 and posture != "underhand" and dist_m >= 2.2:
         smash_ode_fast = (
             has_ode
             and v0_f >= 190.0
             and th_f <= 10.0
             and (dt is None or dt <= 0.90)
-            and (posture != "underhand" or (v0_f >= 245.0 and th_f <= 4.0))
         )
         smash_ode_steep = (
             posture == "overhead"
@@ -1327,7 +1368,7 @@ def _classify_single_shot(
     if posture == "overhead":
         if land_zone == "front":
             return "Drop"
-        return "Smash" if (dt is not None and dt <= 0.68) else "Clear"
+        return "Smash" if (dt is not None and dt <= 0.68 and dist_m >= 2.2) else "Clear"
     if posture == "underhand":
         return "Lift"
     return "Drive" if (dt is not None and dt <= 0.68 and dist_m >= 3.8) else "Lift"
@@ -1510,7 +1551,12 @@ def classify_shots_kinematics(
             refined = _refine_shot_type_with_kinematics(s, kin_cache[i], i, has_opp_flags[i])
             if refined is not None and refined in ALL_SHOT_TYPES:
                 start_zone_i = _court_zone_for_y(float(s["start_y_m"]))
-                if refined == "Smash" and (s.get("shot_type") == "Net" or start_zone_i == "front"):
+                if refined == "Smash" and (
+                    s.get("shot_type") == "Net"
+                    or start_zone_i == "front"
+                    or str(s.get("contact_posture", "mid")) == "underhand"
+                    or float(s.get("dist_m", 0.0)) < 2.2
+                ):
                     continue
                 s["shot_type"] = refined
 
