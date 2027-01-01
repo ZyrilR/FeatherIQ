@@ -2425,8 +2425,11 @@ class TestV4DeterministicCvDetector(unittest.TestCase):
         self.assertEqual(res1, res2)
         self.assertEqual(prep1, prep2)
 
-        with mock.patch.dict(os.environ, {"FEATHERIQ_SHOT_DETECTOR": "cv"}, clear=False):
+        with mock.patch.dict(os.environ, {"FEATHERIQ_SHOT_DETECTOR": ""}, clear=False):
             self.assertEqual(_resolve_shot_detector(None), "cv")
+        with mock.patch.dict(os.environ, {"FEATHERIQ_SHOT_DETECTOR": "gemini"}, clear=False):
+            self.assertEqual(_resolve_shot_detector(None), "gemini")
+            self.assertEqual(_resolve_shot_detector("cv"), "cv")
 
         # Verify offline coaching skip works with no GEMINI_API_KEY
         fake_env = {
