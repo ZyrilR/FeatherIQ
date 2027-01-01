@@ -1549,6 +1549,157 @@ def infer_shuttle_release_side(
     return best_sd, best_lbl, round(conf, 3)
 
 
+def infer_shuttle_flight_side(
+    obs: List[Tuple[float, float, float, float]],
+    player_tracks: Optional[List[Dict[str, Dict]]],
+    hit_frame: int,
+    end_frame: Optional[int] = None,
+    H_inv: Optional[np.ndarray] = None,
+    match_format: str = "doubles",
+    fps: float = 30.0,
+) -> Tuple[Optional[str], float]:
+    """
+    Infer which side ("near" | "far") struck the shuttle from post-hit flight direction
+    and start-to-end proximity shifts relative to tracked players.
+    Returns (side_or_None, confidence_0_to_1).
+    """
+    if not obs or not player_tracks:
+        return None, 0.0
+    pts = sorted(
+        [(float(o[0]), float(o[1]), float(o[2]), float(o[3])) for o in obs if float(o[0]) >= -0.04],
+        key=lambda p: p[0],
+    )
+    if len(pts) < 3:
+        return None, 0.0
+    dt_span = pts[-1][0] - pts[0][0]
+    if dt_span < 0.08:
+        return None, 0.0
+
+    u_s = float(np.median([p[1] for p in pts[:2]]))
+    v_s = float(np.median([p[2] for p in pts[:2]]))
+    u_e = float(np.median([p[1] for p in pts[-2:]]))
+    v_e = float(np.median([p[2] for p in pts[-2:]]))
+
+    n_tr = len(player_tracks)
+    f_start = max(0, min(n_tr - 1, int(hit_frame)))
+    if end_frame is not None:
+        f_end = max(0, min(n_tr - 1, int(end_frame)))
+    else:
+        f_end = max(0, min(n_tr - 1, int(round(hit_frame + pts[-1][0] * max(1.0, float(fps))))))
+
+    def _slot_side(lbl: str) -> str:
+        ul = lbl.upper()
+        if match_format == "singles":
+            return "near" if ul == "P1" else "far"
+        return "near" if ul in ("P1", "P2") else "far"
+
+    def _side_dists_and_feet(
+        f_idx: int, u_px: float, v_px: float
+    ) -> Optional[Tuple[float, float, List[float], List[float]]]:
+        pdata = player_tracks[f_idx]
+        if not isinstance(pdata, dict) or not pdata:
+            return None
+        d_near = float("inf")
+        d_far = float("inf")
+        near_fy: List[float] = []
+        far_fy: List[float] = []
+        for lbl, d in pdata.items():
+            if not isinstance(d, dict):
+                continue
+            bb = d.get("bbox")
+            if isinstance(bb, (list, tuple)) and len(bb) == 4:
+                x1, y1, x2, y2 = float(bb[0]), float(bb[1]), float(bb[2]), float(bb[3])
+                bh = max(24.0, y2 - y1)
+                cx = 0.5 * (x1 + x2)
+                cy = max(y1 - 0.35 * bh, min(y1 + 0.65 * bh, v_px))
+                fy = y2
+            else:
+                fp = d.get("foot_px")
+                hp = d.get("head_px")
+                if fp is None:
+                    continue
+                hx = float(hp[0]) if hp is not None else float(fp[0])
+                hy = float(hp[1]) if hp is not None else float(fp[1]) - 90.0
+                fy = float(fp[1])
+                bh = max(24.0, fy - hy)
+                cx = hx
+                cy = max(hy - 0.35 * bh, min(hy + 0.65 * bh, v_px))
+            nd = math.hypot(u_px - cx, v_px - cy) / bh
+            sd = _slot_side(lbl)
+            if sd == "near":
+                near_fy.append(fy)
+                if nd < d_near:
+                    d_near = nd
+            else:
+                far_fy.append(fy)
+                if nd < d_far:
+                    d_far = nd
+        if not near_fy or not far_fy:
+            return None
+        return d_near, d_far, near_fy, far_fy
+
+    res_s = _side_dists_and_feet(f_start, u_s, v_s)
+    res_e = _side_dists_and_feet(f_end, u_e, v_e)
+    if res_s is None or res_e is None:
+        return None, 0.0
+
+    d_near_s, d_far_s, near_fy_s, far_fy_s = res_s
+    d_near_e, d_far_e, _, _ = res_e
+
+    # Adjacent-court guard: ignore arcs that stay far from all on-court players
+    if min(d_near_s, d_far_s) > 1.85 and min(d_near_e, d_far_e) > 1.85:
+        return None, 0.0
+
+    y_near_foot = float(np.median(near_fy_s))
+    y_far_foot = float(np.median(far_fy_s))
+    court_span_y = max(60.0, y_near_foot - y_far_foot)
+
+    y_net_px = 0.5 * (y_near_foot + y_far_foot)
+    if H_inv is not None:
+        net_pt = _project_ground_to_image(H_inv, COURT_WIDTH_M * 0.5, NET_Y_M)
+        if net_pt is not None and math.isfinite(net_pt[1]):
+            y_net_px = float(net_pt[1])
+
+    dv = v_e - v_s
+    dv_norm = dv / court_span_y
+    min_dv = max(20.0, 0.14 * court_span_y)
+
+    # Rule F1: Downward flight toward near court -> hitter was "far"
+    if (
+        dv >= min_dv
+        and v_e >= y_far_foot + 0.10 * court_span_y
+        and (d_near_e < d_near_s - 0.12 or d_far_e > d_far_s + 0.12 or v_e >= y_net_px)
+        and not (d_near_s < 0.70 and d_far_s > 1.80 and v_s >= y_net_px)
+    ):
+        conf = min(1.0, max(0.35, 0.45 + 0.55 * min(1.0, abs(dv_norm) / 0.65)))
+        if d_near_e < d_near_s - 0.15 and d_far_e > d_far_s + 0.15:
+            conf = min(1.0, conf + 0.15)
+        return "far", round(conf, 3)
+
+    # Rule F2: Upward flight toward far court -> hitter was "near" (guards far-court Lift/Clear)
+    if dv <= -min_dv and (
+        (d_far_e < d_far_s - 0.15 and d_near_e > d_near_s + 0.10)
+        or (
+            v_s >= y_net_px - 0.05 * court_span_y
+            and d_near_s <= d_far_s + 0.30
+            and d_near_e > d_near_s + 0.20
+        )
+    ):
+        conf = min(1.0, max(0.35, 0.45 + 0.55 * min(1.0, abs(dv_norm) / 0.65)))
+        if d_far_e < d_far_s - 0.35:
+            conf = min(1.0, conf + 0.15)
+        return "near", round(conf, 3)
+
+    # Rule F3: Approach/departure proximity shift for flat/steep cross-court arcs
+    if dt_span >= 0.14:
+        if d_far_e <= 1.15 and (d_far_s - d_far_e) >= 0.45 and (d_near_e - d_near_s) >= 0.25:
+            return "near", 0.65
+        if d_near_e <= 1.15 and (d_near_s - d_near_e) >= 0.45 and (d_far_e - d_far_s) >= 0.25:
+            return "far", 0.65
+
+    return None, 0.0
+
+
 def solve_shuttle_kinematics_from_observations(
     obs: List[Tuple[float, float, float, float]],
     H_inv_list: List[np.ndarray],
