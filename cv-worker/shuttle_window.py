@@ -1705,11 +1705,12 @@ def solve_shuttle_kinematics_from_observations(
             else:
                 res.append(0.0)
 
-        # Gentle launch-angle & azimuth regularization
+        # Gentle launch-angle, azimuth, & high-speed regularization (> 95 m/s / 342 km/h)
         th_reg = 0.008 if len(obs) >= 5 else 0.015
         res.append(th_reg * (th_deg - theta_nom))
         if fit_azimuth:
             res.append(0.012 * psi_off_deg)
+        res.append(0.015 * max(0.0, v0 - 95.0))
         med_err = float(np.median(px_errs_norm)) if px_errs_norm else 9.9
         z_max = float(np.max(z_arr)) if len(z_arr) > 0 else z_start
         return np.array(res, dtype=np.float64), med_err, z_net, z_max
@@ -1737,7 +1738,7 @@ def solve_shuttle_kinematics_from_observations(
                 x0=np.array([best_init[0], best_init[1], 0.0, 0.0], dtype=np.float64),
                 bounds=(
                     np.array([4.0, theta_min, -0.045, -psi_bound_deg]),
-                    np.array([145.0, theta_max, 0.045, psi_bound_deg]),
+                    np.array([127.7, theta_max, 0.045, psi_bound_deg]),
                 ),
                 loss="cauchy",
                 f_scale=0.5,
@@ -1753,7 +1754,7 @@ def solve_shuttle_kinematics_from_observations(
                 x0=np.array([best_init[0], best_init[1], 0.0], dtype=np.float64),
                 bounds=(
                     np.array([4.0, theta_min, -0.045]),
-                    np.array([145.0, theta_max, 0.045]),
+                    np.array([127.7, theta_max, 0.045]),
                 ),
                 loss="cauchy",
                 f_scale=0.5,
