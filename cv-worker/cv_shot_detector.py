@@ -30,6 +30,7 @@ from gemini_shots import (
 from sam_tracker import query_swing_activity
 from shuttle_window import (
     SHOT_SPEED_BOUNDS_KMH,
+    infer_shuttle_flight_side,
     infer_shuttle_release_side,
     solve_shuttle_kinematics_from_observations,
 )
@@ -301,37 +302,68 @@ def _cluster_and_score_hit_candidates(
             swing_scores = {lbl: round(float(d.get("swing_score", 0.0)), 3) for lbl, d in sorted(act.items())}
             best_pose_slot = max(sorted(act.keys()), key=lambda lbl: float(act[lbl].get("swing_score", 0.0)))
             best_pose_score = float(act[best_pose_slot].get("swing_score", 0.0))
+            best_wrist_speed = float(act[best_pose_slot].get("wrist_speed", 0.0))
             best_pose_posture = str(act[best_pose_slot].get("pose_posture", "mid")).strip().lower()
         else:
             swing_scores = {}
             best_pose_slot = pose_peak["slot"] if pose_peak is not None else None
             best_pose_score = float(pose_peak["swing_score"]) if pose_peak is not None else 0.0
+            best_wrist_speed = float(pose_peak.get("wrist_speed", 0.0)) if pose_peak is not None else 0.0
             best_pose_posture = str(pose_peak["pose_posture"]) if pose_peak is not None else "mid"
 
         if pose_peak is not None and float(pose_peak["swing_score"]) > best_pose_score:
             best_pose_score = float(pose_peak["swing_score"])
+            best_wrist_speed = float(pose_peak.get("wrist_speed", 0.0))
             best_pose_slot = pose_peak["slot"]
             best_pose_posture = str(pose_peak["pose_posture"])
+
+        has_wrist_metric = bool(act) or (pose_peak is not None and "wrist_speed" in pose_peak)
 
         if best_pose_posture not in ("overhead", "mid", "underhand"):
             best_pose_posture = "mid"
 
         has_tn = turnaround is not None
         has_au = audio_peak is not None
-        # Require stronger pose confirmation when TrackNet does not corroborate (audio+pose)
-        po_thresh = 0.45 if has_tn else 0.65
-        has_po = (pose_peak is not None) or (best_pose_score >= po_thresh)
+        # Require stronger pose confirmation (and wrist speed) when TrackNet does not corroborate
+        po_thresh = 0.45 if has_tn else 0.80
+        pose_ok_no_tn = (best_pose_score >= 1.10) or (
+            best_pose_score >= po_thresh
+            and (not has_wrist_metric or best_wrist_speed >= 1.05)
+        )
+        has_po = (
+            ((pose_peak is not None) or (best_pose_score >= po_thresh))
+            if has_tn
+            else (
+                (
+                    pose_peak is not None
+                    and (not has_wrist_metric or best_wrist_speed >= 1.05 or best_pose_score >= 1.10)
+                )
+                or pose_ok_no_tn
+            )
+        )
 
         n_sensors = int(has_tn) + int(has_au) + int(has_po)
         accept = False
         if n_sensors >= 2:
-            accept = True
+            if has_tn and has_au and not has_po and turnaround is not None:
+                nd_ok_ta = True
+                if "player_norm_d" in turnaround and turnaround["player_norm_d"] is not None:
+                    nd_max_ta = 1.70 if turnaround.get("is_launch_start") else 1.55
+                    nd_ok_ta = float(turnaround["player_norm_d"]) <= nd_max_ta
+                if (
+                    turnaround.get("nearest_player") is not None
+                    and float(turnaround.get("conf", 0.0)) >= 0.50
+                    and nd_ok_ta
+                ):
+                    accept = True
+            else:
+                accept = True
         elif has_tn and turnaround is not None:
             ang = float(turnaround.get("angle_deg", 0.0))
             conf = float(turnaround.get("conf", 0.0))
             nd_ok = True
             if "player_norm_d" in turnaround and turnaround["player_norm_d"] is not None:
-                nd_max = 1.60 if turnaround.get("is_launch_start") else 1.45
+                nd_max = 1.55 if turnaround.get("is_launch_start") else 1.40
                 nd_ok = float(turnaround["player_norm_d"]) <= nd_max
             if (
                 (ang >= 72.0 or ang >= 179.0)
@@ -439,13 +471,65 @@ def _select_alternating_rally_hits(
         mt_after = [
             float(t)
             for t in full_tracknet["moving_times"]
-            if last_t <= float(t) <= (last_t + 1.5)
+            if last_t <= float(t) <= (last_t + 0.65)
         ]
         end_raw = max(last_t + 0.5, (max(mt_after) + 0.25) if mt_after else (last_t + 0.8))
     else:
         end_raw = last_t + 0.8
     rally_end_sec = round(min(dur, max(rally_start_sec, end_raw)), 3)
     return selected, rally_start_sec, rally_end_sec
+
+
+def _slice_full_tracknet_post_hit_obs(
+    full_tracknet: Optional[Dict],
+    t_i: float,
+    t_next: Optional[float],
+) -> List[Tuple[float, float, float, float]]:
+    """
+    Extract an unbiased continuous post-hit TrackNetV3 arc directly from full-clip
+    track_points without using provisional hitter coordinates.
+    Truncates at the next hit or intermediate turnaround to avoid crossing missed returns.
+    """
+    if not isinstance(full_tracknet, dict):
+        return []
+    raw_pts = full_tracknet.get("track_points") or []
+    if not raw_pts:
+        return []
+
+    t_hi = min((float(t_next) + 0.02) if t_next is not None else (t_i + 0.70), t_i + 0.65)
+    for tr in full_tracknet.get("turnarounds") or []:
+        tr_t = float(tr.get("t_sec", -1.0))
+        if (t_i + 0.18) < tr_t < t_hi:
+            t_hi = tr_t
+
+    t_lo = t_i - 0.03
+    in_win: List[Tuple[float, float, float, float]] = []
+    for pt in raw_pts:
+        if len(pt) < 5:
+            continue
+        t_pt = float(pt[1])
+        if t_lo <= t_pt <= t_hi:
+            in_win.append((t_pt, float(pt[2]), float(pt[3]), float(pt[4])))
+
+    if len(in_win) < 3:
+        return []
+    in_win.sort(key=lambda p: p[0])
+
+    # Keep only the single continuous segment (dt_gap <= 0.25s) starting within t_i + 0.16s
+    segs: List[List[Tuple[float, float, float, float]]] = [[in_win[0]]]
+    for p in in_win[1:]:
+        if (p[0] - segs[-1][-1][0]) <= 0.25:
+            segs[-1].append(p)
+        else:
+            segs.append([p])
+
+    for seg in segs:
+        if seg[0][0] <= (t_i + 0.16) and len(seg) >= 3:
+            return [
+                (round(p[0] - t_i, 4), round(p[1], 2), round(p[2], 2), round(p[3], 3))
+                for p in seg
+            ]
+    return []
 
 
 def _assign_hitters_viterbi_cv(
@@ -456,11 +540,14 @@ def _assign_hitters_viterbi_cv(
     fps: float,
     total_frames: int,
     shuttle_windows: Optional[List[Dict]] = None,
+    full_tracknet: Optional[Dict] = None,
+    H_inv_list: Optional[List[np.ndarray]] = None,
 ) -> List[Dict]:
     """
     Pure-CV Viterbi DP over {near, far} fusing TrackNetV3 turnaround side,
-    early post-hit shuttle release proximity, and YOLO pose swing scores
-    (zero Gemini prior), followed by deterministic within-side doubles selection.
+    early post-hit shuttle release proximity, unbiased post-hit flight direction,
+    and YOLO pose swing scores (zero Gemini prior), followed by deterministic
+    within-side doubles selection.
     """
     n = len(hits)
     if n == 0:
@@ -477,6 +564,11 @@ def _assign_hitters_viterbi_cv(
 
     for i, h in enumerate(hits):
         t_i = float(h.get("t_sec", h.get("timestamp_sec", 0.0)))
+        t_next = (
+            float(hits[i + 1].get("t_sec", hits[i + 1].get("timestamp_sec", t_i)))
+            if (i + 1 < n)
+            else None
+        )
         hit_f = int(h.get("hit_frame", max(0, min(max(0, total_frames - 1), int(round(t_i * fps_safe))))))
         em_near = 0.0
         em_far = 0.0
@@ -497,18 +589,45 @@ def _assign_hitters_viterbi_cv(
                 if tr_near_lbl and _side_of_player(str(tr_near_lbl).upper(), match_format) == "far":
                     em_far += 0.40
 
+        obs_win = (
+            shuttle_windows[i].get("obs") or []
+            if shuttle_windows is not None and i < len(shuttle_windows)
+            else []
+        )
+        obs_full = _slice_full_tracknet_post_hit_obs(full_tracknet, t_i, t_next)
+
+        rel_obs = obs_win if obs_win else obs_full
         rel_side, rel_lbl, rel_conf = (None, None, 0.0)
-        if shuttle_windows is not None and i < len(shuttle_windows):
-            obs = shuttle_windows[i].get("obs") or []
-            if obs:
-                rel_side, rel_lbl, rel_conf = infer_shuttle_release_side(
-                    obs, player_tracks, hit_f, match_format=match_format
-                )
+        if rel_obs:
+            rel_side, rel_lbl, rel_conf = infer_shuttle_release_side(
+                rel_obs, player_tracks, hit_f, match_format=match_format
+            )
         rel_cache.append((rel_side, rel_lbl, rel_conf))
         if rel_side == "near":
             em_near += 1.8 * rel_conf
         elif rel_side == "far":
             em_far += 1.8 * rel_conf
+
+        # Prefer unbiased full-clip arc over hitter-seeded Stage 3b window for flight direction
+        flight_obs = obs_full if len(obs_full) >= 3 else (obs_win if len(obs_win) >= 3 else [])
+        if flight_obs:
+            H_inv_f = (
+                H_inv_list[min(hit_f, len(H_inv_list) - 1)]
+                if H_inv_list
+                else None
+            )
+            flight_side, flight_conf = infer_shuttle_flight_side(
+                flight_obs,
+                player_tracks,
+                hit_frame=hit_f,
+                H_inv=H_inv_f,
+                match_format=match_format,
+                fps=fps_safe,
+            )
+            if flight_side == "near":
+                em_near += 2.1 * flight_conf
+            elif flight_side == "far":
+                em_far += 2.1 * flight_conf
 
         act = (
             query_swing_activity(swing_kinematics, t_i, half_win_before=0.16, half_win_after=0.14)
@@ -768,10 +887,11 @@ def _prune_boundary_dead_time_hits(
     swing_kinematics: Optional[Dict],
     fps: float,
     duration_sec: float,
+    match_format: str = "doubles",
 ) -> List[Dict]:
     """
-    Prune stationary pre-serve setup hits and post-rally dead-ball hits deterministically
-    using player court displacement and pose swing activity.
+    Prune stationary/walking pre-serve setup hits and post-rally dead-ball hits deterministically
+    using player court displacement, pose swing activity, and tight TrackNet launch proximity.
     """
     if len(hits) < 2:
         return hits
@@ -800,7 +920,23 @@ def _prune_boundary_dead_time_hits(
         max_li = max((float(d.get("lunge_impulse", 0.0)) for d in act.values()), default=0.0)
         return max_sc, max_ws, max_li
 
-    def _max_court_disp(t_lo: float, t_hi: float) -> Optional[float]:
+    def _has_tight_tn(item: Dict) -> bool:
+        tr = item.get("turnaround")
+        if not isinstance(tr, dict):
+            return False
+        if tr.get("nearest_player") is None or float(tr.get("conf", 0.0)) < 0.65:
+            return False
+        nd = tr.get("player_norm_d")
+        return nd is None or float(nd) <= 1.05
+
+    def _has_real_swing(max_sc: float, max_ws: float) -> bool:
+        return (max_ws >= 1.45) or (max_sc >= 1.15 and max_ws == 0.0)
+
+    def _max_court_disp(
+        t_lo: float,
+        t_hi: float,
+        only_side: Optional[str] = None,
+    ) -> Optional[float]:
         if not player_tracks:
             return None
         n_tr = len(player_tracks)
@@ -816,6 +952,8 @@ def _prune_boundary_dead_time_hits(
             if not isinstance(cur, dict):
                 continue
             for lbl, b_data in base.items():
+                if only_side in ("near", "far") and _side_of_player(lbl, match_format) != only_side:
+                    continue
                 if lbl in cur and "court_m" in b_data and "court_m" in cur[lbl]:
                     bx, by = b_data["court_m"]
                     cx, cy = cur[lbl]["court_m"]
@@ -834,9 +972,41 @@ def _prune_boundary_dead_time_hits(
     if clip_has_movement:
         while len(items) >= 2:
             t0 = float(items[0].get("t_sec", items[0].get("timestamp_sec", 0.0)))
+            t1 = float(items[1].get("t_sec", items[1].get("timestamp_sec", t0)))
+            dt_next = t1 - t0
+            opp_side = (
+                "far"
+                if _side_of_player(str(items[0].get("player_label", "P1")), match_format) == "near"
+                else "near"
+            )
             disp = _max_court_disp(t0, min(dur, t0 + 0.90))
-            max_sc, _, _ = _peak_kin(t0)
+            disp_opp = _max_court_disp(t0, min(dur, t0 + 1.10), only_side=opp_side)
+            max_sc, max_ws, _ = _peak_kin(t0)
+            tight_tn = _has_tight_tn(items[0])
+            sensors = items[0].get("sensors") or []
+
+            # L1: Stationary pre-serve
             if disp is not None and disp < 0.45 and max_sc < 0.65:
+                items.pop(0)
+            # L2: Walking pre-serve without real swing or tight on-court launch
+            elif (
+                t0 <= 2.50
+                and max_sc < 0.95
+                and max_ws < 1.35
+                and (not tight_tn)
+                and (
+                    (disp_opp is not None and disp_opp < 0.55)
+                    or (disp is not None and disp < 0.85)
+                    or dt_next > 1.85
+                )
+            ):
+                items.pop(0)
+            # L3: Very-early clip lead-in artifact
+            elif (
+                t0 < 0.60
+                and not (max_sc >= 1.10 and max_ws >= 1.45)
+                and not (len(sensors) >= 2 and tight_tn and dt_next <= 1.50)
+            ):
                 items.pop(0)
             else:
                 break
@@ -844,12 +1014,39 @@ def _prune_boundary_dead_time_hits(
     if players_kin:
         while len(items) >= 2:
             tl = float(items[-1].get("t_sec", items[-1].get("timestamp_sec", 0.0)))
-            if (dur - tl) > 4.50:
+            if (dur - tl) > 5.00:
                 break
             if not _has_pose_near(tl, tol=0.25):
                 break
-            max_sc, max_ws, max_li = _peak_kin(tl)
-            if max_sc < 0.65 and max_ws < 1.1 and max_li < 1.2:
+            max_sc, max_ws, _ = _peak_kin(tl)
+            tight_tn = _has_tight_tn(items[-1])
+            real_swing = _has_real_swing(max_sc, max_ws)
+
+            prev = items[-2]
+            tp = float(prev.get("t_sec", prev.get("timestamp_sec", tl)))
+            dt_prev = tl - tp
+            prev_sc, prev_ws, _ = _peak_kin(tp)
+            prev_real_swing = _has_real_swing(prev_sc, prev_ws)
+            prev_tight_tn = _has_tight_tn(prev)
+
+            is_tight_return = tight_tn and (
+                max_sc >= 0.50
+                or max_ws >= 0.95
+                or (dt_prev <= 1.15 and prev_real_swing)
+            )
+
+            # T1: Weak trailing ghost (lunge impulse alone does not save walking)
+            if (not real_swing) and (not is_tight_return):
+                items.pop()
+            # T2: Isolated post-dead-ball scoop/walk artifact after a dead-time gap
+            elif (
+                len(items) >= 3
+                and (dur - tp) <= 5.00
+                and (not tight_tn)
+                and max_ws < 2.20
+                and (not prev_real_swing)
+                and (not prev_tight_tn)
+            ):
                 items.pop()
             else:
                 break
@@ -897,12 +1094,18 @@ def detect_shots_deterministic(
         fps=fps_safe,
         total_frames=total_frames,
         shuttle_windows=None,
+        full_tracknet=full_tracknet,
     )
     _populate_shot_geometry(selected, player_tracks, fps_safe, total_frames, match_format)
 
     before_n = len(selected)
     selected = _prune_boundary_dead_time_hits(
-        selected, player_tracks, swing_kinematics, fps_safe, duration_sec
+        selected,
+        player_tracks,
+        swing_kinematics,
+        fps_safe,
+        duration_sec,
+        match_format=match_format,
     )
     if len(selected) != before_n:
         _populate_shot_geometry(selected, player_tracks, fps_safe, total_frames, match_format)
@@ -912,7 +1115,7 @@ def detect_shots_deterministic(
             mt_after = [
                 float(t)
                 for t in full_tracknet["moving_times"]
-                if last_t <= float(t) <= (last_t + 1.5)
+                if last_t <= float(t) <= (last_t + 0.65)
             ]
             end_raw = max(last_t + 0.5, (max(mt_after) + 0.25) if mt_after else (last_t + 0.8))
         else:
@@ -963,10 +1166,21 @@ def _classify_single_shot(
     # 2) Net shot: soft front-court/lunge exchange or soft low-speed front hit
     near_net_start = (start_zone == "front") or (dn_s <= 3.1)
     near_net_land = (land_zone == "front") or (dn_l <= 3.0)
+    front_to_front_net = (
+        start_zone == "front"
+        and land_zone == "front"
+        and dist_m <= 4.6
+        and (dt is None or dt >= 0.42)
+        and posture != "overhead"
+    )
     net_geom_ok = (
         start_zone == "front"
         and (land_zone == "front" or dist_m <= 4.6)
-        and not (has_ode and v0_f > 115.0)
+        and not (
+            has_ode
+            and v0_f > 115.0
+            and (land_zone != "front" or (dt is not None and dt < 0.42))
+        )
         and not (has_ode and z_max_f >= 3.2 and th_f >= 35.0 and dist_m > 4.2)
         and (posture != "overhead" or (dist_m <= 3.8 and (not has_ode or v0_f <= 100.0)))
     )
@@ -992,7 +1206,7 @@ def _classify_single_shot(
         and posture == "underhand"
         and (not has_ode or (v0_f <= 100.0 and (z_max is None or z_max_f <= 2.9)))
     )
-    if net_geom_ok or net_ode_ok or net_lunge_ode_ok or net_lunge_underhand_ok:
+    if front_to_front_net or net_geom_ok or net_ode_ok or net_lunge_ode_ok or net_lunge_underhand_ok:
         return "Net"
 
     # 2b) Explicit low-speed soft ODE rule (avoids misclassifying soft drops/nets as Lift/Clear)
@@ -1131,11 +1345,12 @@ def classify_shots_kinematics(
     match_format: str = "doubles",
     rally_start_sec: Optional[float] = None,
     rally_end_sec: Optional[float] = None,
+    full_tracknet: Optional[Dict] = None,
 ) -> Tuple[Dict, List[Dict]]:
     """
-    Refine hitter assignment using early shuttle release proximity, classify every shot
-    into the 7 BWF shot types via 2D drag ODE + image-plane arc features, apply physics
-    guardrails, and emit a Gemini-compatible result dictionary.
+    Refine hitter assignment using early shuttle release proximity and unbiased flight direction,
+    classify every shot into the 7 BWF shot types via 2D drag ODE + image-plane arc features,
+    apply physics guardrails, and emit a Gemini-compatible result dictionary.
     """
     fps_safe = max(1.0, float(fps))
     duration_sec = float(total_frames) / fps_safe if total_frames > 0 else 0.0
@@ -1152,7 +1367,7 @@ def classify_shots_kinematics(
             [],
         )
 
-    # Re-run pure-CV Viterbi incorporating TrackNetV3 early post-hit release proximity
+    # Re-run pure-CV Viterbi incorporating release proximity and unbiased post-hit flight direction
     _assign_hitters_viterbi_cv(
         hits=prepared_shots,
         match_format=match_format,
@@ -1161,6 +1376,8 @@ def classify_shots_kinematics(
         fps=fps_safe,
         total_frames=total_frames,
         shuttle_windows=shuttle_windows,
+        full_tracknet=full_tracknet,
+        H_inv_list=H_inv_list,
     )
     _populate_shot_geometry(prepared_shots, player_tracks, fps_safe, total_frames, match_format)
 
@@ -1194,6 +1411,29 @@ def classify_shots_kinematics(
             posture = str(rel_posture)
             s["contact_posture"] = posture
 
+        start_zone = _court_zone_for_y(float(s["start_y_m"]))
+        land_zone = _court_zone_for_y(float(s["landing_y_m"]))
+        d_net_start = abs(float(s["start_y_m"]) - NET_Y_M)
+        d_net_land = abs(float(s["landing_y_m"]) - NET_Y_M)
+        dist_m = float(s.get("dist_m", 0.0))
+        dt_val = float(s["dt_next"]) if (has_opp_next and s.get("dt_next") is not None) else None
+
+        if i == 0:
+            provisional_type = "Serve"
+        elif (
+            start_zone == "front"
+            and (land_zone == "front" or dist_m <= 4.6)
+            and (dt_val is None or dt_val >= 0.40)
+            and posture != "overhead"
+        ):
+            provisional_type = "Net"
+        elif land_zone == "rear" and (dt_val is None or dt_val >= 0.80):
+            provisional_type = "Clear" if posture == "overhead" else "Lift"
+        elif posture == "overhead" and start_zone in ("mid", "rear") and dt_val is not None and dt_val <= 0.65:
+            provisional_type = "Smash"
+        else:
+            provisional_type = "Drive"
+
         kin: Optional[Dict] = None
         has_ode = False
         if len(obs) >= 3 and H_inv_list:
@@ -1216,8 +1456,8 @@ def classify_shots_kinematics(
                 sy_m=float(s["start_y_m"]),
                 ex_m=float(s["landing_x_m"]),
                 ey_m=float(s["landing_y_m"]),
-                shot_type="Serve" if i == 0 else "Drive",
-                dt_flight=float(s["dt_next"]) if (has_opp_next and s.get("dt_next") is not None) else None,
+                shot_type=provisional_type,
+                dt_flight=dt_val,
                 start_posture=posture,
                 end_posture=str(end_posture),
                 has_opp_endpoint=has_opp_next,
@@ -1234,20 +1474,25 @@ def classify_shots_kinematics(
                 and raw_v0 is not None
                 and 18.0 <= float(raw_v0) <= 460.0
             )
+            if (
+                has_ode
+                and dist_m <= 5.0
+                and dt_val is not None
+                and dt_val >= 0.45
+                and float(raw_v0) > 240.0
+                and kin.get("theta_deg") is not None
+                and float(kin["theta_deg"]) <= 25.0
+            ):
+                has_ode = False
         kin_cache[i] = kin
         has_ode_flags[i] = has_ode
 
-        start_zone = _court_zone_for_y(float(s["start_y_m"]))
-        land_zone = _court_zone_for_y(float(s["landing_y_m"]))
-        d_net_start = abs(float(s["start_y_m"]) - NET_Y_M)
-        d_net_land = abs(float(s["landing_y_m"]) - NET_Y_M)
-        dt_val = float(s["dt_next"]) if (has_opp_next and s.get("dt_next") is not None) else None
         s["shot_type"] = _classify_single_shot(
             shot_idx=i,
             posture=posture,
             start_zone=start_zone,
             land_zone=land_zone,
-            dist_m=float(s.get("dist_m", 0.0)),
+            dist_m=dist_m,
             dt=dt_val,
             has_ode=has_ode,
             v0=kin.get("raw_speed_kmh") if kin else None,

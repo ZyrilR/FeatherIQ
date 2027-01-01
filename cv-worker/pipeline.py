@@ -2605,6 +2605,7 @@ def analyze_video(
                 match_format=match_format,
                 rally_start_sec=cv_r_start,
                 rally_end_sec=cv_r_end,
+                full_tracknet=full_tracknet,
             )
             shots, rally_start_sec, rally_end_sec = build_shots_and_speeds(
                 gemini_result=gemini_result,
