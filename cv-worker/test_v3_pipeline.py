@@ -2945,6 +2945,98 @@ class TestV4DeterministicCvDetector(unittest.TestCase):
         sides = [("near" if h["player_label"] in ("P1", "P2") else "far") for h in hits]
         self.assertEqual(sides, ["near", "far", "near", "far"])
 
+    def test_v43_frozen_preserves_post_viterbi_dedup_and_no_underhand_smash(self) -> None:
+        from cv_shot_detector import (
+            _classify_single_shot,
+            _dedup_post_viterbi_same_side_hits,
+            _prune_boundary_dead_time_hits,
+        )
+
+        # 1) Rule L0: Frozen-court pre-serve (disp < 0.35m) pruned even with strong pose/tight TN
+        fps = 30.0
+        dur = 12.0
+        n_frames = int(dur * fps)
+        tracks = []
+        for f_i in range(n_frames):
+            t_s = f_i / fps
+            p1_x = 2.0 if t_s < 2.0 else min(3.2, 2.0 + 1.0 * (t_s - 2.0))
+            tracks.append(
+                {
+                    "P1": {"court_m": (p1_x, 9.8)},
+                    "P3": {"court_m": (3.0, 3.0)},
+                }
+            )
+        swing_kin = {
+            "fps": fps,
+            "sampled_hz": 12.0,
+            "players": {
+                "P1": [
+                    {"t_sec": 0.20, "swing_score": 1.30, "wrist_speed": 1.80, "pose_posture": "underhand"},
+                    {"t_sec": 0.80, "swing_score": 1.10, "wrist_speed": 1.50, "pose_posture": "mid"},
+                    {"t_sec": 2.00, "swing_score": 0.90, "wrist_speed": 1.40, "pose_posture": "underhand"},
+                ],
+                "P3": [
+                    {"t_sec": 3.20, "swing_score": 1.20, "wrist_speed": 1.70, "pose_posture": "overhead"},
+                ],
+            },
+        }
+        hits_l0 = [
+            {"t_sec": 0.20, "timestamp_sec": 0.20, "player_label": "P1", "sensors": ["tracknet", "pose"], "turnaround": {"nearest_player": "P1", "conf": 0.85, "player_norm_d": 0.5}},
+            {"t_sec": 0.80, "timestamp_sec": 0.80, "player_label": "P3", "sensors": ["tracknet", "pose"], "turnaround": {"nearest_player": "P3", "conf": 0.80, "player_norm_d": 0.6}},
+            {"t_sec": 2.00, "timestamp_sec": 2.00, "player_label": "P1", "sensors": ["tracknet", "pose"], "turnaround": {"nearest_player": "P1", "conf": 0.80, "player_norm_d": 0.6}},
+            {"t_sec": 3.20, "timestamp_sec": 3.20, "player_label": "P3", "sensors": ["tracknet", "pose"], "turnaround": {"nearest_player": "P3", "conf": 0.80, "player_norm_d": 0.6}},
+        ]
+        pruned_l0 = _prune_boundary_dead_time_hits(hits_l0, tracks, swing_kin, fps, dur, match_format="doubles")
+        self.assertEqual([h["timestamp_sec"] for h in pruned_l0], [2.0, 3.2])
+
+        # 2) Post-Viterbi same-side < 0.65s dedup keeps stronger hit; keeps rapid 3-sensor >= 0.35s
+        dedup_in = [
+            {"t_sec": 13.13, "player_label": "P2", "score": 2.4, "sensors": ["audio", "pose"]},
+            {"t_sec": 13.57, "player_label": "P2", "score": 4.8, "sensors": ["tracknet", "audio", "pose"]},
+            {"t_sec": 14.00, "player_label": "P2", "score": 4.5, "sensors": ["tracknet", "audio", "pose"]},
+            {"t_sec": 14.50, "player_label": "P3", "score": 3.2, "sensors": ["tracknet", "pose"]},
+        ]
+        dedup_out = _dedup_post_viterbi_same_side_hits(dedup_in, match_format="doubles")
+        self.assertEqual([h["t_sec"] for h in dedup_out], [13.57, 14.0, 14.5])
+
+        # 3) Underhand & short same-side (< 2.2m) shots must NEVER classify as Smash
+        self.assertNotEqual(
+            _classify_single_shot(
+                shot_idx=7,
+                posture="underhand",
+                start_zone="rear",
+                land_zone="mid",
+                dist_m=8.5,
+                dt=0.45,
+                has_ode=True,
+                v0=360.0,
+                theta=2.0,
+                z_max=2.1,
+                arc={"has_arc": False},
+                d_net_start=5.5,
+                d_net_land=3.0,
+            ),
+            "Smash",
+        )
+        self.assertNotEqual(
+            _classify_single_shot(
+                shot_idx=8,
+                posture="overhead",
+                start_zone="mid",
+                land_zone="mid",
+                dist_m=0.8,
+                dt=0.45,
+                has_ode=True,
+                v0=340.0,
+                theta=-4.0,
+                z_max=2.4,
+                arc={"has_arc": False},
+                d_net_start=3.4,
+                d_net_land=3.6,
+            ),
+            "Smash",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
