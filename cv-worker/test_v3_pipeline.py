@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import os
 import subprocess
 import tempfile
 import unittest
@@ -1310,7 +1312,9 @@ class TestV36ShotCountNetAndLatency(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             dummy_mp4 = Path(tmpdir) / "preview.mp4"
             dummy_mp4.write_bytes(b"fake")
-            with mock.patch.dict("os.environ", {"GEMINI_API_KEY": "test-key"}, clear=False):
+            env_patch = {"GEMINI_API_KEY": "test-key"}
+            with mock.patch.dict("os.environ", env_patch, clear=False):
+                os.environ.pop("GEMINI_SHOT_MODEL", None)
                 with mock.patch("gemini_shots.genai.Client", _FakeClient):
                     res = analyze_shots_with_gemini(
                         preview_path=dummy_mp4,
@@ -1324,7 +1328,7 @@ class TestV36ShotCountNetAndLatency(unittest.TestCase):
                     )
 
         self.assertEqual(res["shots"], [])
-        self.assertEqual(seen_models[0], "gemini-3.5-flash")
+        self.assertEqual(seen_models[0], "gemini-3.5-flash-lite")
         self.assertEqual(seen_gen_cfg[0], {"thinking_level": "low"})
         self.assertGreaterEqual(len(seen_prompts), 1)
         p1_prompt = seen_prompts[0]
@@ -1722,35 +1726,86 @@ class TestPass3PhysicsAndViterbi(unittest.TestCase):
         self.assertLessEqual(kin["raw_speed_kmh"], 460.0)
         self.assertEqual(kin["provenance"], "tracked_drag_ode")
 
-    def test_select_pass2_windows_flash_lite_continuation_only(self) -> None:
-        from gemini_shots import _select_pass2_windows
+    def test_flash_lite_default_runs_full_pass2_audit(self) -> None:
+        calls: list[dict] = []
 
-        windows = [
-            {
-                "start_sec": 0.0,
-                "end_sec": 1.8,
-                "reason": "possible missed opening Serve on far side before shot #1",
-                "unused_peaks": [{"t_sec": 0.9, "strength": 5.0, "pose_confirmed": True}],
-            },
-            {
-                "start_sec": 8.0,
-                "end_sec": 10.5,
-                "reason": "rally continuation check: 2 unused impact candidate(s) after last logged shot #8 (7.50s)",
-                "unused_peaks": [{"t_sec": 8.4, "strength": 4.2, "pose_confirmed": False}],
-            },
-            {
-                "start_sec": 10.8,
-                "end_sec": 12.0,
-                "reason": "rally continuation check: 1 unused impact candidate(s) after last logged shot #8 (7.50s)",
-                "unused_peaks": [{"t_sec": 11.2, "strength": 2.1, "pose_confirmed": False}],
-            },
-        ]
-        # Full Flash keeps all windows
-        self.assertEqual(len(_select_pass2_windows(windows, "gemini-3.5-flash")), 3)
-        # flash-lite keeps only strong/pose-confirmed trailing continuation window
-        lite_wins = _select_pass2_windows(windows, "gemini-3.5-flash-lite")
-        self.assertEqual(len(lite_wins), 1)
-        self.assertEqual(lite_wins[0]["start_sec"], 8.0)
+        class _FakeFiles:
+            def upload(self, file, config):
+                return SimpleNamespace(name="files/abc", uri="https://example.invalid/p.mp4", state="ACTIVE")
+
+            def get(self, name):
+                return SimpleNamespace(name=name, uri="https://example.invalid/p.mp4", state="ACTIVE")
+
+            def delete(self, name):
+                return None
+
+        class _FakeInteractions:
+            def create(self, **kwargs):
+                calls.append(kwargs)
+                if len(calls) == 1:
+                    return SimpleNamespace(
+                        output_text=json.dumps(
+                            {
+                                "rally_start_sec": 1.0,
+                                "rally_end_sec": 6.0,
+                                "shots": [
+                                    {
+                                        "shot_number": 1,
+                                        "timestamp_sec": 1.0,
+                                        "player_label": "P1",
+                                        "shot_type": "Serve",
+                                        "contact_posture": "underhand",
+                                        "quality_score": 7.0,
+                                        "is_unforced_error": False,
+                                        "notes": "serve",
+                                    }
+                                ],
+                            }
+                        )
+                    )
+                return SimpleNamespace(
+                    output_text=json.dumps(
+                        {
+                            "missed_shots": [
+                                {
+                                    "timestamp_sec": 5.0,
+                                    "player_label": "P3",
+                                    "shot_type": "Lift",
+                                    "contact_posture": "underhand",
+                                    "quality_score": 6.5,
+                                    "is_unforced_error": False,
+                                    "notes": "missed in pass 1",
+                                }
+                            ],
+                            "drop_shot_numbers": [],
+                            "fix_shots": [],
+                        }
+                    )
+                )
+
+        class _FakeClient:
+            def __init__(self, *args, **kwargs):
+                self.files = _FakeFiles()
+                self.interactions = _FakeInteractions()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            dummy_mp4 = Path(tmpdir) / "preview.mp4"
+            dummy_mp4.write_bytes(b"fake")
+            with mock.patch.dict("os.environ", {"GEMINI_API_KEY": "test-key"}, clear=False):
+                os.environ.pop("GEMINI_SHOT_MODEL", None)
+                with mock.patch("gemini_shots.genai.Client", _FakeClient):
+                    res = analyze_shots_with_gemini(
+                        preview_path=dummy_mp4,
+                        duration_sec=10.0,
+                        match_format="doubles",
+                        players_tracked=["P1", "P2", "P3", "P4"],
+                        audio_peaks=[{"t_sec": 5.0, "strength": 5.0}],
+                    )
+
+        self.assertGreaterEqual(len(calls), 2)
+        self.assertEqual(calls[0]["model"], "gemini-3.5-flash-lite")
+        self.assertEqual(calls[1]["model"], "gemini-3.5-flash-lite")
+        self.assertTrue(any(abs(float(s["timestamp_sec"]) - 5.0) < 1e-3 for s in res["shots"]))
 
 
 if __name__ == "__main__":
