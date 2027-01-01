@@ -1086,8 +1086,9 @@ def _find_suspicious_gap_windows(
     opp_of_first = "far" if first_side == "near" else "near"
     first_type = _normalize_shot_type(str(first.get("shot_type", "")))
     if (first_type != "Serve" and first_t >= 1.2) or first_t >= 1.5:
-        early_peaks = [p for p in unused_peaks if max(0.0, first_t - 2.6) <= p["t_sec"] <= (first_t - 0.20)]
-        w_start = max(0.0, early_peaks[0]["t_sec"] - 0.30) if early_peaks else max(0.0, first_t - 2.6)
+        lookback = 4.5 if first_t >= 2.5 else 2.6
+        early_peaks = [p for p in unused_peaks if max(0.0, first_t - lookback) <= p["t_sec"] <= (first_t - 0.20)]
+        w_start = max(0.0, early_peaks[0]["t_sec"] - 0.30) if early_peaks else max(0.0, first_t - lookback)
         windows.append(
             {
                 "start_sec": round(w_start, 2),
@@ -1820,6 +1821,7 @@ Verification rules:
 - Check through the full clip — do NOT stop early if a spectator crosses the camera or a player is briefly occluded.
 - **ONLY include a candidate** if a player on THIS court ({', '.join(valid_players)}) visually swings, lunges, or contacts the shuttle within ±0.20s while the rally is actively in play.
 - **REJECT** candidates before the opening serve (standing ready stance), after dead ball (players walking/relaxing), or when no player on THIS court swings — **even if audio `snr` is high**.
+- Once the rally is actively underway (between opening serve and dead ball), DO include quiet or compact touches (soft low `Serve`, delicate front-court `Net` drops, subtle far-court `Lift`s) when a player reaches/lunges toward the shuttle or an alternating return is expected — especially in singles.
 - ALSO add any real quiet hit on THIS court (e.g. soft low serve or delicate front-court net touch) that had no candidate listed."""
         noise_rule = (
             "- Do NOT skip late-clip candidates just because of a brief camera obstruction — keep checking until the rally truly ends at dead ball."
@@ -2047,13 +2049,14 @@ Suspicious gap windows (check ONLY these windows for missed shots):
 
 Return JSON with:
 1. `drop_shot_numbers`: drop ANY Pass 1 shot where NO player on THIS court ({', '.join(valid_players)}) actually swings/contacts the shuttle at that timestamp (adjacent-court audio ghost, standing pre-serve ready stance, or post-rally walking/dead ball).
-2. `fix_shots`: audit EVERY remaining shot's `shot_type`, `contact_posture`, and `player_label` using the video + `zone` + `dt` + `pose` cues:
+2. `fix_shots`: include a shot ONLY if its Pass 1 `shot_type`, `contact_posture`, or `player_label` is CLEARLY WRONG — leave already-correct shots OUT of `fix_shots`!
    - Do NOT default everything to `Clear` or `Lift`.
+   - NEVER change a `Smash` into a `Clear` unless the shuttle clearly arcs high to the opponent's back baseline (`dt >= 0.85s`). Fast overhead attacks (`dt <= 0.70s`) are `Smash` or `Drive`, NOT `Clear`.
    - Steep fast downward overhead attack = `Smash` (NOT `Lift` or `Clear`).
    - Soft overhead shot from `mid`/`rear` landing in opponent's `front` zone = `Drop` (NOT `Clear` or `Lift`).
    - Delicate front-court touch near the net (`front->front` or low lunge near net) = `Net` (NOT `Lift` or `Drive`).
    - Fast flat mid-court exchange (`dt <= 0.65s`, `mid` posture) = `Drive` (NOT `Clear` or `Lift`).
-   - Only Shot #1 can be `Serve`.
+   - Only Shot #1 can be `Serve`. If you add an earlier opening `Serve` in `missed_shots` inside the pre-Shot-1 window, ALSO add a `fix_shots` entry changing the old Shot #1 from `Serve` to its true shot type (`Smash`/`Drive`/`Lift`/`Net`/`Drop`).
    - Verify Near ({'/'.join(near_side)}) vs Far ({'/'.join(far_side)}) alternation against visible racket swings and `pose` cues.
 3. `missed_shots`: ONLY add clearly missed real on-court hits inside the listed gap windows (if any), using the exact `t = XX.XXs` timestamp. Leave empty if gap windows is None."""
                 p2_label = f"Pass 2 lite refinement ({pass2_fps:.1f}fps preview)"
@@ -2120,6 +2123,17 @@ Return JSON with:
 
                 fix_items = p2_parsed.get("fix_shots") if isinstance(p2_parsed.get("fix_shots"), list) else []
                 fixed = 0
+                sorted_p1 = sorted(
+                    (s for s in pass1_shots if isinstance(s, dict) and s.get("shot_number") is not None),
+                    key=lambda s: float(s.get("timestamp_sec", 0.0)),
+                )
+                shot_dt_map: Dict[int, Optional[float]] = {}
+                for idx_dt, s_dt in enumerate(sorted_p1):
+                    sn_dt = int(s_dt["shot_number"])
+                    if idx_dt + 1 < len(sorted_p1):
+                        shot_dt_map[sn_dt] = float(sorted_p1[idx_dt + 1].get("timestamp_sec", 0.0)) - float(s_dt.get("timestamp_sec", 0.0))
+                    else:
+                        shot_dt_map[sn_dt] = None
                 by_num = {
                     int(s.get("shot_number", -1)): s
                     for s in pass1_shots
@@ -2135,27 +2149,47 @@ Return JSON with:
                     target = by_num.get(sn)
                     if target is None:
                         continue
+                    changed = False
                     new_lbl = str(fx.get("player_label") or "").strip().upper()
-                    if new_lbl in valid_player_set:
+                    if new_lbl in valid_player_set and new_lbl != str(target.get("player_label") or "").strip().upper():
                         target["player_label"] = new_lbl
+                        changed = True
                     if fx.get("shot_type"):
-                        target["shot_type"] = _normalize_shot_type(str(fx["shot_type"]))
+                        cur_type = _normalize_shot_type(str(target.get("shot_type") or ""))
+                        new_type = _normalize_shot_type(str(fx["shot_type"]))
+                        dt_sn = shot_dt_map.get(sn)
+                        block_smash_downgrade = (
+                            is_lite_model
+                            and cur_type == "Smash"
+                            and new_type == "Clear"
+                            and dt_sn is not None
+                            and dt_sn <= 0.75
+                        )
+                        if (not block_smash_downgrade) and new_type != cur_type:
+                            target["shot_type"] = new_type
+                            changed = True
                     new_pos = str(fx.get("contact_posture") or "").strip().lower()
-                    if new_pos in ("overhead", "mid", "underhand"):
+                    cur_pos = str(target.get("contact_posture") or "").strip().lower()
+                    if new_pos in ("overhead", "mid", "underhand") and new_pos != cur_pos:
                         target["contact_posture"] = new_pos
+                        changed = True
                     if fx.get("timestamp_sec") is not None:
                         try:
                             raw_fx_ts = float(fx["timestamp_sec"])
                             fx_wid = int(fx["window_id"]) if fx.get("window_id") is not None else None
                             resolved_fx_ts = _resolve_audit_timestamp(raw_fx_ts, fx_wid, window_map)
+                            cur_ts = float(target.get("timestamp_sec", 0.0))
                             if (
                                 resolved_fx_ts is not None
-                                and abs(resolved_fx_ts - float(target.get("timestamp_sec", resolved_fx_ts))) <= 0.25
+                                and abs(resolved_fx_ts - cur_ts) <= 0.25
+                                and abs(resolved_fx_ts - cur_ts) > 1e-3
                             ):
                                 target["timestamp_sec"] = round(resolved_fx_ts, 3)
+                                changed = True
                         except Exception:
                             pass
-                    fixed += 1
+                    if changed:
+                        fixed += 1
 
                 missed = p2_parsed.get("missed_shots") if isinstance(p2_parsed.get("missed_shots"), list) else []
                 added = 0
