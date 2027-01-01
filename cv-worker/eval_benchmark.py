@@ -344,9 +344,9 @@ def main() -> int:
     )
     parser.add_argument(
         "--shot-detector",
-        default="gemini",
+        default="cv",
         choices=["gemini", "cv"],
-        help="Shot detection backend: gemini (default) or cv (deterministic v4.0).",
+        help="Shot detection backend: cv (default, deterministic v4.3) or gemini (BYOK multimodal).",
     )
     parser.add_argument(
         "--report-json",

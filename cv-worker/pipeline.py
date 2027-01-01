@@ -54,7 +54,7 @@ from shuttle_window import track_shuttle_full_clip, track_shuttle_post_hit_windo
 
 
 def _resolve_shot_detector(shot_detector: Optional[str]) -> str:
-    raw = (shot_detector or os.getenv("FEATHERIQ_SHOT_DETECTOR", "gemini") or "gemini").strip().lower()
+    raw = (shot_detector or os.getenv("FEATHERIQ_SHOT_DETECTOR", "cv") or "cv").strip().lower()
     if raw not in ("gemini", "cv"):
         raise ValueError(f"Unsupported shot_detector '{raw}'. Expected 'gemini' or 'cv'.")
     return raw
@@ -2917,6 +2917,11 @@ def rerender_from_cache(
         )
     shots.sort(key=lambda s: (s.hit_frame, s.shot_number))
 
+    hud_footer = (
+        "SAM 2.1 + TRACKNETV3  DRAG PHYSICS EST."
+        if (data.get("summary") or {}).get("shot_detection_mode") == "cv_deterministic"
+        else "SAM 2.1 + GEMINI  DRAG PHYSICS EST."
+    )
     work_input_path, temp_norm_path = normalize_input_video_if_needed(video_path, output_path.parent)
     try:
         _render_hud_video(
@@ -2931,6 +2936,7 @@ def rerender_from_cache(
             width=width,
             height=height,
             total_frames=total_frames,
+            engine_footer=hud_footer,
         )
     finally:
         if temp_norm_path is not None:
@@ -3023,7 +3029,7 @@ if __name__ == "__main__":
         "--shot-detector",
         default="",
         choices=["", "gemini", "cv"],
-        help="Shot detection backend: gemini (default) or cv (deterministic v4.0).",
+        help="Shot detection backend: cv (default, deterministic v4.3) or gemini (BYOK multimodal).",
     )
     args = parser.parse_args()
 
