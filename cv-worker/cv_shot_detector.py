@@ -212,6 +212,8 @@ def _cluster_and_score_hit_candidates(
     if isinstance(full_tracknet, dict):
         for tr in full_tracknet.get("turnarounds") or []:
             t_tr = float(tr.get("t_sec", -1.0))
+            if float(tr.get("conf", 0.0)) < 0.45:
+                continue
             if 0.0 <= t_tr <= duration_sec and _in_active_span(t_tr):
                 cues.append((t_tr, "tracknet", dict(tr)))
 
@@ -316,7 +318,9 @@ def _cluster_and_score_hit_candidates(
 
         has_tn = turnaround is not None
         has_au = audio_peak is not None
-        has_po = (pose_peak is not None) or (best_pose_score >= 0.45)
+        # Require stronger pose confirmation when TrackNet does not corroborate (audio+pose)
+        po_thresh = 0.45 if has_tn else 0.65
+        has_po = (pose_peak is not None) or (best_pose_score >= po_thresh)
 
         n_sensors = int(has_tn) + int(has_au) + int(has_po)
         accept = False
@@ -325,7 +329,16 @@ def _cluster_and_score_hit_candidates(
         elif has_tn and turnaround is not None:
             ang = float(turnaround.get("angle_deg", 0.0))
             conf = float(turnaround.get("conf", 0.0))
-            if (ang >= 72.0 or ang >= 179.0) and turnaround.get("nearest_player") is not None and conf >= 0.35:
+            nd_ok = True
+            if "player_norm_d" in turnaround and turnaround["player_norm_d"] is not None:
+                nd_max = 1.60 if turnaround.get("is_launch_start") else 1.45
+                nd_ok = float(turnaround["player_norm_d"]) <= nd_max
+            if (
+                (ang >= 72.0 or ang >= 179.0)
+                and turnaround.get("nearest_player") is not None
+                and conf >= 0.55
+                and nd_ok
+            ):
                 accept = True
         elif has_po and (not has_tracknet_source) and (not has_audio_source) and best_pose_score >= 1.45:
             accept = True
@@ -389,7 +402,7 @@ def _select_alternating_rally_hits(
     candidates: List[Dict],
     duration_sec: float,
     full_tracknet: Optional[Dict] = None,
-    min_dt_opp: float = 0.24,
+    min_dt_opp: float = 0.28,
     min_dt_same: float = 0.65,
 ) -> Tuple[List[Dict], float, float]:
     """
@@ -472,6 +485,8 @@ def _assign_hitters_viterbi_cv(
         if isinstance(tr, dict):
             tr_side = str(tr.get("side") or "").lower()
             w_tr = 1.25 * max(0.4, min(1.0, float(tr.get("conf", 0.7))))
+            if tr.get("player_norm_d") is not None and float(tr["player_norm_d"]) > 1.40:
+                w_tr *= 0.5
             tr_near_lbl = tr.get("nearest_player")
             if tr_side == "near":
                 em_near += w_tr
@@ -505,9 +520,9 @@ def _assign_hitters_viterbi_cv(
             sc_near = max((float(act[sl].get("swing_score", 0.0)) for sl in near_slots if sl in act), default=0.0)
             sc_far = max((float(act[sl].get("swing_score", 0.0)) for sl in far_slots if sl in act), default=0.0)
             if sc_near >= 0.55 and sc_near >= 1.6 * max(0.05, sc_far):
-                em_near += min(1.6, 0.75 * sc_near)
+                em_near += min(2.4, 1.15 * sc_near)
             if sc_far >= 0.45 and sc_far >= 1.5 * max(0.05, sc_near):
-                em_far += min(1.6, 0.90 * sc_far)
+                em_far += min(2.0, 1.10 * sc_far)
 
         emissions.append((em_near, em_far))
 
@@ -520,7 +535,7 @@ def _assign_hitters_viterbi_cv(
         t_cur = float(hits[i].get("t_sec", hits[i].get("timestamp_sec", 0.0)))
         t_prv = float(hits[i - 1].get("t_sec", hits[i - 1].get("timestamp_sec", 0.0)))
         dt = t_cur - t_prv
-        same_pen = -2.4 if dt >= 0.35 else -0.9
+        same_pen = -1.35 if dt >= 0.35 else -0.50
         for cur in (0, 1):
             em = emissions[i][cur]
             cand_0 = dp[i - 1][0] + (same_pen if cur == 0 else 0.0) + em
@@ -747,6 +762,101 @@ def extract_image_plane_arc_features(
     }
 
 
+def _prune_boundary_dead_time_hits(
+    hits: List[Dict],
+    player_tracks: Optional[List[Dict[str, Dict]]],
+    swing_kinematics: Optional[Dict],
+    fps: float,
+    duration_sec: float,
+) -> List[Dict]:
+    """
+    Prune stationary pre-serve setup hits and post-rally dead-ball hits deterministically
+    using player court displacement and pose swing activity.
+    """
+    if len(hits) < 2:
+        return hits
+
+    fps_safe = max(1.0, float(fps))
+    dur = max(0.0, float(duration_sec))
+    players_kin = (
+        swing_kinematics.get("players")
+        if isinstance(swing_kinematics, dict) and isinstance(swing_kinematics.get("players"), dict)
+        else {}
+    )
+
+    def _has_pose_near(t_sec: float, tol: float = 0.25) -> bool:
+        for samples in players_kin.values():
+            for sm in samples:
+                if abs(float(sm.get("t_sec", -99.0)) - t_sec) <= tol:
+                    return True
+        return False
+
+    def _peak_kin(t_sec: float) -> Tuple[float, float, float]:
+        if not players_kin:
+            return 0.0, 0.0, 0.0
+        act = query_swing_activity(swing_kinematics, t_sec, half_win_before=0.16, half_win_after=0.16)
+        max_sc = max((float(d.get("swing_score", 0.0)) for d in act.values()), default=0.0)
+        max_ws = max((float(d.get("wrist_speed", 0.0)) for d in act.values()), default=0.0)
+        max_li = max((float(d.get("lunge_impulse", 0.0)) for d in act.values()), default=0.0)
+        return max_sc, max_ws, max_li
+
+    def _max_court_disp(t_lo: float, t_hi: float) -> Optional[float]:
+        if not player_tracks:
+            return None
+        n_tr = len(player_tracks)
+        f_lo = max(0, min(n_tr - 1, int(round(t_lo * fps_safe))))
+        f_hi = max(f_lo, min(n_tr - 1, int(round(t_hi * fps_safe))))
+        base = player_tracks[f_lo]
+        if not isinstance(base, dict) or not base:
+            return None
+        max_d = 0.0
+        has_pair = False
+        for f_i in range(f_lo + 1, f_hi + 1):
+            cur = player_tracks[f_i]
+            if not isinstance(cur, dict):
+                continue
+            for lbl, b_data in base.items():
+                if lbl in cur and "court_m" in b_data and "court_m" in cur[lbl]:
+                    bx, by = b_data["court_m"]
+                    cx, cy = cur[lbl]["court_m"]
+                    d = math.hypot(float(cx) - float(bx), float(cy) - float(by))
+                    if d > max_d:
+                        max_d = d
+                    has_pair = True
+        return max_d if has_pair else None
+
+    items = list(hits)
+    clip_has_movement = any(
+        (_max_court_disp(float(h.get("t_sec", h.get("timestamp_sec", 0.0))), min(dur, float(h.get("t_sec", h.get("timestamp_sec", 0.0))) + 0.90)) or 0.0) >= 0.45
+        for h in items
+    )
+
+    if clip_has_movement:
+        while len(items) >= 2:
+            t0 = float(items[0].get("t_sec", items[0].get("timestamp_sec", 0.0)))
+            disp = _max_court_disp(t0, min(dur, t0 + 0.90))
+            max_sc, _, _ = _peak_kin(t0)
+            if disp is not None and disp < 0.45 and max_sc < 0.65:
+                items.pop(0)
+            else:
+                break
+
+    if players_kin:
+        while len(items) >= 2:
+            tl = float(items[-1].get("t_sec", items[-1].get("timestamp_sec", 0.0)))
+            if (dur - tl) > 4.50:
+                break
+            if not _has_pose_near(tl, tol=0.25):
+                break
+            max_sc, max_ws, max_li = _peak_kin(tl)
+            if max_sc < 0.65 and max_ws < 1.1 and max_li < 1.2:
+                items.pop()
+            else:
+                break
+
+    return items
+
+
 def detect_shots_deterministic(
     full_tracknet: Optional[Dict],
     audio_peaks: Optional[List[Dict]],
@@ -790,6 +900,25 @@ def detect_shots_deterministic(
     )
     _populate_shot_geometry(selected, player_tracks, fps_safe, total_frames, match_format)
 
+    before_n = len(selected)
+    selected = _prune_boundary_dead_time_hits(
+        selected, player_tracks, swing_kinematics, fps_safe, duration_sec
+    )
+    if len(selected) != before_n:
+        _populate_shot_geometry(selected, player_tracks, fps_safe, total_frames, match_format)
+        r_start = round(max(0.0, float(selected[0]["timestamp_sec"])), 3)
+        last_t = float(selected[-1]["timestamp_sec"])
+        if isinstance(full_tracknet, dict) and full_tracknet.get("moving_times"):
+            mt_after = [
+                float(t)
+                for t in full_tracknet["moving_times"]
+                if last_t <= float(t) <= (last_t + 1.5)
+            ]
+            end_raw = max(last_t + 0.5, (max(mt_after) + 0.25) if mt_after else (last_t + 0.8))
+        else:
+            end_raw = last_t + 0.8
+        r_end = round(min(duration_sec, max(r_start, end_raw)), 3)
+
     for i, s in enumerate(selected):
         s["shot_type"] = "Serve" if i == 0 else "Drive"
         s["quality_score"] = 6.5
@@ -811,6 +940,8 @@ def _classify_single_shot(
     theta: Optional[float],
     z_max: Optional[float],
     arc: Dict,
+    d_net_start: Optional[float] = None,
+    d_net_land: Optional[float] = None,
 ) -> str:
     if shot_idx == 0:
         return "Serve"
@@ -825,7 +956,13 @@ def _classify_single_shot(
     th_f = float(theta) if theta is not None else 0.0
     z_max_f = float(z_max) if z_max is not None else 0.0
 
-    # 2) Net shot: soft front-court exchange or soft low-speed front hit
+    _zone_mid_d = {"front": 1.4, "mid": 3.4, "rear": 5.6}
+    dn_s = float(d_net_start) if d_net_start is not None else _zone_mid_d.get(start_zone, 3.4)
+    dn_l = float(d_net_land) if d_net_land is not None else _zone_mid_d.get(land_zone, 3.4)
+
+    # 2) Net shot: soft front-court/lunge exchange or soft low-speed front hit
+    near_net_start = (start_zone == "front") or (dn_s <= 3.1)
+    near_net_land = (land_zone == "front") or (dn_l <= 3.0)
     net_geom_ok = (
         start_zone == "front"
         and (land_zone == "front" or dist_m <= 4.6)
@@ -840,23 +977,48 @@ def _classify_single_shot(
         and (z_max is None or z_max_f <= 2.7)
         and land_zone != "rear"
     )
-    if net_geom_ok or net_ode_ok:
+    net_lunge_ode_ok = (
+        near_net_start
+        and has_ode
+        and v0_f <= 85.0
+        and (z_max is None or z_max_f <= 2.9)
+        and land_zone != "rear"
+        and (near_net_land or dist_m <= 5.2)
+    )
+    net_lunge_underhand_ok = (
+        near_net_start
+        and near_net_land
+        and dist_m <= 5.0
+        and posture == "underhand"
+        and (not has_ode or (v0_f <= 100.0 and (z_max is None or z_max_f <= 2.9)))
+    )
+    if net_geom_ok or net_ode_ok or net_lunge_ode_ok or net_lunge_underhand_ok:
         return "Net"
 
+    # 2b) Explicit low-speed soft ODE rule (avoids misclassifying soft drops/nets as Lift/Clear)
+    if (
+        has_ode
+        and v0_f <= 85.0
+        and (z_max is None or z_max_f <= 3.1)
+        and start_zone in ("mid", "rear")
+        and land_zone != "rear"
+    ):
+        return "Net" if (dn_s <= 3.3 and dist_m <= 5.2) else "Drop"
+
     # 3) Smash: high-speed downward mid/rear attack or fast overhead downward arc
-    if start_zone in ("mid", "rear"):
+    if start_zone in ("mid", "rear") and dn_s > 2.3:
         smash_ode_fast = (
             has_ode
-            and v0_f >= 210.0
-            and th_f <= 8.0
+            and v0_f >= 190.0
+            and th_f <= 10.0
             and (dt is None or dt <= 0.90)
             and (posture != "underhand" or (v0_f >= 245.0 and th_f <= 4.0))
         )
         smash_ode_steep = (
             posture == "overhead"
             and has_ode
-            and v0_f >= 165.0
-            and th_f <= 2.0
+            and v0_f >= 160.0
+            and th_f <= 4.0
             and (dt is None or dt <= 0.85)
         )
         smash_fallback = (
@@ -883,26 +1045,25 @@ def _classify_single_shot(
             return "Smash"
 
     # 4) Drop: soft overhead/mid stroke from mid/rear landing in opponent's forecourt
-    if start_zone in ("mid", "rear") and land_zone == "front":
+    if start_zone in ("mid", "rear") and (land_zone == "front" or dn_l <= 2.8):
         drop_ode = (
             posture != "underhand"
             and has_ode
-            and 45.0 <= v0_f <= 185.0
+            and 40.0 <= v0_f <= 185.0
             and th_f <= 26.0
             and (z_max is None or z_max_f <= 3.3)
         )
         drop_overhead = posture == "overhead" and (
             (not has_ode and (not has_arc or rise_norm <= 0.85))
-            or (dt is not None and 0.45 <= dt <= 1.25 and not (has_ode and v0_f >= 210.0))
+            or (dt is not None and 0.45 <= dt <= 1.35 and not (has_ode and v0_f >= 190.0))
         )
-        drop_rear_mid = (
-            start_zone == "rear"
-            and posture == "mid"
-            and (dt is None or dt >= 0.52)
-            and (not has_ode or (v0_f <= 175.0 and th_f <= 24.0))
+        drop_mid_posture = (
+            posture == "mid"
+            and (dt is None or dt >= 0.50)
+            and (not has_ode or (v0_f <= 175.0 and th_f <= 24.0 and (z_max is None or z_max_f <= 3.1)))
             and (not has_arc or rise_norm <= 0.75)
         )
-        if drop_ode or drop_overhead or drop_rear_mid:
+        if drop_ode or drop_overhead or drop_mid_posture:
             return "Drop"
 
     # 5) Drive: fast flat mid-court exchange
@@ -926,11 +1087,16 @@ def _classify_single_shot(
         return "Drive"
 
     # 6) Clear vs Lift: deep or high-arc shots separated by posture/zone
+    dt_deep_ok = (
+        dt is not None
+        and dt >= 0.75
+        and (land_zone == "rear" or not has_ode or v0_f >= 85.0 or z_max_f >= 3.0 or th_f >= 20.0)
+    )
     is_deep_or_high = (
         land_zone == "rear"
         or (has_ode and (z_max_f >= 3.0 or th_f >= 20.0))
         or (has_arc and (rise_norm >= 0.80 or arc_bulge_norm >= 0.30))
-        or (dt is not None and dt >= 0.75)
+        or dt_deep_ok
     )
     if is_deep_or_high:
         if start_zone == "front" or posture == "underhand":
@@ -1073,6 +1239,8 @@ def classify_shots_kinematics(
 
         start_zone = _court_zone_for_y(float(s["start_y_m"]))
         land_zone = _court_zone_for_y(float(s["landing_y_m"]))
+        d_net_start = abs(float(s["start_y_m"]) - NET_Y_M)
+        d_net_land = abs(float(s["landing_y_m"]) - NET_Y_M)
         dt_val = float(s["dt_next"]) if (has_opp_next and s.get("dt_next") is not None) else None
         s["shot_type"] = _classify_single_shot(
             shot_idx=i,
@@ -1086,6 +1254,8 @@ def classify_shots_kinematics(
             theta=kin.get("theta_deg") if kin else None,
             z_max=kin.get("z_max_m") if kin else None,
             arc=arc,
+            d_net_start=d_net_start,
+            d_net_land=d_net_land,
         )
 
     _validate_and_refine_shot_types(prepared_shots, match_format)
@@ -1094,6 +1264,9 @@ def classify_shots_kinematics(
         if has_ode_flags[i] and kin_cache[i] is not None:
             refined = _refine_shot_type_with_kinematics(s, kin_cache[i], i, has_opp_flags[i])
             if refined is not None and refined in ALL_SHOT_TYPES:
+                start_zone_i = _court_zone_for_y(float(s["start_y_m"]))
+                if refined == "Smash" and (s.get("shot_type") == "Net" or start_zone_i == "front"):
+                    continue
                 s["shot_type"] = refined
 
     # Re-enforce strict Serve invariant (i == 0 ONLY)
