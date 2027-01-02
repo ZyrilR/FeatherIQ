@@ -1857,6 +1857,8 @@ def _sanitize_wrist_sequence(
         if p_lw is None or p_rw is None or c_lw is None or c_rw is None:
             continue
         h_box = max(24.0, float(seq[i].get("h_box", 120.0)))
+        if h_box >= 140.0:
+            continue
         d_keep = math.hypot(c_lw[0] - p_lw[0], c_lw[1] - p_lw[1]) + math.hypot(
             c_rw[0] - p_rw[0], c_rw[1] - p_rw[1]
         )
@@ -1879,6 +1881,8 @@ def _sanitize_wrist_sequence(
                 if not (1e-3 < dt_l <= 0.28 and 1e-3 < dt_r <= 0.28):
                     continue
                 h_box = max(24.0, float(seq[i].get("h_box", 120.0)))
+                if h_box >= 140.0:
+                    continue
                 sp_l = math.hypot(wc[0] - wp[0], wc[1] - wp[1]) / (h_box * dt_l)
                 sp_r = math.hypot(wn[0] - wc[0], wn[1] - wc[1]) / (h_box * dt_r)
                 sp_lr = math.hypot(wn[0] - wp[0], wn[1] - wp[1]) / (h_box * (dt_l + dt_r))
