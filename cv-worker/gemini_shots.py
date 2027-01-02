@@ -3259,24 +3259,28 @@ def _refine_shot_type_with_kinematics(
     v0_f = float(v0)
     th_f = float(th)
     pos = str(s.get("contact_posture") or "mid")
-    sz = _court_zone_for_y(float(s.get("start_y_m", 6.7)))
-    lz = _court_zone_for_y(float(s.get("landing_y_m", 6.7)))
+    sy_f = float(s.get("start_y_m", 6.7))
+    ly_f = float(s.get("landing_y_m", 6.7))
+    sz = _court_zone_for_y(sy_f)
+    lz = _court_zone_for_y(ly_f)
+    dist_f = (
+        float(s["dist_m"])
+        if s.get("dist_m") is not None
+        else abs(ly_f - sy_f)
+    )
     dt = s.get("dt_next") if has_opp_next else None
 
-    # High-speed downward mid/rear attack -> Smash (also recovers Smash mislabeled as Lift)
-    if st in ("Drive", "Drop", "Clear", "Lift") and sz in ("mid", "rear"):
-        if (
-            pos in ("overhead", "mid")
-            and v0_f >= 235.0
-            and th_f <= 6.0
-            and (dt is None or float(dt) <= 0.85)
-        ) or (
-            pos == "underhand"
-            and v0_f >= 250.0
-            and th_f <= 4.0
-            and (dt is None or float(dt) <= 0.80)
-        ):
-            return "Smash"
+    # High-speed downward mid/rear attack -> Smash (never underhand or same-side short)
+    if (
+        st in ("Drive", "Drop", "Clear", "Lift")
+        and sz in ("mid", "rear")
+        and pos in ("overhead", "mid")
+        and dist_f >= 2.2
+        and v0_f >= 235.0
+        and th_f <= 6.0
+        and (dt is None or float(dt) <= 0.85)
+    ):
+        return "Smash"
 
     # Fast flat mid/rear drive -> Drive
     if (

@@ -1917,6 +1917,28 @@ class TestV310FlashLiteAccuracy(unittest.TestCase):
         kin_drive = {"med_err": 0.30, "raw_speed_kmh": 210.0, "theta_deg": 4.0, "z_max_m": 2.2}
         self.assertEqual(_refine_shot_type_with_kinematics(clear_drive, kin_drive, 4, True), "Drive")
 
+        # Underhand or short same-side (< 2.2m) lifts must NEVER upgrade to Smash
+        underhand_lift = {
+            "shot_type": "Lift",
+            "contact_posture": "underhand",
+            "start_y_m": 10.5,
+            "landing_y_m": 2.5,
+            "dt_next": 0.45,
+            "dist_m": 8.0,
+        }
+        kin_fast = {"med_err": 0.25, "raw_speed_kmh": 412.0, "theta_deg": 3.3, "z_max_m": 2.2}
+        self.assertNotEqual(_refine_shot_type_with_kinematics(underhand_lift, kin_fast, 5, True), "Smash")
+
+        short_same_side = {
+            "shot_type": "Lift",
+            "contact_posture": "mid",
+            "start_y_m": 10.0,
+            "landing_y_m": 10.4,
+            "dt_next": 0.45,
+            "dist_m": 0.47,
+        }
+        self.assertNotEqual(_refine_shot_type_with_kinematics(short_same_side, kin_fast, 6, False), "Smash")
+
     def test_validate_shot_types_clear_to_front_becomes_drop(self) -> None:
         shots = [
             {
