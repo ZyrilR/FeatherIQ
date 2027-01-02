@@ -654,7 +654,12 @@ def _assign_hitters_viterbi_cv(
         t_cur = float(hits[i].get("t_sec", hits[i].get("timestamp_sec", 0.0)))
         t_prv = float(hits[i - 1].get("t_sec", hits[i - 1].get("timestamp_sec", 0.0)))
         dt = t_cur - t_prv
-        same_pen = -1.35 if dt >= 0.35 else -0.50
+        if dt < 0.35:
+            same_pen = -0.50
+        elif dt <= 1.25:
+            same_pen = -1.35
+        else:
+            same_pen = -0.40
         for cur in (0, 1):
             em = emissions[i][cur]
             cand_0 = dp[i - 1][0] + (same_pen if cur == 0 else 0.0) + em
@@ -929,8 +934,18 @@ def _prune_boundary_dead_time_hits(
         nd = tr.get("player_norm_d")
         return nd is None or float(nd) <= 1.05
 
-    def _has_real_swing(max_sc: float, max_ws: float) -> bool:
-        return (max_ws >= 1.45) or (max_sc >= 1.15 and max_ws == 0.0)
+    def _has_real_swing_at(t_sec: float, only_side: Optional[str] = None) -> bool:
+        if not players_kin:
+            return False
+        act = query_swing_activity(swing_kinematics, t_sec, half_win_before=0.16, half_win_after=0.16)
+        for lbl, d in act.items():
+            if only_side in ("near", "far") and _side_of_player(lbl, match_format) != only_side:
+                continue
+            sc = float(d.get("swing_score", 0.0))
+            ws = float(d.get("wrist_speed", 0.0))
+            if (sc >= 0.90 and ws >= 1.45) or (sc >= 1.15 and ws == 0.0):
+                return True
+        return False
 
     def _max_court_disp(
         t_lo: float,
@@ -1023,13 +1038,15 @@ def _prune_boundary_dead_time_hits(
                 break
             max_sc, max_ws, _ = _peak_kin(tl)
             tight_tn = _has_tight_tn(items[-1])
-            real_swing = _has_real_swing(max_sc, max_ws)
+            real_swing = _has_real_swing_at(tl)
+            hitter_side = _side_of_player(str(items[-1].get("player_label", "P1")), match_format)
+            hitter_side_swing = _has_real_swing_at(tl, only_side=hitter_side)
+            disp_tail = _max_court_disp(tl, min(dur, tl + 0.90)) if clip_has_movement else None
 
             prev = items[-2]
             tp = float(prev.get("t_sec", prev.get("timestamp_sec", tl)))
             dt_prev = tl - tp
-            prev_sc, prev_ws, _ = _peak_kin(tp)
-            prev_real_swing = _has_real_swing(prev_sc, prev_ws)
+            prev_real_swing = _has_real_swing_at(tp)
             prev_tight_tn = _has_tight_tn(prev)
 
             is_tight_return = tight_tn and (
@@ -1046,9 +1063,18 @@ def _prune_boundary_dead_time_hits(
                 len(items) >= 3
                 and (dur - tp) <= 5.00
                 and (not tight_tn)
-                and max_ws < 2.20
+                and ((not hitter_side_swing) or max_ws < 2.20)
                 and (not prev_real_swing)
                 and (not prev_tight_tn)
+            ):
+                items.pop()
+            # T3: Frozen-court post-rally ghost with no swing on credited hitter's side
+            elif (
+                clip_has_movement
+                and (not tight_tn)
+                and (not hitter_side_swing)
+                and disp_tail is not None
+                and disp_tail < 0.45
             ):
                 items.pop()
             else:
@@ -1241,14 +1267,29 @@ def _classify_single_shot(
         and land_zone != "rear"
         and (near_net_land or dist_m <= 5.2)
     )
-    net_lunge_underhand_ok = (
-        near_net_start
-        and near_net_land
-        and dist_m <= 5.0
-        and posture == "underhand"
-        and (not has_ode or (v0_f <= 100.0 and (z_max is None or z_max_f <= 2.9)))
+    net_rally_end_ok = (
+        dt is None
+        and dn_s <= 2.6
+        and posture != "overhead"
+        and (not has_ode or (v0_f <= 105.0 and (z_max is None or z_max_f <= 3.0)))
+        and (not has_arc or rise_norm < 0.80)
     )
-    if front_to_front_net or net_geom_ok or net_ode_ok or net_lunge_ode_ok or net_lunge_underhand_ok:
+    net_lunge_underhand_ok = (
+        dn_s <= 3.65
+        and dn_l <= 3.30
+        and dist_m <= 6.8
+        and posture == "underhand"
+        and (not has_ode or (v0_f <= 105.0 and (z_max is None or z_max_f <= 2.95)))
+        and (not has_arc or rise_norm < 0.80)
+    )
+    if (
+        front_to_front_net
+        or net_geom_ok
+        or net_ode_ok
+        or net_lunge_ode_ok
+        or net_lunge_underhand_ok
+        or net_rally_end_ok
+    ):
         return "Net"
 
     # 2b) Explicit low-speed soft ODE rule (avoids misclassifying soft drops/nets as Lift/Clear)
@@ -1318,7 +1359,14 @@ def _classify_single_shot(
             and (not has_ode or (v0_f <= 175.0 and th_f <= 24.0 and (z_max is None or z_max_f <= 3.1)))
             and (not has_arc or rise_norm <= 0.75)
         )
-        if drop_ode or drop_overhead or drop_mid_posture:
+        drop_rear_to_tight_front = (
+            dn_s >= 4.2
+            and dn_l <= 2.2
+            and (dt is None or dt >= 0.50)
+            and (not has_ode or (v0_f <= 180.0 and th_f <= 26.0 and (z_max is None or z_max_f <= 3.2)))
+            and (not has_arc or rise_norm <= 0.80)
+        )
+        if drop_ode or drop_overhead or drop_mid_posture or drop_rear_to_tight_front:
             return "Drop"
 
     # 5) Drive: fast flat mid-court exchange

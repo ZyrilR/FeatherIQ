@@ -2637,12 +2637,14 @@ def _validate_and_refine_shot_types(
             continue
 
         # 6) Underhand Drop is physically a Net shot or Lift
+        #    (preserve rear-baseline -> tight-forecourt Drop where noisy far pose misreads posture)
         if st == "Drop" and posture == "underhand":
-            s["shot_type"] = (
-                "Net"
-                if (start_zone == "front" and (land_zone == "front" or dist_m <= 4.8))
-                else "Lift"
-            )
+            if not (start_zone == "rear" and abs(ly - NET_Y_M) <= 2.2):
+                s["shot_type"] = (
+                    "Net"
+                    if (start_zone == "front" and (land_zone == "front" or dist_m <= 4.8))
+                    else "Lift"
+                )
             continue
 
         # 7) Underhand Smash cannot be a downward smash
