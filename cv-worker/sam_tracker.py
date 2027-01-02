@@ -1819,19 +1819,21 @@ def _sanitize_wrist_sequence(
 ) -> Tuple[List[Optional[Tuple[float, float]]], List[Optional[Tuple[float, float]]]]:
     """
     Sanitize per-player wrist keypoints across a temporal sequence:
-      1. Scale-aware confidence threshold (stricter on small far-court boxes < 140px).
+      1. Scale-aware confidence threshold (0.28 on small far-court boxes < 140px, else 0.25).
       2. Anatomical reach filter (> 0.72 * h_box from same-side shoulder).
-      3. Left/Right wrist swap consistency pass.
-      4. 2-pass 3-point single-frame spike despiker.
+      3. Small-box (< 140px) Left/Right wrist swap consistency pass.
+      4. Small-box (< 140px) 2-pass 3-point confidence-aware / teleport-gated spike despiker.
     """
     n = len(seq)
     lw_seq: List[Optional[Tuple[float, float]]] = [None] * n
     rw_seq: List[Optional[Tuple[float, float]]] = [None] * n
+    lw_cf: List[float] = [0.0] * n
+    rw_cf: List[float] = [0.0] * n
 
     for i, item in enumerate(seq):
         h_box = max(24.0, float(item.get("h_box", 120.0)))
         kp = item.get("kp")
-        wrist_conf = 0.35 if h_box < 140.0 else 0.25
+        wrist_conf = 0.28 if h_box < 140.0 else 0.25
         lw = _extract_kp_pt(kp, 9, wrist_conf)
         rw = _extract_kp_pt(kp, 10, wrist_conf)
         ls = _extract_kp_pt(kp, 5, 0.22)
@@ -1846,6 +1848,10 @@ def _sanitize_wrist_sequence(
 
         lw_seq[i] = lw
         rw_seq[i] = rw
+        if lw is not None and kp is not None and len(kp[1]) > 9:
+            lw_cf[i] = float(kp[1][9])
+        if rw is not None and kp is not None and len(kp[1]) > 10:
+            rw_cf[i] = float(kp[1][10])
 
     # L/R swap consistency pass
     for i in range(1, n):
@@ -1867,9 +1873,10 @@ def _sanitize_wrist_sequence(
         )
         if d_swap < 0.72 * d_keep and d_keep > 0.25 * h_box:
             lw_seq[i], rw_seq[i] = c_rw, c_lw
+            lw_cf[i], rw_cf[i] = rw_cf[i], lw_cf[i]
 
     # 3-point single-frame spike despiker (2 passes per wrist channel)
-    for w_seq in (lw_seq, rw_seq):
+    for w_seq, w_cf in ((lw_seq, lw_cf), (rw_seq, rw_cf)):
         for _ in range(2):
             replacements: List[Tuple[int, Tuple[float, float]]] = []
             for i in range(1, n - 1):
@@ -1886,9 +1893,19 @@ def _sanitize_wrist_sequence(
                 sp_l = math.hypot(wc[0] - wp[0], wc[1] - wp[1]) / (h_box * dt_l)
                 sp_r = math.hypot(wn[0] - wc[0], wn[1] - wc[1]) / (h_box * dt_r)
                 sp_lr = math.hypot(wn[0] - wp[0], wn[1] - wp[1]) / (h_box * (dt_l + dt_r))
-                min_spike_sp = 1.20 if h_box < 140.0 else 1.80
-                ratio_cap = 0.42 if h_box < 160.0 else 0.30
-                if sp_l >= min_spike_sp and sp_r >= min_spike_sp and sp_lr <= ratio_cap * min(sp_l, sp_r):
+                c_conf = w_cf[i]
+                is_low_conf_spike = (
+                    (c_conf < 0.55)
+                    and (sp_l >= 1.80)
+                    and (sp_r >= 1.80)
+                    and (sp_lr <= 0.35 * min(sp_l, sp_r))
+                )
+                is_teleport_spike = (
+                    (sp_l >= 5.50)
+                    and (sp_r >= 5.50)
+                    and (sp_lr <= 0.25 * min(sp_l, sp_r))
+                )
+                if is_low_conf_spike or is_teleport_spike:
                     frac = dt_l / (dt_l + dt_r)
                     interp_pt = (
                         wp[0] + frac * (wn[0] - wp[0]),
