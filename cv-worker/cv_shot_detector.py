@@ -656,10 +656,10 @@ def _assign_hitters_viterbi_cv(
         dt = t_cur - t_prv
         if dt < 0.35:
             same_pen = -0.50
-        elif dt <= 1.25:
+        elif dt <= 1.40:
             same_pen = -1.35
         else:
-            same_pen = -0.40
+            same_pen = -0.95
         for cur in (0, 1):
             em = emissions[i][cur]
             cand_0 = dp[i - 1][0] + (same_pen if cur == 0 else 0.0) + em
@@ -1013,9 +1013,15 @@ def _prune_boundary_dead_time_hits(
                 and max_ws < 1.35
                 and (not tight_tn)
                 and (
-                    (disp_opp is not None and disp_opp < 0.55)
-                    or (disp is not None and disp < 0.85)
+                    (disp is not None and disp < 0.55)
                     or dt_next > 1.85
+                    or (
+                        t0 <= 1.60
+                        and (
+                            (disp_opp is not None and disp_opp < 0.55)
+                            or (disp is not None and disp < 0.85)
+                        )
+                    )
                 )
             ):
                 items.pop(0)
@@ -1072,7 +1078,7 @@ def _prune_boundary_dead_time_hits(
             elif (
                 clip_has_movement
                 and (not tight_tn)
-                and (not hitter_side_swing)
+                and ((not hitter_side_swing) or (items[-1].get("audio_peak") is None))
                 and disp_tail is not None
                 and disp_tail < 0.45
             ):
@@ -1086,7 +1092,7 @@ def _prune_boundary_dead_time_hits(
 def _dedup_post_viterbi_same_side_hits(
     hits: List[Dict],
     match_format: str,
-    max_dt: float = 0.65,
+    max_dt: float = 0.55,
     hard_min_dt: float = 0.35,
 ) -> List[Dict]:
     """
@@ -1516,6 +1522,14 @@ def classify_shots_kinematics(
             and posture != "overhead"
         ):
             provisional_type = "Net"
+        elif (
+            d_net_start <= 3.65
+            and d_net_land <= 3.30
+            and dist_m <= 6.8
+            and posture == "underhand"
+            and (dt_val is None or dt_val >= 0.45)
+        ):
+            provisional_type = "Net"
         elif land_zone == "rear" and (dt_val is None or dt_val >= 0.80):
             provisional_type = "Clear" if posture == "overhead" else "Lift"
         elif posture == "overhead" and start_zone in ("mid", "rear") and dt_val is not None and dt_val <= 0.65:
@@ -1572,6 +1586,8 @@ def classify_shots_kinematics(
                 and kin.get("theta_deg") is not None
                 and float(kin["theta_deg"]) <= 25.0
             ):
+                has_ode = False
+            if has_ode and posture == "underhand" and float(raw_v0) > 250.0:
                 has_ode = False
         kin_cache[i] = kin
         has_ode_flags[i] = has_ode
