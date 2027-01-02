@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import os
 import subprocess
 import tempfile
 import unittest
@@ -439,6 +441,8 @@ class TestHudRenderingV32(unittest.TestCase):
 
 class TestV33AccuracyUpgrades(unittest.TestCase):
     def _make_sample_homography(self, w: int = 1280, h: int = 720):
+        from gemini_shots import ALL_SHOT_TYPES
+
         corners = [[0.32, 0.36], [0.68, 0.36], [0.84, 0.90], [0.16, 0.90]]
         H = build_homography(corners, w, h, "full_doubles")
         H_inv = invert_homography(H, "full_doubles")
@@ -879,6 +883,8 @@ class TestV35ArchitecturalFixes(unittest.TestCase):
 
     def test_ode_fixed_length_residuals_never_crash_when_net_crossing_toggles(self) -> None:
         w, h = 1280, 720
+        from gemini_shots import ALL_SHOT_TYPES
+
         corners = [[0.32, 0.36], [0.68, 0.36], [0.84, 0.90], [0.16, 0.90]]
         H = build_homography(corners, w, h, "full_doubles")
         H_inv = invert_homography(H, "full_doubles")
@@ -934,6 +940,8 @@ class TestV35ArchitecturalFixes(unittest.TestCase):
 
         # 2) Tracked ODE must reject a 140+ km/h trajectory labeled as a delicate Net shot
         w, h = 1280, 720
+        from gemini_shots import ALL_SHOT_TYPES
+
         corners = [[0.32, 0.36], [0.68, 0.36], [0.84, 0.90], [0.16, 0.90]]
         H_inv = invert_homography(build_homography(corners, w, h, "full_doubles"), "full_doubles")
         sx, sy, ex, ey = 2.8, 8.2, 3.2, 4.8
@@ -1304,7 +1312,10 @@ class TestV36ShotCountNetAndLatency(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             dummy_mp4 = Path(tmpdir) / "preview.mp4"
             dummy_mp4.write_bytes(b"fake")
-            with mock.patch.dict("os.environ", {"GEMINI_API_KEY": "test-key"}, clear=False):
+            env_patch = {"GEMINI_API_KEY": "test-key"}
+            with mock.patch.dict("os.environ", env_patch, clear=False):
+                os.environ.pop("GEMINI_SHOT_MODEL", None)
+                os.environ.pop("GEMINI_THINKING_LEVEL", None)
                 with mock.patch("gemini_shots.genai.Client", _FakeClient):
                     res = analyze_shots_with_gemini(
                         preview_path=dummy_mp4,
@@ -1318,14 +1329,1738 @@ class TestV36ShotCountNetAndLatency(unittest.TestCase):
                     )
 
         self.assertEqual(res["shots"], [])
-        self.assertEqual(seen_models[0], "gemini-3.6-flash")
-        self.assertEqual(seen_gen_cfg[0], {"thinking_level": "low"})
+        self.assertEqual(seen_models[0], "gemini-3.5-flash-lite")
+        self.assertEqual(seen_gen_cfg[0], {"thinking_level": "medium"})
         self.assertGreaterEqual(len(seen_prompts), 1)
         p1_prompt = seen_prompts[0]
         self.assertNotIn("shuttle_reversal", p1_prompt)
         self.assertNotIn("0.07", p1_prompt)
         self.assertNotIn("visual_swing", p1_prompt)
         self.assertIn("NEVER label front-court net touches as `Drive`", p1_prompt)
+
+
+class TestPass1EvalFixes(unittest.TestCase):
+    def test_serve_invariant_forbids_serve_after_shot_one(self) -> None:
+        shots = [
+            {
+                "timestamp_sec": 1.0,
+                "player_label": "P3",
+                "shot_type": "Serve",
+                "contact_posture": "underhand",
+                "start_x_m": 3.0,
+                "start_y_m": 4.5,
+                "landing_x_m": 3.0,
+                "landing_y_m": 9.0,
+                "dt_next": 0.60,
+                "dist_m": 4.5,
+            },
+            {
+                "timestamp_sec": 1.6,
+                "player_label": "P1",
+                "shot_type": "Serve",
+                "contact_posture": "mid",
+                "start_x_m": 3.0,
+                "start_y_m": 9.0,
+                "landing_x_m": 3.0,
+                "landing_y_m": 2.0,
+                "dt_next": 0.55,
+                "dist_m": 7.0,
+            },
+            {
+                "timestamp_sec": 2.15,
+                "player_label": "P4",
+                "shot_type": "Serve",
+                "contact_posture": "overhead",
+                "start_x_m": 3.0,
+                "start_y_m": 2.0,
+                "landing_x_m": 3.0,
+                "landing_y_m": 11.5,
+                "dt_next": 0.90,
+                "dist_m": 9.5,
+            },
+        ]
+        refined = _validate_and_refine_shot_types(shots, match_format="doubles")
+        self.assertEqual(refined[0]["shot_type"], "Serve")
+        self.assertNotEqual(refined[1]["shot_type"], "Serve")
+        self.assertNotEqual(refined[2]["shot_type"], "Serve")
+        self.assertEqual(refined[1]["shot_type"], "Drive")
+        self.assertEqual(refined[2]["shot_type"], "Clear")
+
+    def test_trailing_continuation_windows_created_after_early_truncation(self) -> None:
+        pass1_shots = [
+            {"shot_number": 1, "timestamp_sec": 1.0, "player_label": "P3", "shot_type": "Serve"},
+            {"shot_number": 2, "timestamp_sec": 2.0, "player_label": "P1", "shot_type": "Drive"},
+        ]
+        peaks = [
+            {"t_sec": 1.0, "strength": 5.0, "pose_confirmed": True, "source": "audio+pose"},
+            {"t_sec": 2.0, "strength": 6.0, "pose_confirmed": True, "source": "audio+pose"},
+            {"t_sec": 4.5, "strength": 7.0, "pose_confirmed": True, "source": "audio+pose"},
+            {"t_sec": 5.4, "strength": 6.5, "pose_confirmed": True, "source": "audio+pose"},
+        ]
+        windows = _find_suspicious_gap_windows(
+            pass1_shots, peaks, duration_sec=10.0, match_format="doubles"
+        )
+        self.assertTrue(
+            any("rally continuation" in w["reason"] and w["start_sec"] <= 4.5 <= w["end_sec"] for w in windows),
+            f"Expected rally continuation window in {windows}",
+        )
+
+    def test_eval_benchmark_same_side_permutation_scoring(self) -> None:
+        from eval_benchmark import score_clip_predictions
+
+        gt_clip = {
+            "match_format": "doubles",
+            "shots": [
+                {"timestamp_sec": 1.0, "player_label": "P1", "shot_type": "Serve"},
+                {"timestamp_sec": 2.0, "player_label": "P3", "shot_type": "Drive"},
+                {"timestamp_sec": 3.0, "player_label": "P2", "shot_type": "Lift"},
+                {"timestamp_sec": 4.0, "player_label": "P4", "shot_type": "Smash"},
+            ],
+        }
+        # Swapped P1<->P2 and P3<->P4 without player_anchors
+        pred_shots = [
+            {"timestamp_sec": 1.02, "player_label": "P2", "shot_type": "Serve"},
+            {"timestamp_sec": 1.98, "player_label": "P4", "shot_type": "Drive"},
+            {"timestamp_sec": 3.01, "player_label": "P1", "shot_type": "Lift"},
+            {"timestamp_sec": 4.00, "player_label": "P3", "shot_type": "Smash"},
+        ]
+        sc = score_clip_predictions(gt_clip, pred_shots, {})
+        self.assertEqual(sc["hitter_acc"], 100.0)
+        self.assertEqual(sc["hitter_label_map"], {"P1": "P2", "P2": "P1", "P3": "P4", "P4": "P3"})
+
+
+class TestPass2OcclusionAndPreviewCrop(unittest.TestCase):
+    def test_mark_occluded_far_players_zeros_drift_and_hides_hud_marker(self) -> None:
+        from eval_benchmark import compute_occlusion_drift_pct
+        from sam_tracker import _mark_occluded_far_players
+
+        tracks = [
+            {
+                "P1": {"foot_px": (500.0, 620.0), "head_px": (500.0, 420.0), "court_m": (3.0, 10.0), "bbox": (450.0, 420.0, 550.0, 620.0), "observed": True, "obs_alpha": 1.0},
+                # P3 center/foot lies directly inside P1's bbox (occluded behind P1)
+                "P3": {"foot_px": (505.0, 490.0), "head_px": (505.0, 430.0), "court_m": (3.0, 3.0), "bbox": (485.0, 430.0, 525.0, 490.0), "observed": True, "obs_alpha": 1.0},
+                # P4 stands clearly beside P1 (not occluded)
+                "P4": {"foot_px": (700.0, 480.0), "head_px": (700.0, 420.0), "court_m": (4.5, 3.0), "bbox": (680.0, 420.0, 720.0, 480.0), "observed": True, "obs_alpha": 1.0},
+            }
+        ]
+        n_occ = _mark_occluded_far_players(tracks, match_format="doubles")
+        self.assertEqual(n_occ, 1)
+        self.assertFalse(tracks[0]["P3"]["observed"])
+        self.assertTrue(tracks[0]["P3"]["occluded"])
+        self.assertEqual(tracks[0]["P3"]["obs_alpha"], 0.0)
+        self.assertTrue(tracks[0]["P4"]["observed"])
+        self.assertEqual(compute_occlusion_drift_pct(tracks, "doubles"), 0.0)
+
+        # Verify _stabilize_hud_player_tracks preserves occluded alpha=0.0 and draw_hud skips marker
+        stab = _stabilize_hud_player_tracks(tracks, fps=30.0)
+        self.assertEqual(stab[0]["P3"]["obs_alpha"], 0.0)
+        self.assertFalse(stab[0]["P3"]["observed"])
+
+        from gemini_shots import ALL_SHOT_TYPES
+
+        corners = [[0.32, 0.36], [0.68, 0.36], [0.84, 0.90], [0.16, 0.90]]
+        H = build_homography(corners, 1280, 720, "full_doubles")
+        H_inv = invert_homography(H, "full_doubles")
+        img = np.zeros((720, 1280, 3), dtype=np.uint8)
+        out = draw_hud(
+            frame=img,
+            H_inv=H_inv,
+            player_positions_px={k: v["foot_px"] for k, v in stab[0].items()},
+            player_positions_m={k: v["court_m"] for k, v in stab[0].items()},
+            shot_type_counts={t: 0 for t in ALL_SHOT_TYPES},
+            active_shot=None,
+            shot_count=0,
+            t_sec=1.0,
+            rally_end_sec=10.0,
+            player_observed={k: v["observed"] for k, v in stab[0].items()},
+            player_heads_px={k: v["head_px"] for k, v in stab[0].items()},
+            player_alpha={"P1": 1.0, "P3": 0.0, "P4": 0.55},
+        )
+        self.assertEqual(out.shape, (720, 1280, 3))
+
+    def test_preview_court_crop_activates_on_pillarboxed_frame(self) -> None:
+        from gemini_shots import _compute_preview_court_crop
+
+        # Pillarboxed 1920x1080 where court sits inside center x in [0.35..0.65]
+        corners_pb = [[0.42, 0.35], [0.58, 0.35], [0.64, 0.85], [0.36, 0.85]]
+        H = build_homography(corners_pb, 1920, 1080, "full_singles")
+        H_inv = invert_homography(H, "full_singles")
+        cx0, cy0, cx1, cy1 = _compute_preview_court_crop(1920, 1080, H_inv, None)
+        self.assertGreater(cx0, 300)
+        self.assertLess(cx1, 1620)
+        self.assertEqual(cy0, 0)
+        self.assertEqual(cy1, 1080)
+        self.assertLess(cx1 - cx0, 0.78 * 1920)
+
+
+class TestPass3PhysicsAndViterbi(unittest.TestCase):
+    def _sample_h_inv(self, w: int = 1280, h: int = 720):
+        corners = [[0.32, 0.36], [0.68, 0.36], [0.84, 0.90], [0.16, 0.90]]
+        H = build_homography(corners, w, h, "full_doubles")
+        return invert_homography(H, "full_doubles")
+
+    def test_soft_l1_ode_handles_outlier_frame(self) -> None:
+        from shuttle_window import solve_shuttle_kinematics_from_observations
+
+        H_inv = self._sample_h_inv()
+        sx, sy, ex, ey = 3.0, 9.8, 3.0, 3.0
+        v0_true_mps = 80.0  # 288 km/h smash
+        t_arr, s_arr, z_arr, _ = _integrate_trajectory_2d(
+            v0_true_mps, np.radians(-6.0), 2.55, 0.60, step_s=0.005
+        )
+        obs = []
+        for idx, t_s in enumerate(np.linspace(0.02, 0.16, 8)):
+            s_i = float(np.interp(t_s, t_arr, s_arr))
+            z_i = float(np.interp(t_s, t_arr, z_arr))
+            proj = project_3d_court_to_image(H_inv, sx, sy - s_i, z_i)
+            u_i, v_i = float(proj[0]), float(proj[1])
+            if idx == 3:
+                u_i += 400.0  # extreme TrackNet outlier frame
+            obs.append((float(t_s), u_i, v_i, 0.9))
+
+        kin = solve_shuttle_kinematics_from_observations(
+            obs=obs,
+            H_inv_list=[H_inv],
+            fps=60.0,
+            hit_frame=0,
+            sx_m=sx,
+            sy_m=sy,
+            ex_m=ex,
+            ey_m=ey,
+            shot_type="Smash",
+            dt_flight=None,
+            start_posture="overhead",
+            end_posture="mid",
+            has_opp_endpoint=False,
+            log_fallback=False,
+        )
+        self.assertEqual(kin["provenance"], "tracked_drag_ode", f"Rejected: {kin}")
+        self.assertIsNotNone(kin["speed_kmh"])
+        v0_true_kmh = v0_true_mps * 3.6
+        self.assertLessEqual(abs(kin["speed_kmh"] - v0_true_kmh) / v0_true_kmh, 0.28)
+        self.assertLessEqual(abs(kin["theta_deg"] - (-6.0)), 1.5)
+        self.assertLessEqual(kin["med_err"], 0.05)
+
+    def test_viterbi_side_alignment_fixes_flash_lite_flips(self) -> None:
+        from gemini_shots import _align_shot_sides_viterbi
+
+        # Ground truth alternation: P1, P3, P1, P3, P1, P3 (near, far, near, far, near, far)
+        # flash-lite inverted shots #1, #2, #4
+        deduped = [
+            {"timestamp_sec": 1.0, "hit_frame": 30, "player_label": "P3", "shot_type": "Serve", "contact_posture": "underhand", "start_x_m": 3.0, "start_y_m": 4.0, "landing_x_m": 3.0, "landing_y_m": 9.0, "dt_next": 0.8, "dist_m": 5.0},
+            {"timestamp_sec": 1.8, "hit_frame": 54, "player_label": "P1", "shot_type": "Lift", "contact_posture": "underhand", "start_x_m": 3.0, "start_y_m": 9.0, "landing_x_m": 3.0, "landing_y_m": 3.0, "dt_next": 0.9, "dist_m": 6.0},
+            {"timestamp_sec": 2.7, "hit_frame": 81, "player_label": "P1", "shot_type": "Clear", "contact_posture": "overhead", "start_x_m": 3.0, "start_y_m": 9.5, "landing_x_m": 3.0, "landing_y_m": 3.0, "dt_next": 0.85, "dist_m": 6.5},
+            {"timestamp_sec": 3.55, "hit_frame": 106, "player_label": "P1", "shot_type": "Drop", "contact_posture": "overhead", "start_x_m": 3.0, "start_y_m": 9.5, "landing_x_m": 3.0, "landing_y_m": 4.5, "dt_next": 0.75, "dist_m": 5.0},
+            {"timestamp_sec": 4.3, "hit_frame": 129, "player_label": "P1", "shot_type": "Net", "contact_posture": "underhand", "start_x_m": 3.0, "start_y_m": 8.0, "landing_x_m": 3.0, "landing_y_m": 5.0, "dt_next": 0.7, "dist_m": 3.0},
+            {"timestamp_sec": 5.0, "hit_frame": 150, "player_label": "P3", "shot_type": "Lift", "contact_posture": "underhand", "start_x_m": 3.0, "start_y_m": 4.0, "landing_x_m": 3.0, "landing_y_m": 10.0, "dt_next": None, "dist_m": 6.0},
+        ]
+        # Minimal player_tracks & strong pose anchors on shots #0 (near), #2 (near), #4 (near)
+        base_frame = {
+            "P1": {"foot_px": (640.0, 620.0), "head_px": (640.0, 440.0), "court_m": (3.0, 9.5), "bbox": (590.0, 440.0, 690.0, 620.0)},
+            "P2": {"foot_px": (440.0, 620.0), "head_px": (440.0, 440.0), "court_m": (1.8, 9.5), "bbox": (390.0, 440.0, 490.0, 620.0)},
+            "P3": {"foot_px": (640.0, 320.0), "head_px": (640.0, 220.0), "court_m": (3.0, 3.0), "bbox": (610.0, 220.0, 670.0, 320.0)},
+            "P4": {"foot_px": (820.0, 320.0), "head_px": (820.0, 220.0), "court_m": (4.5, 3.0), "bbox": (790.0, 220.0, 850.0, 320.0)},
+        }
+        tracks = [base_frame for _ in range(180)]
+        swing_kin = {
+            "fps": 30.0,
+            "sampled_hz": 10.0,
+            "players": {
+                "P1": [
+                    {"t_sec": 1.0, "swing_score": 1.6, "wrist_speed": 2.0, "lunge_impulse": 0.4, "pose_posture": "underhand"},
+                    {"t_sec": 2.7, "swing_score": 1.8, "wrist_speed": 2.2, "lunge_impulse": 0.6, "pose_posture": "overhead"},
+                    {"t_sec": 4.3, "swing_score": 1.5, "wrist_speed": 1.9, "lunge_impulse": 0.8, "pose_posture": "underhand"},
+                ],
+                "P3": [
+                    {"t_sec": 1.8, "swing_score": 0.9, "wrist_speed": 1.2, "lunge_impulse": 0.4, "pose_posture": "underhand"},
+                    {"t_sec": 5.0, "swing_score": 1.1, "wrist_speed": 1.3, "lunge_impulse": 0.5, "pose_posture": "underhand"},
+                ],
+            },
+        }
+        flipped = _align_shot_sides_viterbi(
+            deduped=deduped,
+            match_format="doubles",
+            player_tracks=tracks,
+            swing_kinematics=swing_kin,
+            shuttle_windows=None,
+            model_used="gemini-3.5-flash-lite",
+            total_frames=180,
+            fps=30.0,
+        )
+        self.assertGreaterEqual(flipped, 3)
+        sides = [("near" if s["player_label"] in ("P1", "P2") else "far") for s in deduped]
+        self.assertEqual(sides, ["near", "far", "near", "far", "near", "far"])
+
+    def test_kinematics_refines_mislabeled_smash_and_accepts_speed_no_endpoint_fallback(self) -> None:
+        from gemini_shots import build_shots_and_speeds
+        from pipeline import ShotEvent
+
+        H_inv = self._sample_h_inv()
+        sx, sy, ex, ey = 3.0, 11.0, 3.0, 2.0
+        v0_true_mps = 94.4  # ~340 km/h smash, outside Drive upper bound 320 km/h
+        t_arr, s_arr, z_arr, _ = _integrate_trajectory_2d(
+            v0_true_mps, np.radians(-5.0), 2.45, 0.60, step_s=0.005
+        )
+        # Compute physically consistent flight time to opponent's court position
+        dist_m = abs(sy - ey)
+        d_eff = max(0.8, dist_m - min(1.05, 0.22 * dist_m))
+        dt_true = float(np.interp(d_eff, s_arr, t_arr))
+        obs_smash = []
+        for t_s in np.linspace(0.015, 0.14, 8):
+            s_i = float(np.interp(t_s, t_arr, s_arr))
+            z_i = float(np.interp(t_s, t_arr, z_arr))
+            proj = project_3d_court_to_image(H_inv, sx, sy - s_i, z_i)
+            obs_smash.append((float(t_s), float(proj[0]), float(proj[1]), 0.9))
+
+        prepared = [
+            {
+                "timestamp_sec": 1.0,
+                "hit_frame": 60,
+                "end_frame": int(round((1.0 + dt_true) * 60.0)),
+                "player_label": "P1",
+                "shot_type": "Drive",  # mislabeled by Gemini
+                "quality_score": 8.0,
+                "is_unforced_error": False,
+                "contact_posture": "overhead",
+                "notes": "fast flat hit",
+                "start_x_m": sx,
+                "start_y_m": sy,
+                "landing_x_m": ex,
+                "landing_y_m": ey,
+                "dt_next": dt_true,
+                "dist_m": dist_m,
+            },
+            {
+                "timestamp_sec": 1.0 + dt_true,
+                "hit_frame": int(round((1.0 + dt_true) * 60.0)),
+                "end_frame": 150,
+                "player_label": "P3",
+                "shot_type": "Lift",
+                "quality_score": 6.5,
+                "is_unforced_error": False,
+                "contact_posture": "underhand",
+                "notes": "untracked return",
+                "start_x_m": ex,
+                "start_y_m": ey,
+                "landing_x_m": sx,
+                "landing_y_m": sy,
+                "dt_next": 0.95,
+                "dist_m": dist_m,
+            },
+            {
+                "timestamp_sec": 1.95 + dt_true,
+                "hit_frame": int(round((1.95 + dt_true) * 60.0)),
+                "end_frame": 190,
+                "player_label": "P1",
+                "shot_type": "Clear",
+                "quality_score": 6.5,
+                "is_unforced_error": False,
+                "contact_posture": "overhead",
+                "notes": "final shot",
+                "start_x_m": sx,
+                "start_y_m": sy,
+                "landing_x_m": ex,
+                "landing_y_m": ey,
+                "dt_next": None,
+                "dist_m": dist_m,
+            },
+        ]
+        shuttle_wins = [
+            {"obs": obs_smash, "source": "tracknet", "wrist_px": None},
+            {"obs": [], "source": "none", "wrist_px": None},
+            {"obs": [], "source": "none", "wrist_px": None},
+        ]
+        events, _, _ = build_shots_and_speeds(
+            gemini_result={"_model_used": "gemini-3.5-flash", "rally_start_sec": 1.0, "rally_end_sec": 2.55},
+            player_tracks=[],
+            audio_peaks=[],
+            fps=60.0,
+            total_frames=200,
+            match_format="doubles",
+            shot_event_cls=ShotEvent,
+            shuttle_windows=shuttle_wins,
+            H_inv_list=[H_inv] * 200,
+            prepared_shots=prepared,
+        )
+        self.assertEqual(events[0].shot_type, "Smash")
+        self.assertEqual(events[0].speed_provenance, "tracked_drag_ode")
+        self.assertIsNotNone(events[0].speed_kmh)
+        self.assertGreaterEqual(events[0].speed_kmh, 235.0)
+        # Untracked shot #2 must NOT emit noisy endpoint-only drag_launch_est
+        self.assertIsNone(events[1].speed_kmh)
+        self.assertEqual(events[1].speed_provenance, "unavailable")
+
+    def test_ode_v0_upper_bound_capped_inside_smash_envelope(self) -> None:
+        from shuttle_window import solve_shuttle_kinematics_from_observations
+
+        H_inv = self._sample_h_inv()
+        sx, sy, ex, ey = 3.0, 10.8, 3.0, 2.2
+        # Synthesize an ultra-fast 140 m/s (504 km/h) smash that previously hit 145 m/s -> speed_oob
+        t_arr, s_arr, z_arr, _ = _integrate_trajectory_2d(
+            140.0, np.radians(-6.0), 2.55, 0.50, step_s=0.005
+        )
+        obs = []
+        for t_s in np.linspace(0.015, 0.12, 8):
+            s_i = float(np.interp(t_s, t_arr, s_arr))
+            z_i = float(np.interp(t_s, t_arr, z_arr))
+            proj = project_3d_court_to_image(H_inv, sx, sy - s_i, z_i)
+            obs.append((float(t_s), float(proj[0]), float(proj[1]), 0.9))
+
+        kin = solve_shuttle_kinematics_from_observations(
+            obs=obs,
+            H_inv_list=[H_inv],
+            fps=60.0,
+            hit_frame=0,
+            sx_m=sx,
+            sy_m=sy,
+            ex_m=ex,
+            ey_m=ey,
+            shot_type="Smash",
+            dt_flight=None,
+            start_posture="overhead",
+            end_posture="underhand",
+            has_opp_endpoint=False,
+            log_fallback=False,
+        )
+        self.assertNotEqual(kin["reject_reason"], "speed_oob")
+        self.assertIsNotNone(kin["raw_speed_kmh"])
+        self.assertLessEqual(kin["raw_speed_kmh"], 460.0)
+        self.assertEqual(kin["provenance"], "tracked_drag_ode")
+
+    def test_flash_lite_default_runs_full_pass2_audit(self) -> None:
+        calls: list[dict] = []
+        upload_count = 0
+
+        class _FakeFiles:
+            def upload(self, file, config):
+                nonlocal upload_count
+                upload_count += 1
+                return SimpleNamespace(name="files/abc", uri="https://example.invalid/p.mp4", state="ACTIVE")
+
+            def get(self, name):
+                return SimpleNamespace(name=name, uri="https://example.invalid/p.mp4", state="ACTIVE")
+
+            def delete(self, name):
+                return None
+
+        class _FakeInteractions:
+            def create(self, **kwargs):
+                calls.append(kwargs)
+                if len(calls) == 1:
+                    return SimpleNamespace(
+                        output_text=json.dumps(
+                            {
+                                "rally_start_sec": 1.0,
+                                "rally_end_sec": 6.0,
+                                "shots": [
+                                    {
+                                        "shot_number": 1,
+                                        "timestamp_sec": 1.0,
+                                        "player_label": "P1",
+                                        "shot_type": "Serve",
+                                        "contact_posture": "underhand",
+                                        "quality_score": 7.0,
+                                        "is_unforced_error": False,
+                                        "notes": "serve",
+                                    },
+                                    {
+                                        "shot_number": 2,
+                                        "timestamp_sec": 2.4,
+                                        "player_label": "P3",
+                                        "shot_type": "Lift",
+                                        "contact_posture": "overhead",
+                                        "quality_score": 6.0,
+                                        "is_unforced_error": False,
+                                        "notes": "mislabeled smash",
+                                    },
+                                    {
+                                        "shot_number": 3,
+                                        "timestamp_sec": 8.9,
+                                        "player_label": "P2",
+                                        "shot_type": "Drive",
+                                        "contact_posture": "mid",
+                                        "quality_score": 5.0,
+                                        "is_unforced_error": False,
+                                        "notes": "post-rally ghost",
+                                    },
+                                ],
+                            }
+                        )
+                    )
+                return SimpleNamespace(
+                    output_text=json.dumps(
+                        {
+                            "missed_shots": [
+                                {
+                                    "timestamp_sec": 5.0,
+                                    "player_label": "P3",
+                                    "shot_type": "Lift",
+                                    "contact_posture": "underhand",
+                                    "quality_score": 6.5,
+                                    "is_unforced_error": False,
+                                    "notes": "missed in pass 1",
+                                }
+                            ],
+                            "drop_shot_numbers": [3],
+                            "fix_shots": [
+                                {
+                                    "shot_number": 2,
+                                    "player_label": "P3",
+                                    "shot_type": "Smash",
+                                    "contact_posture": "overhead",
+                                }
+                            ],
+                        }
+                    )
+                )
+
+        class _FakeClient:
+            def __init__(self, *args, **kwargs):
+                self.files = _FakeFiles()
+                self.interactions = _FakeInteractions()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            dummy_mp4 = Path(tmpdir) / "preview.mp4"
+            dummy_mp4.write_bytes(b"fake")
+            src_mp4 = Path(tmpdir) / "source.mp4"
+            src_mp4.write_bytes(b"fake-src")
+            with mock.patch.dict("os.environ", {"GEMINI_API_KEY": "test-key"}, clear=False):
+                os.environ.pop("GEMINI_SHOT_MODEL", None)
+                os.environ.pop("GEMINI_THINKING_LEVEL", None)
+                with mock.patch("gemini_shots.genai.Client", _FakeClient):
+                    res = analyze_shots_with_gemini(
+                        preview_path=dummy_mp4,
+                        duration_sec=10.0,
+                        match_format="doubles",
+                        players_tracked=["P1", "P2", "P3", "P4"],
+                        audio_peaks=[{"t_sec": 5.0, "strength": 5.0}],
+                        source_video_path=src_mp4,
+                    )
+
+        self.assertGreaterEqual(len(calls), 2)
+        self.assertEqual(upload_count, 1)  # reuses Pass 1 preview URI (no audit reel upload)
+        self.assertEqual(calls[0]["model"], "gemini-3.5-flash-lite")
+        self.assertEqual(calls[0]["generation_config"], {"thinking_level": "medium"})
+        self.assertEqual(calls[1]["model"], "gemini-3.5-flash-lite")
+        p2_text = next(p["text"] for p in calls[1]["input"] if p.get("type") == "text")
+        self.assertIn("#1 t=", p2_text)
+        self.assertIn("player=P1(near)", p2_text)
+        self.assertTrue(any(abs(float(s["timestamp_sec"]) - 5.0) < 1e-3 for s in res["shots"]))
+        self.assertFalse(any(abs(float(s["timestamp_sec"]) - 8.9) < 1e-3 for s in res["shots"]))
+        shot2 = next(s for s in res["shots"] if abs(float(s["timestamp_sec"]) - 2.4) < 1e-3)
+        self.assertEqual(shot2["shot_type"], "Smash")
+
+
+class TestV310FlashLiteAccuracy(unittest.TestCase):
+    def test_stationary_boundary_ghosts_pruned_despite_loud_offcourt_audio(self) -> None:
+        fps = 30.0
+        dur = 20.8
+        n_frames = int(dur * fps)
+        tracks = []
+        for f_i in range(n_frames):
+            t_s = f_i / fps
+            p2_x = 4.4 if t_s <= 4.55 else (min(5.3, 4.4 + (t_s - 4.55) * 1.4) if t_s < 16.0 else 4.8)
+            tracks.append(
+                {
+                    "P1": {"court_m": (1.8, 10.4)},
+                    "P2": {"court_m": (p2_x, 9.2)},
+                    "P3": {"court_m": (1.8, 3.0)},
+                    "P4": {"court_m": (4.4, 3.2)},
+                }
+            )
+        swing_kin = {
+            "fps": fps,
+            "sampled_hz": 15.0,
+            "players": {
+                "P1": [
+                    {"t_sec": 0.16, "swing_score": 0.10, "wrist_speed": 0.2, "lunge_impulse": 0.1},
+                    {"t_sec": 4.5, "swing_score": 0.30, "wrist_speed": 0.4, "lunge_impulse": 0.2},
+                    {"t_sec": 11.0, "swing_score": 1.35, "wrist_speed": 2.1, "lunge_impulse": 0.9},
+                    {"t_sec": 17.5, "swing_score": 0.12, "wrist_speed": 0.2, "lunge_impulse": 0.1},
+                ],
+                "P4": [
+                    {"t_sec": 0.16, "swing_score": 0.08, "wrist_speed": 0.1, "lunge_impulse": 0.1},
+                    {"t_sec": 4.5, "swing_score": 0.35, "wrist_speed": 0.5, "lunge_impulse": 0.2},
+                    {"t_sec": 17.5, "swing_score": 0.10, "wrist_speed": 0.1, "lunge_impulse": 0.1},
+                ],
+            },
+        }
+        shots = [
+            {"timestamp_sec": 0.16, "player_label": "P3", "shot_type": "Serve", "peak_strength": 5.5},
+            {"timestamp_sec": 4.5, "player_label": "P4", "shot_type": "Serve", "peak_strength": 0.0},
+            {"timestamp_sec": 11.0, "player_label": "P1", "shot_type": "Smash", "peak_strength": 4.8},
+            {"timestamp_sec": 17.5, "player_label": "P2", "shot_type": "Drive", "peak_strength": 5.5},
+        ]
+        pruned = _prune_stationary_boundary_ghosts(shots, tracks, swing_kin, fps, dur)
+        self.assertEqual([s["timestamp_sec"] for s in pruned], [4.5, 11.0])
+
+    def test_kinematics_upgrades_mislabeled_lift_to_smash_and_clear_to_drive(self) -> None:
+        from gemini_shots import _refine_shot_type_with_kinematics
+
+        lift_smash = {
+            "shot_type": "Lift",
+            "contact_posture": "overhead",
+            "start_y_m": 10.5,
+            "landing_y_m": 2.5,
+            "dt_next": 0.52,
+        }
+        kin_smash = {"med_err": 0.25, "raw_speed_kmh": 310.0, "theta_deg": -6.0, "z_max_m": 2.5}
+        self.assertEqual(_refine_shot_type_with_kinematics(lift_smash, kin_smash, 3, True), "Smash")
+
+        clear_drive = {
+            "shot_type": "Clear",
+            "contact_posture": "mid",
+            "start_y_m": 9.8,
+            "landing_y_m": 3.0,
+            "dt_next": 0.50,
+        }
+        kin_drive = {"med_err": 0.30, "raw_speed_kmh": 210.0, "theta_deg": 4.0, "z_max_m": 2.2}
+        self.assertEqual(_refine_shot_type_with_kinematics(clear_drive, kin_drive, 4, True), "Drive")
+
+        # Underhand or short same-side (< 2.2m) lifts must NEVER upgrade to Smash
+        underhand_lift = {
+            "shot_type": "Lift",
+            "contact_posture": "underhand",
+            "start_y_m": 10.5,
+            "landing_y_m": 2.5,
+            "dt_next": 0.45,
+            "dist_m": 8.0,
+        }
+        kin_fast = {"med_err": 0.25, "raw_speed_kmh": 412.0, "theta_deg": 3.3, "z_max_m": 2.2}
+        self.assertNotEqual(_refine_shot_type_with_kinematics(underhand_lift, kin_fast, 5, True), "Smash")
+
+        short_same_side = {
+            "shot_type": "Lift",
+            "contact_posture": "mid",
+            "start_y_m": 10.0,
+            "landing_y_m": 10.4,
+            "dt_next": 0.45,
+            "dist_m": 0.47,
+        }
+        self.assertNotEqual(_refine_shot_type_with_kinematics(short_same_side, kin_fast, 6, False), "Smash")
+
+    def test_validate_shot_types_clear_to_front_becomes_drop(self) -> None:
+        shots = [
+            {
+                "timestamp_sec": 1.0,
+                "player_label": "P1",
+                "shot_type": "Serve",
+                "contact_posture": "underhand",
+                "start_x_m": 3.0,
+                "start_y_m": 9.0,
+                "landing_x_m": 3.0,
+                "landing_y_m": 4.5,
+                "dt_next": 0.70,
+                "dist_m": 4.5,
+            },
+            {
+                "timestamp_sec": 1.7,
+                "player_label": "P3",
+                "shot_type": "Clear",
+                "contact_posture": "overhead",
+                "start_x_m": 3.0,
+                "start_y_m": 2.2,
+                "landing_x_m": 3.0,
+                "landing_y_m": 8.2,
+                "dt_next": 0.72,
+                "dist_m": 6.0,
+            },
+            {
+                "timestamp_sec": 2.42,
+                "player_label": "P1",
+                "shot_type": "Clear",
+                "contact_posture": "overhead",
+                "start_x_m": 3.0,
+                "start_y_m": 10.0,
+                "landing_x_m": 3.0,
+                "landing_y_m": 4.5,
+                "dt_next": 0.50,
+                "dist_m": 5.5,
+            },
+            {
+                "timestamp_sec": 2.92,
+                "player_label": "P3",
+                "shot_type": "Lift",
+                "contact_posture": "underhand",
+                "start_x_m": 3.0,
+                "start_y_m": 4.5,
+                "landing_x_m": 3.0,
+                "landing_y_m": 10.5,
+                "dt_next": None,
+                "dist_m": 6.0,
+            },
+        ]
+        out = _validate_and_refine_shot_types(shots, "doubles")
+        self.assertEqual(out[1]["shot_type"], "Drop")
+        self.assertEqual(out[2]["shot_type"], "Smash")
+
+    def test_pre_serve_window_covers_early_rally_when_first_shot_is_late(self) -> None:
+        raw_shots = [
+            {"shot_number": 1, "timestamp_sec": 3.96, "player_label": "P2", "shot_type": "Serve"},
+            {"shot_number": 2, "timestamp_sec": 4.60, "player_label": "P1", "shot_type": "Lift"},
+        ]
+        audio_peaks = [
+            {"t_sec": 1.33, "strength": 4.5, "pose_confirmed": False},
+            {"t_sec": 2.00, "strength": 4.0, "pose_confirmed": False},
+        ]
+        windows = _find_suspicious_gap_windows(
+            raw_shots, audio_peaks, duration_sec=20.0, match_format="singles"
+        )
+        serve_win = next((w for w in windows if "opening Serve" in w["reason"]), None)
+        self.assertIsNotNone(serve_win)
+        self.assertLessEqual(serve_win["start_sec"], 1.15)
+        peak_ts = [float(p["t_sec"]) for p in serve_win["unused_peaks"]]
+        self.assertIn(1.33, peak_ts)
+
+    def test_lite_pass2_counts_real_edits_only_and_blocks_fast_smash_to_clear(self) -> None:
+        calls: list[dict] = []
+
+        class _FakeFiles:
+            def upload(self, file, config):
+                return SimpleNamespace(name="files/abc", uri="https://example.invalid/p.mp4", state="ACTIVE")
+
+            def get(self, name):
+                return SimpleNamespace(name=name, uri="https://example.invalid/p.mp4", state="ACTIVE")
+
+            def delete(self, name):
+                return None
+
+        class _FakeInteractions:
+            def create(self, **kwargs):
+                calls.append(kwargs)
+                if len(calls) == 1:
+                    return SimpleNamespace(
+                        output_text=json.dumps(
+                            {
+                                "rally_start_sec": 1.0,
+                                "rally_end_sec": 4.0,
+                                "shots": [
+                                    {
+                                        "shot_number": 1,
+                                        "timestamp_sec": 1.0,
+                                        "player_label": "P1",
+                                        "shot_type": "Serve",
+                                        "contact_posture": "underhand",
+                                        "quality_score": 7.0,
+                                        "is_unforced_error": False,
+                                        "notes": "serve",
+                                    },
+                                    {
+                                        "shot_number": 2,
+                                        "timestamp_sec": 2.0,
+                                        "player_label": "P2",
+                                        "shot_type": "Smash",
+                                        "contact_posture": "overhead",
+                                        "quality_score": 8.0,
+                                        "is_unforced_error": False,
+                                        "notes": "smash",
+                                    },
+                                    {
+                                        "shot_number": 3,
+                                        "timestamp_sec": 2.55,
+                                        "player_label": "P1",
+                                        "shot_type": "Lift",
+                                        "contact_posture": "underhand",
+                                        "quality_score": 6.5,
+                                        "is_unforced_error": False,
+                                        "notes": "lift",
+                                    },
+                                ],
+                            }
+                        )
+                    )
+                return SimpleNamespace(
+                    output_text=json.dumps(
+                        {
+                            "missed_shots": [],
+                            "drop_shot_numbers": [],
+                            "fix_shots": [
+                                {
+                                    "shot_number": 1,
+                                    "player_label": "P1",
+                                    "shot_type": "Serve",
+                                    "contact_posture": "underhand",
+                                },
+                                {
+                                    "shot_number": 2,
+                                    "player_label": "P2",
+                                    "shot_type": "Clear",
+                                    "contact_posture": "overhead",
+                                },
+                            ],
+                        }
+                    )
+                )
+
+        class _FakeClient:
+            def __init__(self, *args, **kwargs):
+                self.files = _FakeFiles()
+                self.interactions = _FakeInteractions()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            dummy_mp4 = Path(tmpdir) / "preview.mp4"
+            dummy_mp4.write_bytes(b"fake")
+            with mock.patch.dict("os.environ", {"GEMINI_API_KEY": "test-key"}, clear=False):
+                os.environ.pop("GEMINI_SHOT_MODEL", None)
+                os.environ.pop("GEMINI_THINKING_LEVEL", None)
+                with mock.patch("gemini_shots.genai.Client", _FakeClient):
+                    res = analyze_shots_with_gemini(
+                        preview_path=dummy_mp4,
+                        duration_sec=5.0,
+                        match_format="singles",
+                        players_tracked=["P1", "P2"],
+                        audio_peaks=[],
+                    )
+
+        shot2 = next(s for s in res["shots"] if s["shot_number"] == 2)
+        self.assertEqual(shot2["shot_type"], "Smash")
+        self.assertEqual(res["_pass2_fixed"], 0)
+
+
+class TestV4DeterministicCvDetector(unittest.TestCase):
+    def _sample_h_inv(self, w: int = 1280, h: int = 720):
+        corners = [[0.32, 0.36], [0.68, 0.36], [0.84, 0.90], [0.16, 0.90]]
+        H = build_homography(corners, w, h, "full_doubles")
+        return invert_homography(H, "full_doubles")
+
+    def test_cv_multisensor_fusion_and_offcourt_audio_rejection(self) -> None:
+        from cv_shot_detector import detect_shots_deterministic
+
+        fps = 30.0
+        total_frames = 600  # 20s
+        moving_times = [round(1.9 + 0.1 * k, 2) for k in range(60)]  # 1.9..7.8s
+        full_tracknet = {
+            "moving_times": moving_times,
+            "turnarounds": [
+                {"t_sec": 2.05, "frame": 61, "u_px": 500.0, "v_px": 500.0, "side": "near", "nearest_player": "P1", "angle_deg": 180.0, "conf": 0.80},
+                {"t_sec": 3.10, "frame": 93, "u_px": 640.0, "v_px": 280.0, "side": "far", "nearest_player": "P3", "angle_deg": 95.0, "conf": 0.75},
+                {"t_sec": 6.75, "frame": 202, "u_px": 660.0, "v_px": 290.0, "side": "far", "nearest_player": "P3", "angle_deg": 60.0, "conf": 0.65},
+            ],
+        }
+        audio_peaks = [
+            {"t_sec": 0.16, "strength": 7.5, "onset": 3.1, "tier": "strong"},  # pre-serve off-court
+            {"t_sec": 2.00, "strength": 5.0, "onset": 2.4, "tier": "medium"},  # fuses with 2.05 TN -> 2.00
+            {"t_sec": 4.20, "strength": 4.8, "onset": 2.2, "tier": "medium"},  # fuses with pose -> 4.20
+            {"t_sec": 5.80, "strength": 6.2, "onset": 2.8, "tier": "strong"},  # unsupported audio pop -> reject
+            {"t_sec": 17.50, "strength": 8.0, "onset": 3.4, "tier": "strong"},  # post-rally off-court
+        ]
+        swing_kin = {
+            "fps": fps,
+            "sampled_hz": 12.0,
+            "players": {
+                "P1": [
+                    {"t_sec": 4.10, "swing_score": 0.20, "wrist_speed": 0.3, "lunge_impulse": 0.1, "pose_posture": "mid"},
+                    {"t_sec": 4.20, "swing_score": 1.40, "wrist_speed": 2.1, "lunge_impulse": 0.5, "pose_posture": "overhead"},
+                    {"t_sec": 4.30, "swing_score": 0.25, "wrist_speed": 0.3, "lunge_impulse": 0.1, "pose_posture": "mid"},
+                ],
+                "P3": [
+                    {"t_sec": 6.65, "swing_score": 0.15, "wrist_speed": 0.2, "lunge_impulse": 0.1, "pose_posture": "underhand"},
+                    {"t_sec": 6.80, "swing_score": 0.95, "wrist_speed": 1.3, "lunge_impulse": 0.4, "pose_posture": "underhand"},
+                    {"t_sec": 6.95, "swing_score": 0.20, "wrist_speed": 0.2, "lunge_impulse": 0.1, "pose_posture": "underhand"},
+                ],
+            },
+        }
+        base_frame = {
+            "P1": {"foot_px": (500.0, 620.0), "head_px": (500.0, 440.0), "court_m": (2.2, 9.8), "bbox": (450.0, 440.0, 550.0, 620.0)},
+            "P2": {"foot_px": (760.0, 620.0), "head_px": (760.0, 440.0), "court_m": (4.0, 9.8), "bbox": (710.0, 440.0, 810.0, 620.0)},
+            "P3": {"foot_px": (640.0, 320.0), "head_px": (640.0, 220.0), "court_m": (3.0, 3.0), "bbox": (610.0, 220.0, 670.0, 320.0)},
+            "P4": {"foot_px": (820.0, 320.0), "head_px": (820.0, 220.0), "court_m": (4.6, 3.0), "bbox": (790.0, 220.0, 850.0, 320.0)},
+        }
+        tracks = [base_frame for _ in range(total_frames)]
+
+        shots, r_start, r_end = detect_shots_deterministic(
+            full_tracknet=full_tracknet,
+            audio_peaks=audio_peaks,
+            swing_kinematics=swing_kin,
+            player_tracks=tracks,
+            fps=fps,
+            total_frames=total_frames,
+            match_format="doubles",
+        )
+        ts_list = [s["timestamp_sec"] for s in shots]
+        self.assertEqual(ts_list, [2.0, 3.1, 4.2, 6.75])
+        self.assertEqual(shots[0]["sensors"], ["tracknet", "audio"])
+        self.assertEqual(shots[2]["sensors"], ["audio", "pose"])
+        self.assertEqual(shots[3]["sensors"], ["tracknet", "pose"])
+        self.assertNotIn(0.16, ts_list)
+        self.assertNotIn(5.80, ts_list)
+        self.assertNotIn(17.50, ts_list)
+        self.assertEqual(r_start, 2.0)
+        self.assertGreater(r_end, 6.75)
+
+    def test_cv_quiet_serve_and_net_from_tracknet_turnaround_alone(self) -> None:
+        from cv_shot_detector import classify_shots_kinematics, detect_shots_deterministic
+
+        fps = 30.0
+        total_frames = 150
+        full_tracknet = {
+            "moving_times": [round(1.2 + 0.1 * k, 2) for k in range(20)],
+            "turnarounds": [
+                {"t_sec": 1.33, "frame": 40, "u_px": 640.0, "v_px": 490.0, "side": "near", "nearest_player": "P1", "angle_deg": 180.0, "conf": 0.70},
+                {"t_sec": 2.00, "frame": 60, "u_px": 640.0, "v_px": 390.0, "side": "far", "nearest_player": "P2", "angle_deg": 110.0, "conf": 0.65},
+            ],
+        }
+        base_frame = {
+            "P1": {"foot_px": (640.0, 560.0), "head_px": (640.0, 410.0), "court_m": (3.0, 8.2), "bbox": (600.0, 410.0, 680.0, 560.0)},
+            "P2": {"foot_px": (640.0, 420.0), "head_px": (640.0, 310.0), "court_m": (3.0, 5.2), "bbox": (610.0, 310.0, 670.0, 420.0)},
+        }
+        tracks = [base_frame for _ in range(total_frames)]
+
+        prep, r_start, r_end = detect_shots_deterministic(
+            full_tracknet=full_tracknet,
+            audio_peaks=[],
+            swing_kinematics={"fps": fps, "sampled_hz": 0.0, "players": {}},
+            player_tracks=tracks,
+            fps=fps,
+            total_frames=total_frames,
+            match_format="singles",
+        )
+        self.assertEqual([s["timestamp_sec"] for s in prep], [1.33, 2.0])
+        cv_res, prep_cls = classify_shots_kinematics(
+            prepared_shots=prep,
+            shuttle_windows=[{"obs": [], "source": "none"}, {"obs": [], "source": "none"}],
+            player_tracks=tracks,
+            H_inv_list=[],
+            H_list=[],
+            swing_kinematics={"fps": fps, "sampled_hz": 0.0, "players": {}},
+            fps=fps,
+            total_frames=total_frames,
+            match_format="singles",
+            rally_start_sec=r_start,
+            rally_end_sec=r_end,
+        )
+        self.assertEqual([(s["player_label"], s["shot_type"]) for s in cv_res["shots"]], [("P1", "Serve"), ("P2", "Net")])
+        self.assertEqual(cv_res["_model_used"], "cv_deterministic_v4")
+        self.assertEqual(len(prep_cls), 2)
+
+    def test_cv_viterbi_pure_side_and_doubles_partner_assignment(self) -> None:
+        from cv_shot_detector import _assign_hitters_viterbi_cv
+
+        fps = 30.0
+        total_frames = 150
+        base_frame = {
+            "P1": {"foot_px": (380.0, 620.0), "head_px": (380.0, 440.0), "court_m": (1.8, 9.8), "bbox": (330.0, 440.0, 430.0, 620.0)},
+            "P2": {"foot_px": (840.0, 620.0), "head_px": (840.0, 440.0), "court_m": (4.4, 9.8), "bbox": (790.0, 440.0, 890.0, 620.0)},
+            "P3": {"foot_px": (480.0, 320.0), "head_px": (480.0, 220.0), "court_m": (2.0, 3.0), "bbox": (450.0, 220.0, 510.0, 320.0)},
+            "P4": {"foot_px": (780.0, 320.0), "head_px": (780.0, 220.0), "court_m": (4.4, 3.0), "bbox": (750.0, 220.0, 810.0, 320.0)},
+        }
+        tracks = [base_frame for _ in range(total_frames)]
+        hits = [
+            {"t_sec": 1.0, "turnaround": {"side": "near", "nearest_player": "P1", "conf": 0.8}},
+            {"t_sec": 1.8, "turnaround": {"side": "far", "nearest_player": "P3", "conf": 0.75}},
+            # Noisy turnaround on shot 2 says "far", overridden by release proximity + pose on P2
+            {"t_sec": 2.6, "turnaround": {"side": "far", "nearest_player": "P3", "conf": 0.40}},
+            {"t_sec": 3.4, "turnaround": {"side": "far", "nearest_player": None, "conf": 0.70}},
+        ]
+        swing_kin = {
+            "fps": fps,
+            "sampled_hz": 12.0,
+            "players": {
+                "P1": [{"t_sec": 1.0, "swing_score": 1.2, "wrist_speed": 1.6, "pose_posture": "underhand"}],
+                "P2": [{"t_sec": 2.6, "swing_score": 1.4, "wrist_speed": 2.0, "pose_posture": "overhead"}],
+                "P3": [
+                    {"t_sec": 1.8, "swing_score": 0.9, "wrist_speed": 1.2, "pose_posture": "underhand"},
+                    {"t_sec": 3.4, "swing_score": 0.2, "wrist_speed": 0.3, "pose_posture": "mid"},
+                ],
+                "P4": [{"t_sec": 3.4, "swing_score": 1.5, "wrist_speed": 2.2, "pose_posture": "overhead"}],
+            },
+        }
+        # Early release right next to P2's upper torso (840, 485)
+        shuttle_wins = [
+            {"obs": []},
+            {"obs": []},
+            {"obs": [(0.02, 845.0, 480.0, 0.9), (0.06, 840.0, 450.0, 0.9), (0.10, 830.0, 420.0, 0.9)]},
+            {"obs": []},
+        ]
+        _assign_hitters_viterbi_cv(
+            hits=hits,
+            match_format="doubles",
+            player_tracks=tracks,
+            swing_kinematics=swing_kin,
+            fps=fps,
+            total_frames=total_frames,
+            shuttle_windows=shuttle_wins,
+        )
+        self.assertEqual([h["player_label"] for h in hits], ["P1", "P3", "P2", "P4"])
+
+    def test_cv_7class_kinematics_and_image_plane_arc_classification(self) -> None:
+        import math
+        from cv_shot_detector import _classify_single_shot, classify_shots_kinematics
+
+        H_inv = self._sample_h_inv()
+        fps = 60.0
+        total_frames = 600
+
+        def _synth_obs(sx, sy, ex, ey, v0_mps, th_deg, z_start):
+            t_arr, s_arr, z_arr, _ = _integrate_trajectory_2d(
+                v0_mps, np.radians(th_deg), z_start, 0.65, step_s=0.005
+            )
+            dist = math.hypot(ex - sx, ey - sy)
+            ux, uy = (ex - sx) / max(1e-6, dist), (ey - sy) / max(1e-6, dist)
+            obs = []
+            for t_s in np.linspace(0.015, 0.16, 8):
+                s_i = float(np.interp(t_s, t_arr, s_arr))
+                z_i = float(np.interp(t_s, t_arr, z_arr))
+                proj = project_3d_court_to_image(H_inv, sx + ux * s_i, sy + uy * s_i, z_i)
+                obs.append((float(t_s), float(proj[0]), float(proj[1]), 0.9))
+            return obs
+
+        # Sub-test A: ODE-solved 7-class rally
+        specs = [
+            # (t, lbl, posture, sx, sy, ex, ey, dt, v0_mps, th_deg, z_start, expected)
+            (1.00, "P1", "underhand", 3.0, 8.8, 3.0, 4.7, 0.70, 18.0, 22.0, 0.95, "Serve"),
+            (1.70, "P3", "overhead", 3.0, 2.5, 3.0, 10.5, 0.48, 85.0, -6.0, 2.55, "Smash"),
+            (2.18, "P1", "underhand", 3.0, 10.5, 3.0, 1.2, 1.15, 45.0, 52.0, 0.75, "Lift"),
+            (3.33, "P3", "overhead", 3.0, 1.2, 3.0, 11.8, 1.15, 52.0, 40.0, 2.45, "Clear"),
+            (4.48, "P1", "mid", 3.0, 9.5, 3.0, 3.0, 0.50, 55.0, 3.0, 1.50, "Drive"),
+            (4.98, "P3", "overhead", 3.0, 1.8, 3.0, 8.2, 0.78, 28.0, 10.0, 2.45, "Drop"),
+            (5.76, "P1", "underhand", 3.0, 8.2, 3.0, 5.2, None, 14.0, 35.0, 1.20, "Net"),
+        ]
+        prepared = []
+        shuttle_wins = []
+        tracks = [{} for _ in range(total_frames)]
+        for i, (t_s, lbl, pos, sx, sy, ex, ey, dt, v0, th, zs, _) in enumerate(specs):
+            hf = int(round(t_s * fps))
+            prepared.append(
+                {
+                    "t_sec": t_s,
+                    "timestamp_sec": t_s,
+                    "hit_frame": hf,
+                    "end_frame": min(total_frames - 1, hf + int(round((dt or 0.9) * fps))),
+                    "player_label": lbl,
+                    "shot_type": "Serve" if i in (0, 2) else "Drive",  # verify Serve invariant strips i=2
+                    "contact_posture": pos,
+                    "pose_score": 1.1,
+                    "start_x_m": sx,
+                    "start_y_m": sy,
+                    "landing_x_m": ex,
+                    "landing_y_m": ey,
+                    "dt_next": dt,
+                    "dist_m": math.hypot(ex - sx, ey - sy),
+                    "turnaround": {"side": "near" if lbl == "P1" else "far", "nearest_player": lbl, "conf": 0.9},
+                    "sensors": ["tracknet", "pose"],
+                }
+            )
+            pf = project_3d_court_to_image(H_inv, sx, sy, 0.0)
+            ph = project_3d_court_to_image(H_inv, sx, sy, 1.75)
+            fx, fy = float(pf[0]), float(pf[1])
+            hx, hy = float(ph[0]), float(ph[1])
+            bw = max(30.0, 0.30 * abs(fy - hy))
+            tracks[hf][lbl] = {
+                "court_m": (sx, sy),
+                "foot_px": (fx, fy),
+                "head_px": (hx, hy),
+                "bbox": (fx - bw, min(hy, fy - 24.0), fx + bw, fy),
+            }
+            shuttle_wins.append({"obs": _synth_obs(sx, sy, ex, ey, v0, th, zs), "source": "tracknet", "wrist_px": None})
+
+        cv_res, _ = classify_shots_kinematics(
+            prepared_shots=prepared,
+            shuttle_windows=shuttle_wins,
+            player_tracks=tracks,
+            H_inv_list=[H_inv] * total_frames,
+            H_list=[],
+            swing_kinematics=None,
+            fps=fps,
+            total_frames=total_frames,
+            match_format="doubles",
+        )
+        got_types = [s["shot_type"] for s in cv_res["shots"]]
+        expected_types = [sp[-1] for sp in specs]
+        self.assertEqual(got_types, expected_types)
+        self.assertEqual(sum(1 for t in got_types if t == "Serve"), 1)
+
+        # Sub-test B: ODE-fallback image-plane arc rules
+        self.assertEqual(
+            _classify_single_shot(1, "overhead", "rear", "mid", 6.5, 0.55, False, None, None, None, {"has_arc": True, "dv_dt_early_norm": 1.2, "arc_bulge_norm": 0.05, "rise_norm": 0.0, "img_speed_norm": 4.0}),
+            "Smash",
+        )
+        self.assertEqual(
+            _classify_single_shot(2, "overhead", "rear", "front", 6.8, 0.85, False, None, None, None, {"has_arc": True, "dv_dt_early_norm": 0.2, "arc_bulge_norm": 0.15, "rise_norm": 0.3, "img_speed_norm": 1.6}),
+            "Drop",
+        )
+        self.assertEqual(
+            _classify_single_shot(3, "mid", "mid", "mid", 5.5, 0.52, False, None, None, None, {"has_arc": True, "dv_dt_early_norm": -0.1, "arc_bulge_norm": 0.10, "rise_norm": 0.25, "img_speed_norm": 3.0}),
+            "Drive",
+        )
+        self.assertEqual(
+            _classify_single_shot(4, "underhand", "front", "front", 3.0, 0.60, False, None, None, None, {"has_arc": False}),
+            "Net",
+        )
+        self.assertEqual(
+            _classify_single_shot(5, "overhead", "rear", "rear", 10.0, 1.10, False, None, None, None, {"has_arc": True, "dv_dt_early_norm": -1.8, "arc_bulge_norm": 0.55, "rise_norm": 1.4, "img_speed_norm": 2.4}),
+            "Clear",
+        )
+        self.assertEqual(
+            _classify_single_shot(6, "underhand", "front", "rear", 7.2, 1.15, False, None, None, None, {"has_arc": True, "dv_dt_early_norm": -2.2, "arc_bulge_norm": 0.60, "rise_norm": 1.6, "img_speed_norm": 2.5}),
+            "Lift",
+        )
+
+    def test_cv_repeatability_and_offline_mode_without_gemini_key(self) -> None:
+        import copy
+        import importlib
+        import sys
+        from cv_shot_detector import classify_shots_kinematics, detect_shots_deterministic
+        from pipeline import _resolve_shot_detector
+
+        fps = 30.0
+        total_frames = 240
+        full_tracknet = {
+            "moving_times": [round(1.0 + 0.1 * k, 2) for k in range(30)],
+            "turnarounds": [
+                {"t_sec": 1.2, "frame": 36, "u_px": 640.0, "v_px": 500.0, "side": "near", "nearest_player": "P1", "angle_deg": 180.0, "conf": 0.78},
+                {"t_sec": 2.1, "frame": 63, "u_px": 640.0, "v_px": 280.0, "side": "far", "nearest_player": "P2", "angle_deg": 100.0, "conf": 0.72},
+                {"t_sec": 3.0, "frame": 90, "u_px": 620.0, "v_px": 490.0, "side": "near", "nearest_player": "P1", "angle_deg": 92.0, "conf": 0.75},
+            ],
+        }
+        audio_peaks = [
+            {"t_sec": 1.22, "strength": 4.2, "onset": 2.1, "tier": "medium"},
+            {"t_sec": 2.09, "strength": 4.6, "onset": 2.3, "tier": "medium"},
+            {"t_sec": 3.01, "strength": 5.2, "onset": 2.5, "tier": "medium"},
+        ]
+        tracks = [
+            {
+                "P1": {"foot_px": (640.0, 560.0), "head_px": (640.0, 400.0), "court_m": (3.0, 9.2), "bbox": (600.0, 400.0, 680.0, 560.0)},
+                "P2": {"foot_px": (640.0, 320.0), "head_px": (640.0, 220.0), "court_m": (3.0, 3.0), "bbox": (610.0, 220.0, 670.0, 320.0)},
+            }
+            for _ in range(total_frames)
+        ]
+
+        def _run_once():
+            p, rs, re = detect_shots_deterministic(
+                copy.deepcopy(full_tracknet),
+                copy.deepcopy(audio_peaks),
+                {"fps": fps, "sampled_hz": 0.0, "players": {}},
+                copy.deepcopy(tracks),
+                fps,
+                total_frames,
+                match_format="singles",
+            )
+            wins = [{"obs": [], "source": "none"} for _ in p]
+            res, p_out = classify_shots_kinematics(
+                p, wins, copy.deepcopy(tracks), [], [], None, fps, total_frames, "singles", rs, re
+            )
+            return res, p_out
+
+        res1, prep1 = _run_once()
+        res2, prep2 = _run_once()
+        self.assertEqual(res1, res2)
+        self.assertEqual(prep1, prep2)
+
+        with mock.patch.dict(os.environ, {"FEATHERIQ_SHOT_DETECTOR": ""}, clear=False):
+            self.assertEqual(_resolve_shot_detector(None), "cv")
+        with mock.patch.dict(os.environ, {"FEATHERIQ_SHOT_DETECTOR": "gemini"}, clear=False):
+            self.assertEqual(_resolve_shot_detector(None), "gemini")
+            self.assertEqual(_resolve_shot_detector("cv"), "cv")
+
+        # Verify offline coaching skip works with no GEMINI_API_KEY
+        fake_env = {
+            "DATABASE_URL": "postgresql://fake:fake@localhost/fake",
+            "R2_BUCKET_NAME": "fake-bucket",
+            "R2_ACCOUNT_ID": "fake-account",
+            "R2_ACCESS_KEY_ID": "fake-key",
+            "R2_SECRET_ACCESS_KEY": "fake-secret",
+            "GEMINI_API_KEY": "",
+        }
+        with mock.patch.dict(os.environ, fake_env, clear=False):
+            with mock.patch("dotenv.load_dotenv"):
+                with mock.patch("boto3.client", return_value=mock.MagicMock()):
+                    sys.modules.pop("worker", None)
+                    worker_mod = importlib.import_module("worker")
+                    worker_mod.GEMINI_API_KEY = ""
+                    with mock.patch.object(worker_mod.genai, "Client") as mock_client:
+                        fb = worker_mod.generate_coaching_feedback(
+                            "P1",
+                            {"shot_detection_mode": "cv_deterministic"},
+                            res1["shots"],
+                        )
+                        mock_client.assert_not_called()
+                    self.assertIn("GEMINI_API_KEY", fb["summary"])
+                    self.assertEqual(fb["strengths"], [])
+
+    def test_v41_gravity_apex_rejected_and_low_conf_filtered(self) -> None:
+        from shuttle_window import extract_shuttle_turnaround_events
+
+        w, h = 1280, 720
+        corners = [[0.32, 0.36], [0.68, 0.36], [0.84, 0.90], [0.16, 0.90]]
+        H = build_homography(corners, w, h, "full_doubles")
+        H_inv = invert_homography(H, "full_doubles")
+        fps = 30.0
+        n_frames = 90
+        tracks = [
+            {
+                "P1": {"bbox": (260.0, 480.0, 340.0, 640.0), "head_px": (300.0, 480.0), "foot_px": (300.0, 640.0)},
+                "P3": {"bbox": (940.0, 260.0, 990.0, 380.0), "head_px": (965.0, 260.0), "foot_px": (965.0, 380.0)},
+            }
+            for _ in range(n_frames)
+        ]
+        dets = {}
+        # High-conf parabolic arc peaking mid-air far from both players at f=25 (u=640, v=100)
+        for f in range(10, 41):
+            t_u = (f - 25) / 15.0
+            px = 640.0 + 180.0 * t_u
+            py = 100.0 + 160.0 * (t_u ** 2)
+            dets[f] = [(px, py, 0.85)]
+        # Low-conf background noise far from rally (conf < 0.45) must be ignored
+        for f in range(60, 80):
+            dets[f] = [(100.0 + (f - 60) * 15.0, 120.0 + (f - 60) * 8.0, 0.30)]
+
+        out = extract_shuttle_turnaround_events(dets, tracks, [H_inv] * n_frames, fps, w, h, "doubles")
+        # Low-conf tail must not pollute moving_times
+        self.assertTrue(all(t < 1.8 for t in out["moving_times"]), f"Low-conf leaked: {out['moving_times']}")
+        # Mid-air gravity apex around t=0.83s (f=25) must be rejected
+        mid_apex = [e for e in out["turnarounds"] if (not e.get("is_launch_start")) and abs(e["t_sec"] - (25.0 / fps)) <= 0.25]
+        self.assertEqual(mid_apex, [], f"Gravity apex wrongly kept: {mid_apex}")
+
+    def test_v41_boundary_dead_time_ghosts_pruned(self) -> None:
+        from cv_shot_detector import detect_shots_deterministic
+
+        fps = 30.0
+        dur = 20.0
+        n_frames = int(dur * fps)
+        tracks = []
+        for f_i in range(n_frames):
+            t_s = f_i / fps
+            p1_x = 3.0 if t_s < 4.0 else (min(4.2, 3.0 + (t_s - 4.0) * 1.4) if t_s < 14.0 else 3.8)
+            tracks.append(
+                {
+                    "P1": {"court_m": (p1_x, 9.8), "foot_px": (640.0, 560.0), "head_px": (640.0, 400.0), "bbox": (600.0, 400.0, 680.0, 560.0)},
+                    "P2": {"court_m": (3.0, 3.0), "foot_px": (640.0, 320.0), "head_px": (640.0, 220.0), "bbox": (610.0, 220.0, 670.0, 320.0)},
+                }
+            )
+        full_tracknet = {
+            "moving_times": [round(0.4 + 0.1 * k, 2) for k in range(180)],
+            "turnarounds": [
+                {"t_sec": 0.50, "side": "near", "nearest_player": "P1", "player_norm_d": 0.8, "angle_deg": 180.0, "conf": 0.72, "is_launch_start": True},
+                {"t_sec": 4.00, "side": "near", "nearest_player": "P1", "player_norm_d": 0.5, "angle_deg": 110.0, "conf": 0.80},
+                {"t_sec": 8.00, "side": "far", "nearest_player": "P2", "player_norm_d": 0.6, "angle_deg": 100.0, "conf": 0.78},
+                {"t_sec": 17.50, "side": "near", "nearest_player": "P1", "player_norm_d": 0.9, "angle_deg": 95.0, "conf": 0.70},
+            ],
+        }
+        swing_kin = {
+            "fps": fps,
+            "sampled_hz": 12.0,
+            "players": {
+                "P1": [
+                    {"t_sec": 0.50, "swing_score": 0.15, "wrist_speed": 0.2, "lunge_impulse": 0.1, "pose_posture": "mid"},
+                    {"t_sec": 4.00, "swing_score": 1.10, "wrist_speed": 1.8, "lunge_impulse": 0.5, "pose_posture": "underhand"},
+                    {"t_sec": 17.50, "swing_score": 0.20, "wrist_speed": 0.2, "lunge_impulse": 0.1, "pose_posture": "mid"},
+                ],
+                "P2": [
+                    {"t_sec": 8.00, "swing_score": 0.95, "wrist_speed": 1.4, "lunge_impulse": 0.4, "pose_posture": "overhead"},
+                ],
+            },
+        }
+        shots, r_start, r_end = detect_shots_deterministic(
+            full_tracknet=full_tracknet,
+            audio_peaks=[],
+            swing_kinematics=swing_kin,
+            player_tracks=tracks,
+            fps=fps,
+            total_frames=n_frames,
+            match_format="singles",
+        )
+        self.assertEqual([s["timestamp_sec"] for s in shots], [4.0, 8.0])
+        self.assertEqual(r_start, 4.0)
+        self.assertLess(r_end, 12.0)
+
+    def test_v41_viterbi_resyncs_parity_on_strong_near_swing_and_overhead_release(self) -> None:
+        from cv_shot_detector import _assign_hitters_viterbi_cv
+        from shuttle_window import infer_shuttle_release_side
+
+        fps = 30.0
+        total_frames = 150
+        # Near player P1 bbox top y1=440, bh=200; overhead shuttle at v0=390 (above head, inside reach segment!)
+        # Far player P3 stands behind P1 in 2D at (640, 260..360)
+        base_frame = {
+            "P1": {"foot_px": (640.0, 640.0), "head_px": (640.0, 440.0), "court_m": (3.0, 10.2), "bbox": (590.0, 440.0, 690.0, 640.0)},
+            "P3": {"foot_px": (640.0, 360.0), "head_px": (640.0, 260.0), "court_m": (3.0, 3.0), "bbox": (615.0, 260.0, 665.0, 360.0)},
+        }
+        tracks = [base_frame for _ in range(total_frames)]
+        obs_overhead_near = [(0.02, 642.0, 390.0, 0.90), (0.06, 642.0, 360.0, 0.90), (0.10, 642.0, 330.0, 0.90)]
+        rel_side, rel_lbl, rel_conf = infer_shuttle_release_side(obs_overhead_near, tracks, 30, "doubles")
+        # Full vertical reach segment reaches y1 - 0.35*bh = 370px, so overhead near release beats far P3!
+        self.assertEqual(rel_side, "near", f"Expected near, got {(rel_side, rel_lbl, rel_conf)}")
+        self.assertEqual(rel_lbl, "P1")
+
+        # Viterbi parity resync test: shot 1 & shot 2 both have strong near swings (missed far hit between)
+        hits = [
+            {"t_sec": 1.0, "turnaround": {"side": "far", "nearest_player": "P3", "conf": 0.80, "player_norm_d": 0.6}},
+            {"t_sec": 2.0, "turnaround": {"side": "near", "nearest_player": "P1", "conf": 0.80, "player_norm_d": 0.5}},
+            {"t_sec": 3.0, "turnaround": {"side": "near", "nearest_player": "P1", "conf": 0.60, "player_norm_d": 1.6}},
+            {"t_sec": 4.0, "turnaround": {"side": "far", "nearest_player": "P3", "conf": 0.80, "player_norm_d": 0.6}},
+        ]
+        swing_kin = {
+            "fps": fps,
+            "sampled_hz": 12.0,
+            "players": {
+                "P1": [
+                    {"t_sec": 2.0, "swing_score": 1.8, "wrist_speed": 2.4, "pose_posture": "overhead"},
+                    {"t_sec": 3.0, "swing_score": 1.9, "wrist_speed": 2.5, "pose_posture": "overhead"},
+                ],
+                "P3": [
+                    {"t_sec": 1.0, "swing_score": 1.1, "wrist_speed": 1.5, "pose_posture": "underhand"},
+                    {"t_sec": 4.0, "swing_score": 1.2, "wrist_speed": 1.6, "pose_posture": "underhand"},
+                ],
+            },
+        }
+        _assign_hitters_viterbi_cv(hits, "doubles", tracks, swing_kin, fps, total_frames, shuttle_windows=None)
+        sides = [("near" if h["player_label"] in ("P1", "P2") else "far") for h in hits]
+        self.assertEqual(sides, ["far", "near", "near", "far"])
+
+    def test_v41_low_speed_lunge_net_and_mid_posture_drop_classification(self) -> None:
+        from cv_shot_detector import _classify_single_shot
+
+        # Lunge Net shot at d_net_start=2.8m (mid zone border), soft ODE v0=58 km/h
+        self.assertEqual(
+            _classify_single_shot(
+                shot_idx=3,
+                posture="underhand",
+                start_zone="mid",
+                land_zone="front",
+                dist_m=4.6,
+                dt=0.80,
+                has_ode=True,
+                v0=58.0,
+                theta=28.0,
+                z_max=2.4,
+                arc={"has_arc": False},
+                d_net_start=2.8,
+                d_net_land=2.0,
+            ),
+            "Net",
+        )
+        # Soft low-speed ODE shot from rear->mid (v0=62 km/h) -> Drop (not Clear/Lift)
+        self.assertEqual(
+            _classify_single_shot(
+                shot_idx=4,
+                posture="overhead",
+                start_zone="rear",
+                land_zone="mid",
+                dist_m=7.0,
+                dt=0.95,
+                has_ode=True,
+                v0=62.0,
+                theta=14.0,
+                z_max=2.6,
+                arc={"has_arc": False},
+                d_net_start=5.0,
+                d_net_land=2.6,
+            ),
+            "Drop",
+        )
+        # Mid-posture mid->front Drop without ODE
+        self.assertEqual(
+            _classify_single_shot(
+                shot_idx=5,
+                posture="mid",
+                start_zone="mid",
+                land_zone="front",
+                dist_m=5.2,
+                dt=0.72,
+                has_ode=False,
+                v0=None,
+                theta=None,
+                z_max=None,
+                arc={"has_arc": False},
+                d_net_start=3.6,
+                d_net_land=1.8,
+            ),
+            "Drop",
+        )
+
+    def test_v42_adjacent_court_and_walking_boundary_ghosts_pruned(self) -> None:
+        from cv_shot_detector import detect_shots_deterministic
+
+        fps = 30.0
+        dur = 21.0
+        n_frames = int(dur * fps)
+        tracks = []
+        for f_i in range(n_frames):
+            t_s = f_i / fps
+            # Near-side P1 walks slightly pre-serve (0..2s), then moves actively on Serve return (2.0..3.1s)
+            if t_s < 2.0:
+                p1_x = 2.0 + 0.15 * t_s
+                p1_y = 9.8
+            elif t_s < 3.2:
+                p1_x = 2.3 + 0.65 * (t_s - 2.0)
+                p1_y = 9.8 - 0.55 * (t_s - 2.0)
+            else:
+                p1_x = 3.0
+                p1_y = 9.2
+            # Far-side P4 stands slightly swaying pre-serve
+            p4_x = 4.4 if t_s < 2.0 else 4.2
+            tracks.append(
+                {
+                    "P1": {"court_m": (p1_x, p1_y), "foot_px": (500.0, 620.0), "head_px": (500.0, 440.0), "bbox": (450.0, 440.0, 550.0, 620.0)},
+                    "P2": {"court_m": (4.2, 9.8), "foot_px": (760.0, 620.0), "head_px": (760.0, 440.0), "bbox": (710.0, 440.0, 810.0, 620.0)},
+                    "P3": {"court_m": (2.2, 3.0), "foot_px": (480.0, 320.0), "head_px": (480.0, 220.0), "bbox": (450.0, 220.0, 510.0, 320.0)},
+                    "P4": {"court_m": (p4_x, 3.2), "foot_px": (780.0, 320.0), "head_px": (780.0, 220.0), "bbox": (750.0, 220.0, 810.0, 320.0)},
+                }
+            )
+        full_tracknet = {
+            "moving_times": [round(0.1 * k, 2) for k in range(206)],  # 0.0..20.5s (adjacent-court motion)
+            "turnarounds": [
+                {"t_sec": 0.20, "side": "near", "nearest_player": "P1", "player_norm_d": 1.35, "angle_deg": 180.0, "conf": 0.68, "is_launch_start": True},
+                {"t_sec": 0.80, "side": "near", "nearest_player": "P1", "player_norm_d": 1.30, "angle_deg": 95.0, "conf": 0.65},
+                {"t_sec": 2.00, "side": "far", "nearest_player": "P4", "player_norm_d": 0.65, "angle_deg": 110.0, "conf": 0.78},
+                # Adjacent-court turnaround + audio without pose -> must be rejected by gating
+                {"t_sec": 5.00, "side": "near", "nearest_player": "P1", "player_norm_d": 2.00, "angle_deg": 115.0, "conf": 0.72},
+                {"t_sec": 16.05, "side": "near", "nearest_player": "P1", "player_norm_d": 0.55, "angle_deg": 120.0, "conf": 0.82},
+                {"t_sec": 16.95, "side": "far", "nearest_player": "P3", "player_norm_d": 0.60, "angle_deg": 98.0, "conf": 0.72},
+                {"t_sec": 17.40, "side": "near", "nearest_player": "P1", "player_norm_d": 1.30, "angle_deg": 92.0, "conf": 0.62},
+                {"t_sec": 18.48, "side": "far", "nearest_player": "P3", "player_norm_d": 1.25, "angle_deg": 90.0, "conf": 0.60},
+                {"t_sec": 19.56, "side": "near", "nearest_player": "P1", "player_norm_d": 1.35, "angle_deg": 95.0, "conf": 0.58},
+            ],
+        }
+        audio_peaks = [
+            {"t_sec": 5.00, "strength": 6.5, "onset": 2.8, "tier": "strong"},   # pairs with distant TN (nd=2.0) -> reject
+            {"t_sec": 6.50, "strength": 6.0, "onset": 2.5, "tier": "medium"},   # pairs with walking pose -> reject
+        ]
+        swing_kin = {
+            "fps": fps,
+            "sampled_hz": 12.0,
+            "players": {
+                "P1": [
+                    {"t_sec": 0.20, "swing_score": 0.30, "wrist_speed": 0.45, "lunge_impulse": 0.90, "pose_posture": "mid"},
+                    {"t_sec": 0.80, "swing_score": 0.60, "wrist_speed": 0.80, "lunge_impulse": 1.30, "pose_posture": "mid"},
+                    {"t_sec": 6.50, "swing_score": 0.72, "wrist_speed": 0.85, "lunge_impulse": 1.35, "pose_posture": "mid"},
+                    {"t_sec": 16.05, "swing_score": 1.60, "wrist_speed": 2.40, "lunge_impulse": 0.80, "pose_posture": "overhead"},
+                    {"t_sec": 17.40, "swing_score": 0.30, "wrist_speed": 0.50, "lunge_impulse": 1.40, "pose_posture": "mid"},
+                    {"t_sec": 19.56, "swing_score": 0.40, "wrist_speed": 0.60, "lunge_impulse": 1.35, "pose_posture": "mid"},
+                ],
+                "P3": [
+                    {"t_sec": 16.95, "swing_score": 0.55, "wrist_speed": 1.00, "lunge_impulse": 0.60, "pose_posture": "underhand"},
+                    {"t_sec": 18.48, "swing_score": 0.55, "wrist_speed": 0.85, "lunge_impulse": 1.50, "pose_posture": "mid"},
+                ],
+                "P4": [
+                    {"t_sec": 2.00, "swing_score": 0.85, "wrist_speed": 1.30, "lunge_impulse": 0.35, "pose_posture": "underhand"},
+                ],
+            },
+        }
+        shots, r_start, r_end = detect_shots_deterministic(
+            full_tracknet=full_tracknet,
+            audio_peaks=audio_peaks,
+            swing_kinematics=swing_kin,
+            player_tracks=tracks,
+            fps=fps,
+            total_frames=n_frames,
+            match_format="doubles",
+        )
+        self.assertEqual([s["timestamp_sec"] for s in shots], [2.0, 16.05, 16.95])
+        self.assertEqual(r_start, 2.0)
+        self.assertLessEqual(r_end, 17.9)
+
+    def test_v42_front_to_front_net_protected_from_inflated_provisional_ode(self) -> None:
+        import math
+        from cv_shot_detector import _classify_single_shot, classify_shots_kinematics
+
+        # Inflated provisional ODE (v0=355 km/h) must NOT block front -> front Net
+        self.assertEqual(
+            _classify_single_shot(
+                shot_idx=4,
+                posture="underhand",
+                start_zone="front",
+                land_zone="front",
+                dist_m=3.2,
+                dt=0.65,
+                has_ode=True,
+                v0=355.0,
+                theta=8.0,
+                z_max=2.1,
+                arc={"has_arc": False},
+                d_net_start=1.4,
+                d_net_land=1.8,
+            ),
+            "Net",
+        )
+        # Fast front -> mid punch drive must remain Drive
+        self.assertEqual(
+            _classify_single_shot(
+                shot_idx=5,
+                posture="mid",
+                start_zone="front",
+                land_zone="mid",
+                dist_m=4.2,
+                dt=0.35,
+                has_ode=True,
+                v0=155.0,
+                theta=4.0,
+                z_max=1.9,
+                arc={"has_arc": False},
+                d_net_start=1.5,
+                d_net_land=2.7,
+            ),
+            "Drive",
+        )
+
+        # Synthetic front -> front Net classified via classify_shots_kinematics (provisional Net priors)
+        H_inv = self._sample_h_inv()
+        fps = 60.0
+        total_frames = 240
+        sx, sy, ex, ey = 3.0, 8.1, 3.0, 5.1
+        t_arr, s_arr, z_arr, _ = _integrate_trajectory_2d(14.0, np.radians(35.0), 1.20, 0.70, step_s=0.005)
+        obs_net = []
+        for t_s in np.linspace(0.015, 0.16, 8):
+            s_i = float(np.interp(t_s, t_arr, s_arr))
+            z_i = float(np.interp(t_s, t_arr, z_arr))
+            proj = project_3d_court_to_image(H_inv, sx, sy - s_i, z_i)
+            obs_net.append((float(t_s), float(proj[0]), float(proj[1]), 0.90))
+
+        tracks = [{} for _ in range(total_frames)]
+        for hf, lbl, x_m, y_m in ((60, "P1", sx, sy), (102, "P2", ex, ey)):
+            pf = project_3d_court_to_image(H_inv, x_m, y_m, 0.0)
+            ph = project_3d_court_to_image(H_inv, x_m, y_m, 1.75)
+            fx, fy = float(pf[0]), float(pf[1])
+            hx, hy = float(ph[0]), float(ph[1])
+            bw = max(28.0, 0.30 * abs(fy - hy))
+            tracks[hf][lbl] = {
+                "court_m": (x_m, y_m),
+                "foot_px": (fx, fy),
+                "head_px": (hx, hy),
+                "bbox": (fx - bw, min(hy, fy - 24.0), fx + bw, fy),
+            }
+        # Fill other frames so Viterbi/geometry always see both players
+        for f_i in range(total_frames):
+            tracks[f_i].setdefault("P1", tracks[60]["P1"])
+            tracks[f_i].setdefault("P2", tracks[102]["P2"])
+
+        prepared = [
+            {
+                "t_sec": 0.2,
+                "timestamp_sec": 0.2,
+                "hit_frame": 12,
+                "end_frame": 60,
+                "player_label": "P2",
+                "shot_type": "Serve",
+                "contact_posture": "underhand",
+                "pose_score": 1.0,
+                "start_x_m": ex,
+                "start_y_m": ey,
+                "landing_x_m": sx,
+                "landing_y_m": sy,
+                "dt_next": 0.8,
+                "dist_m": math.hypot(ex - sx, ey - sy),
+                "turnaround": {"side": "far", "nearest_player": "P2", "conf": 0.85},
+                "sensors": ["tracknet", "pose"],
+            },
+            {
+                "t_sec": 1.0,
+                "timestamp_sec": 1.0,
+                "hit_frame": 60,
+                "end_frame": 102,
+                "player_label": "P1",
+                "shot_type": "Drive",
+                "contact_posture": "underhand",
+                "pose_score": 1.0,
+                "start_x_m": sx,
+                "start_y_m": sy,
+                "landing_x_m": ex,
+                "landing_y_m": ey,
+                "dt_next": 0.7,
+                "dist_m": math.hypot(ex - sx, ey - sy),
+                "turnaround": {"side": "near", "nearest_player": "P1", "conf": 0.85},
+                "sensors": ["tracknet", "pose"],
+            },
+        ]
+        shuttle_wins = [
+            {"obs": [], "source": "none", "wrist_px": None},
+            {"obs": obs_net, "source": "tracknet", "wrist_px": None},
+        ]
+        cv_res, _ = classify_shots_kinematics(
+            prepared_shots=prepared,
+            shuttle_windows=shuttle_wins,
+            player_tracks=tracks,
+            H_inv_list=[H_inv] * total_frames,
+            H_list=[],
+            swing_kinematics=None,
+            fps=fps,
+            total_frames=total_frames,
+            match_format="singles",
+        )
+        self.assertEqual([s["shot_type"] for s in cv_res["shots"]], ["Serve", "Net"])
+
+    def test_v42_flight_direction_anchors_viterbi_parity_and_guards_far_lift(self) -> None:
+        from cv_shot_detector import _assign_hitters_viterbi_cv
+        from shuttle_window import infer_shuttle_flight_side
+
+        H_inv = self._sample_h_inv()
+        fps = 30.0
+        total_frames = 180
+        base_frame = {
+            "P1": {"foot_px": (520.0, 620.0), "head_px": (520.0, 440.0), "court_m": (2.5, 10.2), "bbox": (470.0, 440.0, 570.0, 620.0)},
+            "P2": {"foot_px": (760.0, 620.0), "head_px": (760.0, 440.0), "court_m": (4.0, 10.2), "bbox": (710.0, 440.0, 810.0, 620.0)},
+            "P3": {"foot_px": (580.0, 320.0), "head_px": (580.0, 220.0), "court_m": (2.6, 3.0), "bbox": (550.0, 220.0, 610.0, 320.0)},
+            "P4": {"foot_px": (740.0, 320.0), "head_px": (740.0, 220.0), "court_m": (4.2, 3.0), "bbox": (710.0, 220.0, 770.0, 320.0)},
+        }
+        tracks = [base_frame for _ in range(total_frames)]
+
+        # 1) Far -> Near downward arc -> "far"
+        obs_far_to_near = [
+            (0.00, 585.0, 265.0, 0.9),
+            (0.05, 570.0, 330.0, 0.9),
+            (0.10, 555.0, 405.0, 0.9),
+            (0.15, 535.0, 480.0, 0.9),
+        ]
+        side_fn, conf_fn = infer_shuttle_flight_side(obs_far_to_near, tracks, 30, H_inv=H_inv, match_format="doubles", fps=fps)
+        self.assertEqual(side_fn, "far")
+        self.assertGreater(conf_fn, 0.4)
+
+        # 2) Near -> Far upward arc approaching far court -> "near"
+        obs_near_to_far = [
+            (0.00, 525.0, 495.0, 0.9),
+            (0.05, 540.0, 420.0, 0.9),
+            (0.10, 560.0, 345.0, 0.9),
+            (0.15, 578.0, 275.0, 0.9),
+        ]
+        side_nf, conf_nf = infer_shuttle_flight_side(obs_near_to_far, tracks, 60, H_inv=H_inv, match_format="doubles", fps=fps)
+        self.assertEqual(side_nf, "near")
+        self.assertGreater(conf_nf, 0.4)
+
+        # 3) Far-court Lift rising into sky away from far player -> (None, 0.0)
+        obs_far_lift_sky = [
+            (0.00, 585.0, 260.0, 0.9),
+            (0.05, 585.0, 180.0, 0.9),
+            (0.10, 585.0, 110.0, 0.9),
+            (0.15, 585.0, 50.0, 0.9),
+        ]
+        self.assertEqual(
+            infer_shuttle_flight_side(obs_far_lift_sky, tracks, 60, H_inv=H_inv, match_format="doubles", fps=fps),
+            (None, 0.0),
+        )
+
+        # 4) Distant adjacent-court arc -> (None, 0.0)
+        obs_adj = [
+            (0.00, 60.0, 450.0, 0.9),
+            (0.05, 65.0, 360.0, 0.9),
+            (0.10, 70.0, 270.0, 0.9),
+            (0.15, 75.0, 190.0, 0.9),
+        ]
+        self.assertEqual(
+            infer_shuttle_flight_side(obs_adj, tracks, 60, H_inv=H_inv, match_format="doubles", fps=fps),
+            (None, 0.0),
+        )
+
+        # 5) Pure-CV Viterbi with unbiased full_tracknet["track_points"] overrides noisy turnaround sides
+        track_points = (
+            [(int(round((1.0 + dt) * fps)), 1.0 + dt, u, v, c) for dt, u, v, c in obs_near_to_far]
+            + [(int(round((2.0 + dt) * fps)), 2.0 + dt, u, v, c) for dt, u, v, c in obs_far_to_near]
+            + [(int(round((3.0 + dt) * fps)), 3.0 + dt, u, v, c) for dt, u, v, c in obs_near_to_far]
+            + [(int(round((4.0 + dt) * fps)), 4.0 + dt, u, v, c) for dt, u, v, c in obs_far_to_near]
+        )
+        full_tn = {"track_points": track_points, "turnarounds": []}
+        hits = [
+            # All 4 turnarounds report inverted side with modest conf
+            {"t_sec": 1.0, "turnaround": {"side": "far", "nearest_player": "P3", "conf": 0.48, "player_norm_d": 1.2}},
+            {"t_sec": 2.0, "turnaround": {"side": "near", "nearest_player": "P1", "conf": 0.48, "player_norm_d": 1.2}},
+            {"t_sec": 3.0, "turnaround": {"side": "far", "nearest_player": "P3", "conf": 0.48, "player_norm_d": 1.2}},
+            {"t_sec": 4.0, "turnaround": {"side": "near", "nearest_player": "P1", "conf": 0.48, "player_norm_d": 1.2}},
+        ]
+        _assign_hitters_viterbi_cv(
+            hits=hits,
+            match_format="doubles",
+            player_tracks=tracks,
+            swing_kinematics=None,
+            fps=fps,
+            total_frames=total_frames,
+            shuttle_windows=None,
+            full_tracknet=full_tn,
+            H_inv_list=[H_inv] * total_frames,
+        )
+        sides = [("near" if h["player_label"] in ("P1", "P2") else "far") for h in hits]
+        self.assertEqual(sides, ["near", "far", "near", "far"])
+
+    def test_v43_frozen_preserves_post_viterbi_dedup_and_no_underhand_smash(self) -> None:
+        from cv_shot_detector import (
+            _classify_single_shot,
+            _dedup_post_viterbi_same_side_hits,
+            _prune_boundary_dead_time_hits,
+        )
+
+        # 1) Rule L0: Frozen-court pre-serve (disp < 0.35m) pruned even with strong pose/tight TN
+        fps = 30.0
+        dur = 12.0
+        n_frames = int(dur * fps)
+        tracks = []
+        for f_i in range(n_frames):
+            t_s = f_i / fps
+            p1_x = 2.0 if t_s < 2.0 else min(3.2, 2.0 + 1.0 * (t_s - 2.0))
+            tracks.append(
+                {
+                    "P1": {"court_m": (p1_x, 9.8)},
+                    "P3": {"court_m": (3.0, 3.0)},
+                }
+            )
+        swing_kin = {
+            "fps": fps,
+            "sampled_hz": 12.0,
+            "players": {
+                "P1": [
+                    {"t_sec": 0.20, "swing_score": 1.30, "wrist_speed": 1.80, "pose_posture": "underhand"},
+                    {"t_sec": 0.80, "swing_score": 1.10, "wrist_speed": 1.50, "pose_posture": "mid"},
+                    {"t_sec": 2.00, "swing_score": 0.90, "wrist_speed": 1.40, "pose_posture": "underhand"},
+                ],
+                "P3": [
+                    {"t_sec": 3.20, "swing_score": 1.20, "wrist_speed": 1.70, "pose_posture": "overhead"},
+                ],
+            },
+        }
+        hits_l0 = [
+            {"t_sec": 0.20, "timestamp_sec": 0.20, "player_label": "P1", "sensors": ["tracknet", "pose"], "turnaround": {"nearest_player": "P1", "conf": 0.85, "player_norm_d": 0.5}},
+            {"t_sec": 0.80, "timestamp_sec": 0.80, "player_label": "P3", "sensors": ["tracknet", "pose"], "turnaround": {"nearest_player": "P3", "conf": 0.80, "player_norm_d": 0.6}},
+            {"t_sec": 2.00, "timestamp_sec": 2.00, "player_label": "P1", "sensors": ["tracknet", "pose"], "turnaround": {"nearest_player": "P1", "conf": 0.80, "player_norm_d": 0.6}},
+            {"t_sec": 3.20, "timestamp_sec": 3.20, "player_label": "P3", "sensors": ["tracknet", "pose"], "turnaround": {"nearest_player": "P3", "conf": 0.80, "player_norm_d": 0.6}},
+        ]
+        pruned_l0 = _prune_boundary_dead_time_hits(hits_l0, tracks, swing_kin, fps, dur, match_format="doubles")
+        self.assertEqual([h["timestamp_sec"] for h in pruned_l0], [2.0, 3.2])
+
+        # 2) Post-Viterbi same-side < 0.65s dedup keeps stronger hit; keeps rapid 3-sensor >= 0.35s
+        dedup_in = [
+            {"t_sec": 13.13, "player_label": "P2", "score": 2.4, "sensors": ["audio", "pose"]},
+            {"t_sec": 13.57, "player_label": "P2", "score": 4.8, "sensors": ["tracknet", "audio", "pose"]},
+            {"t_sec": 14.00, "player_label": "P2", "score": 4.5, "sensors": ["tracknet", "audio", "pose"]},
+            {"t_sec": 14.50, "player_label": "P3", "score": 3.2, "sensors": ["tracknet", "pose"]},
+        ]
+        dedup_out = _dedup_post_viterbi_same_side_hits(dedup_in, match_format="doubles")
+        self.assertEqual([h["t_sec"] for h in dedup_out], [13.57, 14.0, 14.5])
+
+        # 3) Underhand & short same-side (< 2.2m) shots must NEVER classify as Smash
+        self.assertNotEqual(
+            _classify_single_shot(
+                shot_idx=7,
+                posture="underhand",
+                start_zone="rear",
+                land_zone="mid",
+                dist_m=8.5,
+                dt=0.45,
+                has_ode=True,
+                v0=360.0,
+                theta=2.0,
+                z_max=2.1,
+                arc={"has_arc": False},
+                d_net_start=5.5,
+                d_net_land=3.0,
+            ),
+            "Smash",
+        )
+        self.assertNotEqual(
+            _classify_single_shot(
+                shot_idx=8,
+                posture="overhead",
+                start_zone="mid",
+                land_zone="mid",
+                dist_m=0.8,
+                dt=0.45,
+                has_ode=True,
+                v0=340.0,
+                theta=-4.0,
+                z_max=2.4,
+                arc={"has_arc": False},
+                d_net_start=3.4,
+                d_net_land=3.6,
+            ),
+            "Smash",
+        )
 
 
 if __name__ == "__main__":

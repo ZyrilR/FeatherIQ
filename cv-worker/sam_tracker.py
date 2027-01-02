@@ -906,20 +906,56 @@ def _write_sampled_clip(
     fps: float,
     orig_w: int,
     orig_h: int,
-) -> int:
-    """Write selected frame indices in exact order to a temp mp4 for SAM2VideoPredictor."""
+    max_long_edge: int = 960,
+) -> Tuple[int, float, int, int]:
+    """
+    Write selected frame indices in exact order to a temp mp4 for SAM2VideoPredictor.
+    Uses sequential grab/retrieve when indices are strictly ascending (avoiding slow H.264
+    GOP random seeks) and downscales to max_long_edge to cut mask transfer & CPU cost ~4x.
+    Returns (written_count, scale, clip_w, clip_h).
+    """
+    scale = min(1.0, float(max_long_edge) / float(max(1, max(orig_w, orig_h))))
+    clip_w = max(2, int(round((orig_w * scale) / 2.0)) * 2)
+    clip_h = max(2, int(round((orig_h * scale) / 2.0)) * 2)
+    eff_scale = float(clip_w) / float(max(1, orig_w))
+
     fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-    writer = cv2.VideoWriter(str(out_path), fourcc, max(1.0, fps), (orig_w, orig_h))
+    writer = cv2.VideoWriter(str(out_path), fourcc, max(1.0, fps), (clip_w, clip_h))
     written = 0
-    for idx in frame_indices:
-        cap.set(cv2.CAP_PROP_POS_FRAMES, int(idx))
-        ok, frame = cap.read()
-        if not ok:
-            break
-        writer.write(frame)
-        written += 1
+    is_ascending = len(frame_indices) > 1 and all(
+        frame_indices[k] > frame_indices[k - 1] for k in range(1, len(frame_indices))
+    )
+
+    if is_ascending:
+        cur_f = int(frame_indices[0])
+        cap.set(cv2.CAP_PROP_POS_FRAMES, cur_f)
+        target_set = set(frame_indices)
+        max_f = int(frame_indices[-1])
+        while cur_f <= max_f:
+            if cur_f in target_set:
+                ok, frame = cap.read()
+                if not ok or frame is None:
+                    break
+                if clip_w != orig_w or clip_h != orig_h:
+                    frame = cv2.resize(frame, (clip_w, clip_h), interpolation=cv2.INTER_AREA)
+                writer.write(frame)
+                written += 1
+            else:
+                if not cap.grab():
+                    break
+            cur_f += 1
+    else:
+        for idx in frame_indices:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, int(idx))
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                break
+            if clip_w != orig_w or clip_h != orig_h:
+                frame = cv2.resize(frame, (clip_w, clip_h), interpolation=cv2.INTER_AREA)
+            writer.write(frame)
+            written += 1
     writer.release()
-    return written
+    return written, eff_scale, clip_w, clip_h
 
 
 def _point_in_shrunk_box(
@@ -961,12 +997,20 @@ def _filter_frame_slot_collisions(
             if ns not in frame_obs or ns not in frame_masks:
                 continue
             nb = frame_obs[ns]["bbox"]
+            nb_h = max(1.0, float(nb[3]) - float(nb[1]))
             iou, contain_fs = _mask_overlap_stats(frame_masks[fs], frame_masks[ns])
+            x_ov_nf = _box_horiz_overlap_ratio(fb, nb)
+            waist_snap_ov = (
+                x_ov_nf >= 0.45
+                and float(fb[3]) >= float(nb[1]) + 0.15 * nb_h
+                and float(fb[3]) <= float(nb[3]) + 0.08 * nb_h
+            )
             if (
                 iou >= 0.20
                 or contain_fs >= 0.22
-                or _point_in_shrunk_box(f_foot, nb, 0.04)
-                or _point_in_shrunk_box(f_center, nb, 0.04)
+                or _point_in_shrunk_box(f_foot, nb, 0.0)
+                or _point_in_shrunk_box(f_center, nb, 0.0)
+                or waist_snap_ov
             ):
                 frame_obs.pop(fs, None)
                 frame_masks.pop(fs, None)
@@ -1054,8 +1098,32 @@ def _run_sam2_clip(
     z_far_m: float,
     ref_labs: Optional[Dict[str, Optional[Tuple[float, float, float]]]] = None,
     on_frame_done: Optional[Callable[[int, int], None]] = None,
+    clip_w: Optional[int] = None,
+    clip_h: Optional[int] = None,
 ) -> Dict[int, Dict[str, Dict]]:
     """Run SAM2VideoPredictor with pinhole size, court-half, near-occludes-far, and collision guards."""
+    cw = int(clip_w or orig_w)
+    ch = int(clip_h or orig_h)
+    sx_to_clip = float(cw) / float(max(1, orig_w))
+    sy_to_clip = float(ch) / float(max(1, orig_h))
+    sx_to_orig = float(orig_w) / float(max(1, cw))
+    sy_to_orig = float(orig_h) / float(max(1, ch))
+    scaled_bboxes = [
+        [
+            float(b[0]) * sx_to_clip,
+            float(b[1]) * sy_to_clip,
+            float(b[2]) * sx_to_clip,
+            float(b[3]) * sy_to_clip,
+        ]
+        for b in prompt_bboxes
+    ]
+    # Transform H so clip-space pixels project directly into court meters
+    S_clip_to_orig = np.array(
+        [[sx_to_orig, 0.0, 0.0], [0.0, sy_to_orig, 0.0], [0.0, 0.0, 1.0]],
+        dtype=np.float64,
+    )
+    H_clip = H @ S_clip_to_orig
+
     predictor = SAM2VideoPredictor(
         overrides=dict(
             model=sam_model,
@@ -1072,7 +1140,7 @@ def _run_sam2_clip(
 
     results_iter = predictor(
         source=str(clip_path),
-        bboxes=prompt_bboxes,
+        bboxes=scaled_bboxes,
         stream=True,
     )
     for local_i, result in enumerate(results_iter):
@@ -1089,16 +1157,26 @@ def _run_sam2_clip(
             for m_i in range(min(n_masks, len(slots))):
                 slot = slots[m_i]
                 m_np = masks_t[m_i].detach().cpu().numpy()
-                if m_np.shape[0] != orig_h or m_np.shape[1] != orig_w:
+                if m_np.shape[0] != ch or m_np.shape[1] != cw:
                     m_np = cv2.resize(
                         m_np.astype(np.float32),
-                        (orig_w, orig_h),
+                        (cw, ch),
                         interpolation=cv2.INTER_NEAREST,
                     )
                 m_bool = m_np > 0.5
-                obs = _mask_to_player_obs(m_bool, orig_w, orig_h, H)
-                if obs is None:
+                obs_clip = _mask_to_player_obs(m_bool, cw, ch, H_clip)
+                if obs_clip is None:
                     continue
+
+                # Map clip-space pixel coordinates back to full original frame coordinates
+                bx1, by1, bx2, by2 = obs_clip["bbox"]
+                obs = {
+                    "foot_px": (obs_clip["foot_px"][0] * sx_to_orig, obs_clip["foot_px"][1] * sy_to_orig),
+                    "head_px": (obs_clip["head_px"][0] * sx_to_orig, obs_clip["head_px"][1] * sy_to_orig),
+                    "court_m": obs_clip["court_m"],
+                    "bbox": (bx1 * sx_to_orig, by1 * sy_to_orig, bx2 * sx_to_orig, by2 * sy_to_orig),
+                    "mask_h": obs_clip["mask_h"] * sy_to_orig,
+                }
 
                 # Pinhole mask-height sanity guard + far-court near-player height ceiling
                 exp_side = _expected_side_for_slot(slot, match_format)
@@ -1116,7 +1194,7 @@ def _run_sam2_clip(
                     continue
 
                 if orig_img is not None:
-                    obs["torso_lab"] = _sample_torso_lab(orig_img, obs["bbox"])
+                    obs["torso_lab"] = _sample_torso_lab(orig_img, obs_clip["bbox"])
 
                 frame_obs[slot] = obs
                 frame_masks[slot] = m_bool
@@ -1459,7 +1537,56 @@ def _interpolate_and_smooth_tracks(
             }
         observed_pct[slot] = round(100.0 * obs_count / max(1, total_frames), 1)
 
+    # Dense per-frame near-occludes-far visibility pass: when a far player's foot or bbox
+    # center lies behind a near player's bbox, mark occluded (observed=False, obs_alpha=0.0)
+    # so HUD rings hide cleanly on video while keeping smooth court_m dots on the minimap.
+    _mark_occluded_far_players(frame_players, match_format)
+
     return frame_players, players_tracked, observed_pct
+
+
+def _mark_occluded_far_players(
+    frame_players: List[Dict[str, Dict]],
+    match_format: str,
+) -> int:
+    """Mark far-court players whose 2D foot/bbox-center lies inside any near-court bbox as occluded."""
+    occluded_count = 0
+    for fdata in frame_players:
+        if not isinstance(fdata, dict) or not fdata:
+            continue
+        near_boxes: List[Tuple[float, float, float, float]] = []
+        far_slots: List[str] = []
+        for lbl, d in fdata.items():
+            if not isinstance(d, dict):
+                continue
+            side = _expected_side_for_slot(lbl, match_format)
+            bb = d.get("bbox")
+            if side == "near" and isinstance(bb, (list, tuple)) and len(bb) == 4:
+                near_boxes.append((float(bb[0]), float(bb[1]), float(bb[2]), float(bb[3])))
+            elif side == "far":
+                far_slots.append(lbl)
+        if not near_boxes or not far_slots:
+            continue
+        for fs in far_slots:
+            fd = fdata[fs]
+            foot = fd.get("foot_px")
+            bb = fd.get("bbox")
+            center = None
+            if isinstance(bb, (list, tuple)) and len(bb) == 4:
+                center = (0.5 * (float(bb[0]) + float(bb[2])), 0.5 * (float(bb[1]) + float(bb[3])))
+            is_occ = False
+            for nb in near_boxes:
+                if (foot is not None and _point_in_shrunk_box((foot[0], foot[1]), nb, 0.0)) or (
+                    center is not None and _point_in_shrunk_box(center, nb, 0.0)
+                ):
+                    is_occ = True
+                    break
+            if is_occ:
+                fd["observed"] = False
+                fd["occluded"] = True
+                fd["obs_alpha"] = 0.0
+                occluded_count += 1
+    return occluded_count
 
 
 def reproject_tracks_with_homographies(
@@ -1572,7 +1699,7 @@ def _select_pose_sample_frames(
         return [], 10.0, motion_energy
 
     if device == "cuda" and duration_sec <= 60.0:
-        target_hz = 15.0
+        target_hz = 12.0
         step = max(1, int(round(fps_safe / target_hz)))
         return list(range(0, total_frames, step)), fps_safe / float(step), motion_energy
 
@@ -2060,7 +2187,7 @@ def _run_bidirectional_sam2(
     observations: Dict[int, Dict[str, Dict]] = {}
 
     fwd_clip = tmpdir / f"fwd{tag}.mp4"
-    fwd_written = _write_sampled_clip(
+    fwd_written, _, fwd_cw, fwd_ch = _write_sampled_clip(
         cap, fwd_indices, fwd_clip, fps=max(1.0, fps / stride), orig_w=orig_w, orig_h=orig_h
     )
     fwd_indices = fwd_indices[:fwd_written]
@@ -2088,12 +2215,14 @@ def _run_bidirectional_sam2(
             z_far_m=z_far_m,
             ref_labs=ref_labs,
             on_frame_done=_fwd_prog,
+            clip_w=fwd_cw,
+            clip_h=fwd_ch,
         )
         observations.update(fwd_obs)
 
     if len(bwd_indices) > 1:
         bwd_clip = tmpdir / f"bwd{tag}.mp4"
-        bwd_written = _write_sampled_clip(
+        bwd_written, _, bwd_cw, bwd_ch = _write_sampled_clip(
             cap, bwd_indices, bwd_clip, fps=max(1.0, fps / stride), orig_w=orig_w, orig_h=orig_h
         )
         bwd_indices = bwd_indices[:bwd_written]
@@ -2122,6 +2251,8 @@ def _run_bidirectional_sam2(
                 z_far_m=z_far_m,
                 ref_labs=ref_labs,
                 on_frame_done=_bwd_prog,
+                clip_w=bwd_cw,
+                clip_h=bwd_ch,
             )
             for k, v in bwd_obs.items():
                 if k not in observations:
@@ -2329,15 +2460,19 @@ def _recover_slot_dropout_gaps(
     ref_labs: Dict[str, Optional[Tuple[float, float, float]]],
     yolo_model: YOLO,
 ) -> None:
-    """Re-seed SAM 2.1 on up to 4 longest dropout gaps (>= 0.75s) per slot, near side strictly first."""
-    min_gap_frames = max(4, int(round(0.75 * fps)))
+    """Re-seed SAM 2.1 on up to 2 longest dropout gaps (>= 1.5s) per slot (max 4 total), near side first."""
+    min_gap_frames = max(4, int(round(1.50 * fps)))
     step_f = max(1, int(round(0.5 * fps)))
     ordered_slots = sorted(
         slots,
         key=lambda sl: (0 if _expected_side_for_slot(sl, match_format) == "near" else 1, sl),
     )
+    total_recoveries = 0
+    max_total_recoveries = 4
 
     for sl in ordered_slots:
+        if total_recoveries >= max_total_recoveries:
+            break
         slot_frames = sorted(f for f, d in observations.items() if sl in d)
         gaps: List[Tuple[int, int]] = []
         if not slot_frames:
@@ -2368,7 +2503,9 @@ def _recover_slot_dropout_gaps(
             and _lab_distance(r_lab, partner_lab) >= 16.0
         )
 
-        for g_idx, (g_start, g_end) in enumerate(gaps[:4]):
+        for g_idx, (g_start, g_end) in enumerate(gaps[:2]):
+            if total_recoveries >= max_total_recoveries:
+                break
             scan_lo = g_start + int(round(0.20 * fps))
             scan_hi = g_end - int(round(0.10 * fps))
             if scan_hi < scan_lo:
@@ -2408,8 +2545,9 @@ def _recover_slot_dropout_gaps(
                 continue
 
             seed_f, seed_box, seed_score = best_cand
-            win_lo = max(0, g_start - int(round(fps)))
-            win_hi = min(max(0, total_frames - 1), g_end + int(round(fps)))
+            win_lo = max(0, g_start - int(round(0.5 * fps)))
+            win_hi = min(max(0, total_frames - 1), g_end + int(round(0.5 * fps)))
+            total_recoveries += 1
             print(
                 f"[FeatherIQ] Recovering dropout gap for {sl} [{g_start}..{g_end}] "
                 f"from frame {seed_f} ({seed_f / max(1.0, fps):.2f}s, score={seed_score:.2f})",
@@ -2449,6 +2587,20 @@ def _recover_slot_dropout_gaps(
                 cand_obs = d_map[sl]
                 if any(_box_iou(cand_obs["bbox"], cur_map[o_sl]["bbox"]) >= 0.30 for o_sl in cur_map if "bbox" in cur_map[o_sl]):
                     continue
+                # Enforce near-occludes-far on recovered far-slot keyframes too
+                if exp_side == "far":
+                    cb = cand_obs["bbox"]
+                    c_foot = cand_obs["foot_px"]
+                    c_center = (0.5 * (float(cb[0]) + float(cb[2])), 0.5 * (float(cb[1]) + float(cb[3])))
+                    occ_near = False
+                    for o_sl, o_d in cur_map.items():
+                        if _expected_side_for_slot(o_sl, match_format) == "near" and "bbox" in o_d:
+                            nb = o_d["bbox"]
+                            if _point_in_shrunk_box(c_foot, nb, 0.0) or _point_in_shrunk_box(c_center, nb, 0.0):
+                                occ_near = True
+                                break
+                    if occ_near:
+                        continue
                 observations.setdefault(f_i, {})[sl] = cand_obs
                 merged += 1
             print(f"[FeatherIQ] Gap recovery merged {merged} keyframe(s) for {sl}.", flush=True)
@@ -2575,9 +2727,9 @@ def track_players_sam2(
     """
     has_cuda = torch.cuda.is_available()
     device = "cuda" if has_cuda else "cpu"
-    model_name = _resolve_weights_path(sam_model or ("sam2.1_s.pt" if has_cuda else "sam2.1_t.pt"))
-    imgsz = int(sam_imgsz or (640 if has_cuda else 512))
-    target_hz = float(sam_hz or (15.0 if has_cuda else 2.5))
+    model_name = _resolve_weights_path(sam_model or "sam2.1_t.pt")
+    imgsz = int(sam_imgsz or 512)
+    target_hz = float(sam_hz or (6.0 if has_cuda else 2.5))
     stride = max(1, int(round(fps / max(1.0, target_hz))))
     f_px, z_far_m = _calibrate_pinhole(H_inv, orig_w)
 
@@ -2753,4 +2905,53 @@ def track_players_sam2(
         orig_w=orig_w,
     )
     print(f"[FeatherIQ] SAM 2.1 observed coverage: {observed_pct}")
+    # Dense per-frame near-occludes-far visibility pass: when a far player's foot or bbox
+    # center lies behind a near player's bbox, mark occluded (observed=False, obs_alpha=0.0)
+    # so HUD rings hide cleanly on video while keeping smooth court_m dots on the minimap.
+    _mark_occluded_far_players(frame_players, match_format)
+
     return frame_players, players_tracked, observed_pct
+
+
+def _mark_occluded_far_players(
+    frame_players: List[Dict[str, Dict]],
+    match_format: str,
+) -> int:
+    """Mark far-court players whose 2D foot/bbox-center lies inside any near-court bbox as occluded."""
+    occluded_count = 0
+    for fdata in frame_players:
+        if not isinstance(fdata, dict) or not fdata:
+            continue
+        near_boxes: List[Tuple[float, float, float, float]] = []
+        far_slots: List[str] = []
+        for lbl, d in fdata.items():
+            if not isinstance(d, dict):
+                continue
+            side = _expected_side_for_slot(lbl, match_format)
+            bb = d.get("bbox")
+            if side == "near" and isinstance(bb, (list, tuple)) and len(bb) == 4:
+                near_boxes.append((float(bb[0]), float(bb[1]), float(bb[2]), float(bb[3])))
+            elif side == "far":
+                far_slots.append(lbl)
+        if not near_boxes or not far_slots:
+            continue
+        for fs in far_slots:
+            fd = fdata[fs]
+            foot = fd.get("foot_px")
+            bb = fd.get("bbox")
+            center = None
+            if isinstance(bb, (list, tuple)) and len(bb) == 4:
+                center = (0.5 * (float(bb[0]) + float(bb[2])), 0.5 * (float(bb[1]) + float(bb[3])))
+            is_occ = False
+            for nb in near_boxes:
+                if (foot is not None and _point_in_shrunk_box((foot[0], foot[1]), nb, 0.0)) or (
+                    center is not None and _point_in_shrunk_box(center, nb, 0.0)
+                ):
+                    is_occ = True
+                    break
+            if is_occ:
+                fd["observed"] = False
+                fd["occluded"] = True
+                fd["obs_alpha"] = 0.0
+                occluded_count += 1
+    return occluded_count

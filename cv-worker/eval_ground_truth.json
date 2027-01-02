@@ -1,0 +1,139 @@
+{
+  "version": 1,
+  "notes": "Hand-verified ground-truth rally annotations for FeatherIQ CV benchmark. Edit any shot timestamp/player/type if you spot a borderline call, then re-run eval_benchmark.py.",
+  "clips": {
+    "clip1.mp4": {
+      "description": "4K 16:9 landscape doubles (~50fps VFR), angled low-rear blue court, 5 consecutive jump smashes by P1",
+      "match_format": "doubles",
+      "calibration_preset": "cropped_near_doubles",
+      "court_corners": [
+        [0.440, 0.742],
+        [0.735, 0.752],
+        [0.748, 0.866],
+        [0.265, 0.812]
+      ],
+      "player_legend": {
+        "P1": "Near-left (dark jersey, orange/gold collar)",
+        "P2": "Near-right (dark jersey, white back print)",
+        "P3": "Far-left/center (yellow-beige shirt, white shorts)",
+        "P4": "Far-right (dark shirt, dark shorts)"
+      },
+      "rally_start_sec": 2.0,
+      "rally_end_sec": 17.0,
+      "shots": [
+        {"timestamp_sec": 2.00, "player_label": "P4", "shot_type": "Serve"},
+        {"timestamp_sec": 3.36, "player_label": "P1", "shot_type": "Drive"},
+        {"timestamp_sec": 4.10, "player_label": "P4", "shot_type": "Drive"},
+        {"timestamp_sec": 5.10, "player_label": "P1", "shot_type": "Net"},
+        {"timestamp_sec": 5.90, "player_label": "P3", "shot_type": "Net"},
+        {"timestamp_sec": 7.60, "player_label": "P1", "shot_type": "Lift"},
+        {"timestamp_sec": 8.15, "player_label": "P4", "shot_type": "Clear"},
+        {"timestamp_sec": 9.95, "player_label": "P1", "shot_type": "Smash"},
+        {"timestamp_sec": 10.65, "player_label": "P3", "shot_type": "Lift"},
+        {"timestamp_sec": 12.18, "player_label": "P1", "shot_type": "Smash"},
+        {"timestamp_sec": 12.78, "player_label": "P3", "shot_type": "Lift"},
+        {"timestamp_sec": 13.55, "player_label": "P1", "shot_type": "Smash"},
+        {"timestamp_sec": 14.20, "player_label": "P3", "shot_type": "Lift"},
+        {"timestamp_sec": 14.85, "player_label": "P1", "shot_type": "Smash"},
+        {"timestamp_sec": 15.40, "player_label": "P3", "shot_type": "Lift"},
+        {"timestamp_sec": 16.05, "player_label": "P1", "shot_type": "Smash"},
+        {"timestamp_sec": 16.95, "player_label": "P3", "shot_type": "Net"}
+      ]
+    },
+    "clip2.mp4": {
+      "description": "4K 9:16 portrait doubles (~58fps VFR), low-rear blue court, spectator walks across foreground at 12.5-13.8s",
+      "match_format": "doubles",
+      "calibration_preset": "custom",
+      "court_corners": [
+        [0.258, 0.578, 0.0, 0.0],
+        [0.630, 0.575, 6.1, 0.0],
+        [0.145, 0.634, 0.0, 8.68],
+        [0.455, 0.625, 3.05, 8.68],
+        [0.790, 0.616, 6.1, 8.68],
+        [0.735, 0.724, 3.05, 12.64],
+        [0.822, 0.768, 3.05, 13.4]
+      ],
+      "player_legend": {
+        "P1": "Near (white-to-teal gradient jersey, serves front-center)",
+        "P2": "Near (all-black shirt & shorts, starts back-center)",
+        "P3": "Far-left (dark shirt & shorts)",
+        "P4": "Far-right (purple/white shirt, white shorts)"
+      },
+      "rally_start_sec": 1.24,
+      "rally_end_sec": 26.57,
+      "shots": [
+        {"timestamp_sec": 1.24, "player_label": "P1", "shot_type": "Serve"},
+        {"timestamp_sec": 1.95, "player_label": "P3", "shot_type": "Lift"},
+        {"timestamp_sec": 2.72, "player_label": "P2", "shot_type": "Drop"},
+        {"timestamp_sec": 3.50, "player_label": "P4", "shot_type": "Lift"},
+        {"timestamp_sec": 4.13, "player_label": "P1", "shot_type": "Drop"},
+        {"timestamp_sec": 5.65, "player_label": "P4", "shot_type": "Drive"},
+        {"timestamp_sec": 6.30, "player_label": "P1", "shot_type": "Drive"},
+        {"timestamp_sec": 7.28, "player_label": "P3", "shot_type": "Drop"},
+        {"timestamp_sec": 7.83, "player_label": "P1", "shot_type": "Lift"},
+        {"timestamp_sec": 9.14, "player_label": "P3", "shot_type": "Drop"},
+        {"timestamp_sec": 9.73, "player_label": "P2", "shot_type": "Net"},
+        {"timestamp_sec": 10.58, "player_label": "P4", "shot_type": "Lift"},
+        {"timestamp_sec": 12.25, "player_label": "P2", "shot_type": "Smash"},
+        {"timestamp_sec": 13.10, "player_label": "P4", "shot_type": "Lift"},
+        {"timestamp_sec": 13.85, "player_label": "P2", "shot_type": "Drop"},
+        {"timestamp_sec": 14.79, "player_label": "P4", "shot_type": "Net"},
+        {"timestamp_sec": 15.19, "player_label": "P1", "shot_type": "Net"},
+        {"timestamp_sec": 15.56, "player_label": "P4", "shot_type": "Net"},
+        {"timestamp_sec": 16.09, "player_label": "P1", "shot_type": "Net"},
+        {"timestamp_sec": 16.80, "player_label": "P4", "shot_type": "Lift"},
+        {"timestamp_sec": 18.95, "player_label": "P1", "shot_type": "Smash"},
+        {"timestamp_sec": 19.64, "player_label": "P3", "shot_type": "Net"},
+        {"timestamp_sec": 20.76, "player_label": "P1", "shot_type": "Lift"},
+        {"timestamp_sec": 21.84, "player_label": "P4", "shot_type": "Clear"},
+        {"timestamp_sec": 23.08, "player_label": "P1", "shot_type": "Smash"},
+        {"timestamp_sec": 23.70, "player_label": "P3", "shot_type": "Drive"},
+        {"timestamp_sec": 24.25, "player_label": "P2", "shot_type": "Drive"},
+        {"timestamp_sec": 25.38, "player_label": "P4", "shot_type": "Drop"},
+        {"timestamp_sec": 26.57, "player_label": "P1", "shot_type": "Net"}
+      ]
+    },
+    "clip3.mp4": {
+      "description": "1080p pillarboxed vertical singles reel (30fps CFR), elevated broadcast angle, Men's Singles Finals",
+      "match_format": "singles",
+      "calibration_preset": "full_singles",
+      "court_corners": [
+        [0.382, 0.470],
+        [0.578, 0.470],
+        [0.635, 0.713],
+        [0.354, 0.713]
+      ],
+      "player_legend": {
+        "P1": "Near (purple/dark shirt — Jewel Angelo Albo)",
+        "P2": "Far (blue/teal shirt — Clarence Villaflor)"
+      },
+      "rally_start_sec": 1.33,
+      "rally_end_sec": 21.80,
+      "shots": [
+        {"timestamp_sec": 1.33, "player_label": "P1", "shot_type": "Serve"},
+        {"timestamp_sec": 2.00, "player_label": "P2", "shot_type": "Net"},
+        {"timestamp_sec": 2.67, "player_label": "P1", "shot_type": "Net"},
+        {"timestamp_sec": 3.17, "player_label": "P2", "shot_type": "Lift"},
+        {"timestamp_sec": 3.96, "player_label": "P1", "shot_type": "Smash"},
+        {"timestamp_sec": 4.35, "player_label": "P2", "shot_type": "Lift"},
+        {"timestamp_sec": 6.00, "player_label": "P1", "shot_type": "Drop"},
+        {"timestamp_sec": 6.51, "player_label": "P2", "shot_type": "Net"},
+        {"timestamp_sec": 7.67, "player_label": "P1", "shot_type": "Net"},
+        {"timestamp_sec": 8.20, "player_label": "P2", "shot_type": "Lift"},
+        {"timestamp_sec": 9.83, "player_label": "P1", "shot_type": "Smash"},
+        {"timestamp_sec": 10.64, "player_label": "P2", "shot_type": "Net"},
+        {"timestamp_sec": 12.00, "player_label": "P1", "shot_type": "Net"},
+        {"timestamp_sec": 12.83, "player_label": "P2", "shot_type": "Net"},
+        {"timestamp_sec": 13.67, "player_label": "P1", "shot_type": "Lift"},
+        {"timestamp_sec": 15.33, "player_label": "P2", "shot_type": "Smash"},
+        {"timestamp_sec": 15.96, "player_label": "P1", "shot_type": "Net"},
+        {"timestamp_sec": 16.50, "player_label": "P2", "shot_type": "Net"},
+        {"timestamp_sec": 17.50, "player_label": "P1", "shot_type": "Net"},
+        {"timestamp_sec": 18.67, "player_label": "P2", "shot_type": "Lift"},
+        {"timestamp_sec": 19.50, "player_label": "P1", "shot_type": "Drop"},
+        {"timestamp_sec": 20.50, "player_label": "P2", "shot_type": "Lift"},
+        {"timestamp_sec": 21.80, "player_label": "P1", "shot_type": "Smash"}
+      ]
+    }
+  }
+}

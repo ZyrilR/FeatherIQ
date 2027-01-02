@@ -167,7 +167,8 @@ def generate_coaching_feedback(
     target_player: str, summary: dict, shots: list[dict]
 ) -> dict:
     """Use Google Gemini free tier to produce structured coaching feedback."""
-    if not GEMINI_API_KEY:
+    api_key = (os.getenv("GEMINI_API_KEY", "") or GEMINI_API_KEY).strip()
+    if not api_key:
         return {
             "summary": "Gemini API key not configured. Add GEMINI_API_KEY to enable AI coaching.",
             "strengths": [],
@@ -192,6 +193,12 @@ def generate_coaching_feedback(
             ],
         }
 
+    is_cv_det = str(summary.get("shot_detection_mode", "")) == "cv_deterministic"
+    shot_det_desc = (
+        "shots are detected deterministically using SAM 2.1 player tracking, full-clip + windowed TrackNetV3 shuttle tracking, Audio DSP impact peaks, and YOLO11m-pose swing kinematics (original audio is preserved in the output video only)."
+        if is_cv_det
+        else "shots are detected visually using SAM 2.1 player tracking, Gemini Video, and windowed TrackNetV3 shuttle tracking (original audio is preserved in the output video only)."
+    )
     player_shots = [s for s in shots if s["player_label"] == target_player]
     prompt = f"""
 You are an elite badminton coach analyzing a match clip for player {target_player}.
@@ -199,8 +206,8 @@ The match summary (including shot_type_counts, players_tracked, rally_active_sec
 When evaluating {target_player}'s shots, reference concrete shot telemetry where relevant:
 - Shot placement: start_x_m/start_y_m -> landing_x_m/landing_y_m (court width 0..6.1m, far baseline 0m, net 6.7m, near baseline 13.4m)
 - Contact posture & zone: contact_posture (overhead / mid / underhand) and court_zone (front / mid / rear) to identify late underhand retrievals or poor shot selection
-- Shot detection: shots are detected visually using SAM 2.1 player tracking, Gemini Video, and windowed TrackNetV3 shuttle tracking (original audio is preserved in the output video only).
-- Shot speed provenance: speed_kmh uses `tracked_drag_ode` (windowed TrackNetV3/motion-blob shuttle tracking anchored to the Cohen & Clanet 2D feather-shuttlecock drag ODE) or `drag_launch_est` (endpoint 2D drag ODE fallback from court positions and flight time), NOT radar-measured, and may be null when speed_provenance is "unavailable" (do not treat null speed as a slow shot)
+- Shot detection: {shot_det_desc}
+- Shot speed provenance: speed_kmh uses `tracked_drag_ode` (windowed TrackNetV3/motion-blob shuttle tracking anchored to the Cohen & Clanet 2D feather-shuttlecock drag ODE) when tracking succeeds, and is null when speed_provenance is "unavailable" (NOT radar-measured; do not treat null speed as a slow shot)
 - Doubles spacing (if present in summary): doubles_formation_pct (front_back_pct vs side_by_side_pct vs bunched_pct) to advise on doubles rotation
 
 Return ONLY valid JSON with keys: "summary" (string), "strengths" (list of 2-3 strings),
@@ -210,27 +217,25 @@ All-court match summary: {json.dumps(summary)}
 Player {target_player} shots: {json.dumps(player_shots[:60])}
 """
     try:
-        timeout_sec = max(30.0, float(os.getenv("GEMINI_TIMEOUT_SEC", "90") or 90.0))
+        timeout_sec = max(30.0, float(os.getenv("GEMINI_TIMEOUT_SEC", "60") or 60.0))
     except Exception:
-        timeout_sec = 90.0
+        timeout_sec = 60.0
 
     primary_model = (
-        os.getenv("GEMINI_COACHING_MODEL", "gemini-3.6-flash").strip()
-        or "gemini-3.6-flash"
+        os.getenv("GEMINI_COACHING_MODEL", "gemini-3.5-flash-lite").strip()
+        or "gemini-3.5-flash-lite"
     )
     models_to_try: list[str] = [primary_model]
     for fb in (
-        "gemini-3.5-flash",
-        "gemini-3.8-flash",
         "gemini-3.5-flash-lite",
         "gemini-3.1-flash-lite",
     ):
         if fb not in models_to_try:
             models_to_try.append(fb)
-    thinking_level = os.getenv("GEMINI_THINKING_LEVEL", "low").strip().lower() or "low"
+    thinking_level = os.getenv("GEMINI_THINKING_LEVEL", "medium").strip().lower() or "medium"
 
     client = genai.Client(
-        api_key=GEMINI_API_KEY,
+        api_key=api_key,
         http_options={
             "timeout": int(round(timeout_sec * 1000)),
             "retry_options": {"attempts": 1},
@@ -387,10 +392,16 @@ def process_next_job() -> bool:
                 calibration_preset=calibration_preset,
                 progress_callback=reporter.report,
                 player_anchors=player_anchors,
+                shot_detector=os.getenv("FEATHERIQ_SHOT_DETECTOR") or None,
             )
 
-            print("[FeatherIQ] Generating Gemini coaching insights...")
-            reporter.report(86, "Generating Gemini AI coaching feedback", force=True)
+            api_key_now = (os.getenv("GEMINI_API_KEY", "") or GEMINI_API_KEY).strip()
+            if api_key_now:
+                print("[FeatherIQ] Generating Gemini coaching insights...")
+                reporter.report(86, "Generating Gemini AI coaching feedback", force=True)
+            else:
+                print("[FeatherIQ] Skipping optional Gemini AI coaching (GEMINI_API_KEY not set).")
+                reporter.report(86, "Skipping optional AI coaching (no API key)", force=True)
             coaching = generate_coaching_feedback(
                 target_player, result["summary"], result["shots"]
             )
