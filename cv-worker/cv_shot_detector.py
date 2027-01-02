@@ -1083,30 +1083,39 @@ def _prune_boundary_dead_time_hits(
                 and disp_tail < 0.45
             ):
                 items.pop()
+            # T4: Silent non-tight ultra-short trailing echo (e.g. post-rally bounce/follow-through)
+            elif (
+                (not tight_tn)
+                and (items[-1].get("audio_peak") is None)
+                and dt_prev <= 0.40
+                and ((not hitter_side_swing) or max_ws < 2.20)
+            ):
+                items.pop()
             else:
                 break
 
     return items
 
 
-def _dedup_post_viterbi_same_side_hits(
+def _dedup_post_viterbi_same_side_indices(
     hits: List[Dict],
     match_format: str,
     max_dt: float = 0.55,
     hard_min_dt: float = 0.35,
-) -> List[Dict]:
+) -> List[int]:
     """
-    Remove consecutive same-side ghosts within max_dt after Viterbi assigns sides
-    (keeping the stronger multi-sensor hit; preserves rapid 3-sensor exchanges >= hard_min_dt).
+    Return kept hit indices after removing consecutive same-side ghosts within max_dt
+    post-Viterbi (keeping the stronger multi-sensor hit; preserves rapid 3-sensor
+    exchanges >= hard_min_dt).
     """
     if len(hits) < 2:
-        return hits
-    out: List[Dict] = []
-    for cur in hits:
-        if not out:
-            out.append(cur)
+        return list(range(len(hits)))
+    kept: List[int] = []
+    for idx, cur in enumerate(hits):
+        if not kept:
+            kept.append(idx)
             continue
-        prev = out[-1]
+        prev = hits[kept[-1]]
         t_cur = float(cur.get("timestamp_sec", cur.get("t_sec", 0.0)))
         t_prev = float(prev.get("timestamp_sec", prev.get("t_sec", 0.0)))
         dt = t_cur - t_prev
@@ -1121,10 +1130,30 @@ def _dedup_post_viterbi_same_side_hits(
             )
             if not (dt >= hard_min_dt and both_3sensor):
                 if float(cur.get("score", 0.0)) > float(prev.get("score", 0.0)):
-                    out[-1] = cur
+                    kept[-1] = idx
                 continue
-        out.append(cur)
-    return out
+        kept.append(idx)
+    return kept
+
+
+def _dedup_post_viterbi_same_side_hits(
+    hits: List[Dict],
+    match_format: str,
+    max_dt: float = 0.55,
+    hard_min_dt: float = 0.35,
+) -> List[Dict]:
+    """
+    Remove consecutive same-side ghosts within max_dt after Viterbi assigns sides
+    (keeping the stronger multi-sensor hit; preserves rapid 3-sensor exchanges >= hard_min_dt).
+    """
+    if len(hits) < 2:
+        return hits
+    return [
+        hits[idx]
+        for idx in _dedup_post_viterbi_same_side_indices(
+            hits, match_format, max_dt=max_dt, hard_min_dt=hard_min_dt
+        )
+    ]
 
 
 def detect_shots_deterministic(
@@ -1314,7 +1343,7 @@ def _classify_single_shot(
             has_ode
             and v0_f >= 190.0
             and th_f <= 10.0
-            and (dt is None or dt <= 0.90)
+            and (dt is None or dt <= 0.95)
         )
         smash_ode_steep = (
             posture == "overhead"
@@ -1474,6 +1503,24 @@ def classify_shots_kinematics(
         full_tracknet=full_tracknet,
         H_inv_list=H_inv_list,
     )
+    kept_idx = _dedup_post_viterbi_same_side_indices(prepared_shots, match_format)
+    if len(kept_idx) < len(prepared_shots):
+        prepared_shots = [prepared_shots[k] for k in kept_idx]
+        if isinstance(shuttle_windows, list) and len(shuttle_windows) > 0:
+            shuttle_windows[:] = [
+                shuttle_windows[k] for k in kept_idx if k < len(shuttle_windows)
+            ]
+        _assign_hitters_viterbi_cv(
+            hits=prepared_shots,
+            match_format=match_format,
+            player_tracks=player_tracks,
+            swing_kinematics=swing_kinematics,
+            fps=fps_safe,
+            total_frames=total_frames,
+            shuttle_windows=shuttle_windows,
+            full_tracknet=full_tracknet,
+            H_inv_list=H_inv_list,
+        )
     _populate_shot_geometry(prepared_shots, player_tracks, fps_safe, total_frames, match_format)
 
     n = len(prepared_shots)
