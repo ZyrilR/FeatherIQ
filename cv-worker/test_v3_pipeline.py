@@ -3114,6 +3114,15 @@ class TestV4DeterministicCvDetector(unittest.TestCase):
         _, rw_swg = _sanitize_wrist_sequence(seq_swing)
         self.assertEqual(rw_swg, [(160.0, 260.0), (168.0, 195.0), (176.0, 130.0)])
 
+        # 4b) Large foreground box (h_box=340px) crossing wrists during smash rotation -> NOT L/R swapped
+        seq_fg_cross = [
+            {"t_sec": 0.0, "h_box": 340.0, "kp": _make_kp((655.0, 974.0), (626.0, 1053.0), (620.0, 1040.0), (660.0, 1040.0))},
+            {"t_sec": 0.1, "h_box": 340.0, "kp": _make_kp((585.0, 1081.0), (678.0, 1043.0), (620.0, 1040.0), (660.0, 1040.0))},
+        ]
+        lw_fg, rw_fg = _sanitize_wrist_sequence(seq_fg_cross)
+        self.assertEqual(lw_fg[1], (585.0, 1081.0))
+        self.assertEqual(rw_fg[1], (678.0, 1043.0))
+
         # 5) Occluded slots (occluded=True or obs_alpha<=0.10) are skipped in extract_player_swing_kinematics
         seen_crops = []
 
@@ -3228,6 +3237,59 @@ class TestV4DeterministicCvDetector(unittest.TestCase):
         kept_t3 = _prune_boundary_dead_time_hits(hits_t3, _make_tracks(True), swing_t3, fps, dur, match_format="doubles")
         self.assertEqual([h["timestamp_sec"] for h in kept_t3], [5.0, 16.24, 17.08, 18.48])
 
+        # T3b: silent (audio_peak=None) frozen-court trailing ghost pruned even when hitter_side_swing is True
+        swing_t3b = {
+            "fps": fps,
+            "sampled_hz": 12.0,
+            "players": {
+                "P1": [
+                    {"t_sec": 16.24, "swing_score": 1.80, "wrist_speed": 3.50, "pose_posture": "overhead"},
+                    {"t_sec": 18.48, "swing_score": 1.25, "wrist_speed": 2.40, "pose_posture": "mid"},
+                ],
+                "P3": [
+                    {"t_sec": 17.08, "swing_score": 1.25, "wrist_speed": 2.10, "pose_posture": "underhand"},
+                ],
+            },
+        }
+        hits_t3b = [
+            {"t_sec": 5.00, "timestamp_sec": 5.00, "player_label": "P1", "audio_peak": {"t_sec": 5.00}, "sensors": ["tracknet", "pose"], "turnaround": {"nearest_player": "P1", "conf": 0.85, "player_norm_d": 0.5}},
+            {"t_sec": 16.24, "timestamp_sec": 16.24, "player_label": "P1", "audio_peak": {"t_sec": 16.24}, "sensors": ["tracknet", "pose"], "turnaround": {"nearest_player": "P1", "conf": 0.85, "player_norm_d": 0.5}},
+            {"t_sec": 17.08, "timestamp_sec": 17.08, "player_label": "P3", "audio_peak": {"t_sec": 17.08}, "sensors": ["tracknet", "pose"], "turnaround": {"nearest_player": "P3", "conf": 0.80, "player_norm_d": 0.6}},
+            {"t_sec": 18.48, "timestamp_sec": 18.48, "player_label": "P1", "audio_peak": None, "sensors": ["tracknet", "pose"], "turnaround": {"nearest_player": "P1", "conf": 0.60, "player_norm_d": 1.25}},
+        ]
+        pruned_t3b = _prune_boundary_dead_time_hits(hits_t3b, _make_tracks(False), swing_t3b, fps, dur, match_format="doubles")
+        self.assertEqual([h["timestamp_sec"] for h in pruned_t3b], [5.0, 16.24, 17.08])
+
+        # L2: preserve real t0=2.00s high Serve with disp=0.61m, dt_next=0.84s even when disp_opp=0.10m
+        tracks_l2 = []
+        for f_i in range(n_frames):
+            t_s = f_i / fps
+            p3_x = 2.2 + (0.61 * min(1.0, max(0.0, (t_s - 2.00) / 0.90)))
+            p1_x = 2.0 + (0.10 if t_s >= 2.5 else 0.0)
+            tracks_l2.append(
+                {
+                    "P1": {"court_m": (p1_x, 9.8)},
+                    "P2": {"court_m": (4.0, 10.2)},
+                    "P3": {"court_m": (p3_x, 3.0)},
+                    "P4": {"court_m": (4.2, 3.0)},
+                }
+            )
+        swing_l2 = {
+            "fps": fps,
+            "sampled_hz": 12.0,
+            "players": {
+                "P4": [{"t_sec": 2.00, "swing_score": 0.45, "wrist_speed": 0.80, "pose_posture": "underhand"}],
+                "P1": [{"t_sec": 2.84, "swing_score": 1.20, "wrist_speed": 1.90, "pose_posture": "mid"}],
+            },
+        }
+        hits_l2 = [
+            {"t_sec": 2.00, "timestamp_sec": 2.00, "player_label": "P4", "sensors": ["tracknet", "pose"], "turnaround": {"nearest_player": "P4", "conf": 0.60, "player_norm_d": 1.15}},
+            {"t_sec": 2.84, "timestamp_sec": 2.84, "player_label": "P1", "sensors": ["tracknet", "pose"], "turnaround": {"nearest_player": "P1", "conf": 0.80, "player_norm_d": 0.55}},
+            {"t_sec": 4.20, "timestamp_sec": 4.20, "player_label": "P3", "sensors": ["tracknet", "pose"], "turnaround": {"nearest_player": "P3", "conf": 0.80, "player_norm_d": 0.60}},
+        ]
+        kept_l2 = _prune_boundary_dead_time_hits(hits_l2, tracks_l2, swing_l2, fps, dur, match_format="doubles")
+        self.assertEqual([h["timestamp_sec"] for h in kept_l2], [2.0, 2.84, 4.2])
+
     def test_v44_viterbi_long_gap_decay_and_lunge_net_rear_drop(self) -> None:
         from cv_shot_detector import _assign_hitters_viterbi_cv, _classify_single_shot
 
@@ -3312,6 +3374,56 @@ class TestV4DeterministicCvDetector(unittest.TestCase):
         ]
         refined_rule6 = _validate_and_refine_shot_types(shots_rule6, "doubles")
         self.assertEqual(refined_rule6[1]["shot_type"], "Drop")
+
+        # 6) Post-Viterbi dedup keeps 0.63s same-side return (13.30->13.93) while merging <0.55s echo
+        from cv_shot_detector import _dedup_post_viterbi_same_side_hits, classify_shots_kinematics
+
+        dedup_in = [
+            {"t_sec": 13.30, "player_label": "P1", "score": 3.0, "sensors": ["tracknet", "pose"]},
+            {"t_sec": 13.93, "player_label": "P1", "score": 3.2, "sensors": ["tracknet", "pose"]},
+            {"t_sec": 14.38, "player_label": "P1", "score": 2.1, "sensors": ["audio", "pose"]},
+        ]
+        dedup_out = _dedup_post_viterbi_same_side_hits(dedup_in, match_format="doubles")
+        self.assertEqual([h["t_sec"] for h in dedup_out], [13.30, 13.93])
+
+        # 7) Bogus >250 km/h underhand lunge ODE fit is discarded so shot classifies as Net
+        H_inv = self._sample_h_inv()
+        tracks_u = [
+            {
+                "P1": {"foot_px": (640.0, 520.0), "head_px": (640.0, 380.0), "court_m": (3.0, 9.9), "bbox": (600.0, 380.0, 680.0, 520.0)},
+                "P2": {"foot_px": (640.0, 340.0), "head_px": (640.0, 240.0), "court_m": (3.0, 3.6), "bbox": (615.0, 240.0, 665.0, 340.0)},
+            }
+            for _ in range(120)
+        ]
+        prep_u = [
+            {
+                "t_sec": 1.0, "timestamp_sec": 1.0, "hit_frame": 30, "end_frame": 60,
+                "player_label": "P1", "shot_type": "Serve", "contact_posture": "underhand", "pose_score": 1.0,
+                "start_x_m": 3.0, "start_y_m": 9.9, "landing_x_m": 3.0, "landing_y_m": 3.6,
+                "dt_next": 1.0, "dist_m": 6.3, "turnaround": {"side": "near", "nearest_player": "P1", "conf": 0.9}, "sensors": ["tracknet", "pose"],
+            },
+            {
+                "t_sec": 2.0, "timestamp_sec": 2.0, "hit_frame": 60, "end_frame": 86,
+                "player_label": "P2", "shot_type": "Drive", "contact_posture": "underhand", "pose_score": 1.0,
+                "start_x_m": 3.0, "start_y_m": 3.6, "landing_x_m": 3.0, "landing_y_m": 9.9,
+                "dt_next": 0.85, "dist_m": 6.3, "turnaround": {"side": "far", "nearest_player": "P2", "conf": 0.9}, "sensors": ["tracknet", "pose"],
+            },
+        ]
+        wins_u = [
+            {"obs": [], "source": "none", "wrist_px": None},
+            {"obs": [(0.02, 640.0, 290.0, 0.9), (0.06, 640.0, 310.0, 0.9), (0.10, 640.0, 330.0, 0.9)], "source": "tracknet", "wrist_px": None},
+        ]
+        bogus_kin = {"speed_kmh": 347.2, "provenance": "tracked_drag_ode", "raw_speed_kmh": 347.2, "theta_deg": 4.0, "z_max_m": 2.2, "z_net_m": 1.6, "med_err": 0.25, "reject_reason": None}
+        seen_prov = []
+
+        def _fake_ode(*args, **kwargs):
+            seen_prov.append(kwargs.get("shot_type"))
+            return bogus_kin
+
+        with mock.patch("cv_shot_detector.solve_shuttle_kinematics_from_observations", side_effect=_fake_ode):
+            res_u, _ = classify_shots_kinematics(prep_u, wins_u, tracks_u, [H_inv] * 120, [], None, 30.0, 120, "singles")
+        self.assertEqual(seen_prov, ["Net"])
+        self.assertEqual([s["shot_type"] for s in res_u["shots"]], ["Serve", "Net"])
 
 
 if __name__ == "__main__":
