@@ -1800,6 +1800,103 @@ def _select_pose_sample_frames(
     return selected, eff_hz, motion_energy
 
 
+def _extract_kp_pt(
+    kp_tuple, idx: int, min_conf: float = 0.25
+) -> Optional[Tuple[float, float]]:
+    if kp_tuple is None:
+        return None
+    xy, cf = kp_tuple
+    if idx >= len(xy) or float(cf[idx]) < min_conf:
+        return None
+    x, y = float(xy[idx, 0]), float(xy[idx, 1])
+    if not (math.isfinite(x) and math.isfinite(y)):
+        return None
+    return (x, y)
+
+
+def _sanitize_wrist_sequence(
+    seq: List[Dict],
+) -> Tuple[List[Optional[Tuple[float, float]]], List[Optional[Tuple[float, float]]]]:
+    """
+    Sanitize per-player wrist keypoints across a temporal sequence:
+      1. Scale-aware confidence threshold (stricter on small far-court boxes < 140px).
+      2. Anatomical reach filter (> 0.72 * h_box from same-side shoulder).
+      3. Left/Right wrist swap consistency pass.
+      4. 2-pass 3-point single-frame spike despiker.
+    """
+    n = len(seq)
+    lw_seq: List[Optional[Tuple[float, float]]] = [None] * n
+    rw_seq: List[Optional[Tuple[float, float]]] = [None] * n
+
+    for i, item in enumerate(seq):
+        h_box = max(24.0, float(item.get("h_box", 120.0)))
+        kp = item.get("kp")
+        wrist_conf = 0.35 if h_box < 140.0 else 0.25
+        lw = _extract_kp_pt(kp, 9, wrist_conf)
+        rw = _extract_kp_pt(kp, 10, wrist_conf)
+        ls = _extract_kp_pt(kp, 5, 0.22)
+        rs = _extract_kp_pt(kp, 6, 0.22)
+
+        if lw is not None and ls is not None:
+            if math.hypot(lw[0] - ls[0], lw[1] - ls[1]) > 0.72 * h_box:
+                lw = None
+        if rw is not None and rs is not None:
+            if math.hypot(rw[0] - rs[0], rw[1] - rs[1]) > 0.72 * h_box:
+                rw = None
+
+        lw_seq[i] = lw
+        rw_seq[i] = rw
+
+    # L/R swap consistency pass
+    for i in range(1, n):
+        dt = float(seq[i]["t_sec"]) - float(seq[i - 1]["t_sec"])
+        if dt <= 0.0 or dt > 0.28:
+            continue
+        p_lw, p_rw = lw_seq[i - 1], rw_seq[i - 1]
+        c_lw, c_rw = lw_seq[i], rw_seq[i]
+        if p_lw is None or p_rw is None or c_lw is None or c_rw is None:
+            continue
+        h_box = max(24.0, float(seq[i].get("h_box", 120.0)))
+        d_keep = math.hypot(c_lw[0] - p_lw[0], c_lw[1] - p_lw[1]) + math.hypot(
+            c_rw[0] - p_rw[0], c_rw[1] - p_rw[1]
+        )
+        d_swap = math.hypot(c_lw[0] - p_rw[0], c_lw[1] - p_rw[1]) + math.hypot(
+            c_rw[0] - p_lw[0], c_rw[1] - p_lw[1]
+        )
+        if d_swap < 0.72 * d_keep and d_keep > 0.25 * h_box:
+            lw_seq[i], rw_seq[i] = c_rw, c_lw
+
+    # 3-point single-frame spike despiker (2 passes per wrist channel)
+    for w_seq in (lw_seq, rw_seq):
+        for _ in range(2):
+            replacements: List[Tuple[int, Tuple[float, float]]] = []
+            for i in range(1, n - 1):
+                wp, wc, wn = w_seq[i - 1], w_seq[i], w_seq[i + 1]
+                if wp is None or wc is None or wn is None:
+                    continue
+                dt_l = float(seq[i]["t_sec"]) - float(seq[i - 1]["t_sec"])
+                dt_r = float(seq[i + 1]["t_sec"]) - float(seq[i]["t_sec"])
+                if not (1e-3 < dt_l <= 0.28 and 1e-3 < dt_r <= 0.28):
+                    continue
+                h_box = max(24.0, float(seq[i].get("h_box", 120.0)))
+                sp_l = math.hypot(wc[0] - wp[0], wc[1] - wp[1]) / (h_box * dt_l)
+                sp_r = math.hypot(wn[0] - wc[0], wn[1] - wc[1]) / (h_box * dt_r)
+                sp_lr = math.hypot(wn[0] - wp[0], wn[1] - wp[1]) / (h_box * (dt_l + dt_r))
+                min_spike_sp = 1.20 if h_box < 140.0 else 1.80
+                ratio_cap = 0.42 if h_box < 160.0 else 0.30
+                if sp_l >= min_spike_sp and sp_r >= min_spike_sp and sp_lr <= ratio_cap * min(sp_l, sp_r):
+                    frac = dt_l / (dt_l + dt_r)
+                    interp_pt = (
+                        wp[0] + frac * (wn[0] - wp[0]),
+                        wp[1] + frac * (wn[1] - wp[1]),
+                    )
+                    replacements.append((i, interp_pt))
+            for idx_r, pt_r in replacements:
+                w_seq[idx_r] = pt_r
+
+    return lw_seq, rw_seq
+
+
 def extract_player_swing_kinematics(
     video_path: Path,
     frame_players: List[Dict[str, Dict]],
@@ -1894,7 +1991,10 @@ def extract_player_swing_kinematics(
                     if int(np.count_nonzero(valid)) < 3:
                         continue
                     pts = xy_all[p_i][valid]
+                    kp_span_y = float(pts[:, 1].max() - pts[:, 1].min())
                     d_c = math.hypot(float(pts[:, 0].mean()) - cx_ref, float(pts[:, 1].mean()) - cy_ref)
+                    if kp_span_y > 1.55 * float(h_box) or d_c > 0.55 * max(float(cw_c), float(ch_c)):
+                        continue
                     if d_c < best_d:
                         best_d = d_c
                         best_p = p_i
@@ -1927,7 +2027,10 @@ def extract_player_swing_kinematics(
             if f_idx in sample_set:
                 pdata = frame_players[f_idx] if f_idx < len(frame_players) else {}
                 for slot in sorted(pdata.keys()):
-                    x1, y1, x2, y2 = _derive_player_bbox_from_obs(pdata[slot], orig_w, orig_h)
+                    d_slot = pdata[slot]
+                    if bool(d_slot.get("occluded", False)) or float(d_slot.get("obs_alpha", 1.0)) <= 0.10:
+                        continue
+                    x1, y1, x2, y2 = _derive_player_bbox_from_obs(d_slot, orig_w, orig_h)
                     bw = max(12.0, x2 - x1)
                     bh = max(24.0, y2 - y1)
                     cx0 = max(0, int(round(x1 - 0.35 * bw)))
@@ -1961,6 +2064,7 @@ def extract_player_swing_kinematics(
     for slot, seq in raw_kps.items():
         seq.sort(key=lambda item: item["frame"])
         n = len(seq)
+        lw_seq, rw_seq = _sanitize_wrist_sequence(seq)
         out_list: List[Dict] = []
         prev_wrist_speed = 0.0
         prev_arm_ext: Optional[float] = None
@@ -1976,8 +2080,8 @@ def extract_player_swing_kinematics(
             kp = item["kp"]
             m_norm = float(item["motion_norm"])
 
-            lw = _kp_pt(kp, 9, 0.25)
-            rw = _kp_pt(kp, 10, 0.25)
+            lw = lw_seq[i]
+            rw = rw_seq[i]
             ls = _kp_pt(kp, 5, 0.22)
             rs = _kp_pt(kp, 6, 0.22)
             lh = _kp_pt(kp, 11, 0.22)
