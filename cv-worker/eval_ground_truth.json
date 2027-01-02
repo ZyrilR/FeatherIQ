@@ -3,7 +3,7 @@
   "notes": "Hand-verified ground-truth rally annotations for FeatherIQ CV benchmark. Edit any shot timestamp/player/type if you spot a borderline call, then re-run eval_benchmark.py.",
   "clips": {
     "clip1.mp4": {
-      "description": "4K 16:9 landscape doubles (~50fps VFR), angled low-rear blue court, 5 consecutive jump smashes by P1",
+      "description": "4K 16:9 landscape doubles (~50fps VFR), angled low-rear blue court, 5 consecutive jump smashes by P2 after 8.6s near-side crossover",
       "match_format": "doubles",
       "calibration_preset": "cropped_near_doubles",
       "court_corners": [
@@ -13,8 +13,8 @@
         [0.265, 0.812]
       ],
       "player_legend": {
-        "P1": "Near-left (dark jersey, orange/gold collar)",
-        "P2": "Near-right (dark jersey, white back print)",
+        "P1": "Near (dark jersey, orange/gold collar; starts back-left, crosses to front-right at 8.6s)",
+        "P2": "Near (dark jersey, white back print; starts front-right, crosses to back-left at 8.6s to hit 5 jump smashes)",
         "P3": "Far-left/center (yellow-beige shirt, white shorts)",
         "P4": "Far-right (dark shirt, dark shorts)"
       },
@@ -28,15 +28,15 @@
         {"timestamp_sec": 5.90, "player_label": "P3", "shot_type": "Net"},
         {"timestamp_sec": 7.60, "player_label": "P1", "shot_type": "Lift"},
         {"timestamp_sec": 8.15, "player_label": "P4", "shot_type": "Clear"},
-        {"timestamp_sec": 9.95, "player_label": "P1", "shot_type": "Smash"},
+        {"timestamp_sec": 9.95, "player_label": "P2", "shot_type": "Smash"},
         {"timestamp_sec": 10.65, "player_label": "P3", "shot_type": "Lift"},
-        {"timestamp_sec": 12.18, "player_label": "P1", "shot_type": "Smash"},
+        {"timestamp_sec": 12.18, "player_label": "P2", "shot_type": "Smash"},
         {"timestamp_sec": 12.78, "player_label": "P3", "shot_type": "Lift"},
-        {"timestamp_sec": 13.55, "player_label": "P1", "shot_type": "Smash"},
+        {"timestamp_sec": 13.55, "player_label": "P2", "shot_type": "Smash"},
         {"timestamp_sec": 14.20, "player_label": "P3", "shot_type": "Lift"},
-        {"timestamp_sec": 14.85, "player_label": "P1", "shot_type": "Smash"},
+        {"timestamp_sec": 14.85, "player_label": "P2", "shot_type": "Smash"},
         {"timestamp_sec": 15.40, "player_label": "P3", "shot_type": "Lift"},
-        {"timestamp_sec": 16.05, "player_label": "P1", "shot_type": "Smash"},
+        {"timestamp_sec": 16.05, "player_label": "P2", "shot_type": "Smash"},
         {"timestamp_sec": 16.95, "player_label": "P3", "shot_type": "Net"}
       ]
     },
