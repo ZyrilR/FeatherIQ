@@ -3425,6 +3425,154 @@ class TestV4DeterministicCvDetector(unittest.TestCase):
         self.assertEqual(seen_prov, ["Net"])
         self.assertEqual([s["shot_type"] for s in res_u["shots"]], ["Serve", "Net"])
 
+    def test_v45_pose_preserves_real_far_swing_stage3b_dedup_and_tail_echo(self) -> None:
+        import numpy as np
+        from cv_shot_detector import (
+            _classify_single_shot,
+            _prune_boundary_dead_time_hits,
+            classify_shots_kinematics,
+        )
+        from sam_tracker import _sanitize_wrist_sequence
+
+        def _make_kp(lw, rw, ls, rs, lw_cf=0.78, rw_cf=0.95):
+            xy = np.zeros((17, 2), dtype=np.float32)
+            cf = np.zeros(17, dtype=np.float32)
+            for idx, pt, c_val in ((5, ls, 0.8), (6, rs, 0.8), (9, lw, lw_cf), (10, rw, rw_cf)):
+                if pt is not None:
+                    xy[idx] = pt
+                    cf[idx] = c_val
+            return (xy, cf)
+
+        # 1a) High-confidence single-arm far-court swing (h_box=111px, sp_l~4.14, sp_r~2.52) -> preserved untouched
+        seq_real_far = [
+            {"t_sec": 0.00, "h_box": 111.0, "kp": _make_kp((100.0, 200.0), (130.0, 200.0), (105.0, 175.0), (125.0, 175.0), lw_cf=0.91)},
+            {"t_sec": 0.08, "h_box": 111.0, "kp": _make_kp((100.0, 163.2), (130.0, 200.0), (105.0, 175.0), (125.0, 175.0), lw_cf=0.78)},
+            {"t_sec": 0.16, "h_box": 111.0, "kp": _make_kp((100.0, 185.6), (130.0, 200.0), (105.0, 175.0), (125.0, 175.0), lw_cf=0.92)},
+        ]
+        lw_real, rw_real = _sanitize_wrist_sequence(seq_real_far)
+        self.assertIsNotNone(lw_real[1])
+        self.assertAlmostEqual(lw_real[1][0], 100.0, places=3)
+        self.assertAlmostEqual(lw_real[1][1], 163.2, places=3)
+        self.assertIsNotNone(rw_real[1])
+        self.assertAlmostEqual(rw_real[1][0], 130.0, places=3)
+        self.assertAlmostEqual(rw_real[1][1], 200.0, places=3)
+
+        # 1b) Low-confidence far-court jitter spike (lw_conf=0.40, sp_l=2.5, sp_r=2.5) -> despiked
+        seq_low_conf = [
+            {"t_sec": 0.00, "h_box": 100.0, "kp": _make_kp((100.0, 200.0), (125.0, 200.0), (105.0, 175.0), (120.0, 175.0), lw_cf=0.75)},
+            {"t_sec": 0.10, "h_box": 100.0, "kp": _make_kp((100.0, 175.0), (125.0, 200.0), (105.0, 175.0), (120.0, 175.0), lw_cf=0.40)},
+            {"t_sec": 0.20, "h_box": 100.0, "kp": _make_kp((100.0, 200.0), (125.0, 200.0), (105.0, 175.0), (120.0, 175.0), lw_cf=0.75)},
+        ]
+        lw_lc, _ = _sanitize_wrist_sequence(seq_low_conf)
+        self.assertAlmostEqual(lw_lc[1][0], 100.0, places=2)
+        self.assertAlmostEqual(lw_lc[1][1], 200.0, places=2)
+
+        # 1c) Relaxed 0.28 confidence keeps conf=0.30 far-court wrist (h_box=108px)
+        seq_conf30 = [
+            {"t_sec": 0.00, "h_box": 108.0, "kp": _make_kp((100.0, 200.0), (125.0, 200.0), (105.0, 175.0), (120.0, 175.0), lw_cf=0.30, rw_cf=0.26)},
+        ]
+        lw_c30, rw_c30 = _sanitize_wrist_sequence(seq_conf30)
+        self.assertEqual(lw_c30[0], (100.0, 200.0))
+        self.assertIsNone(rw_c30[0])
+
+        # 2) Stage 3b post-Viterbi dedup removes newly same-sided <0.55s pair and aligns shuttle_windows in-place
+        fps = 30.0
+        total_frames = 180
+        base_frame = {
+            "P1": {"foot_px": (500.0, 620.0), "head_px": (500.0, 440.0), "court_m": (2.2, 9.8), "bbox": (450.0, 440.0, 550.0, 620.0)},
+            "P2": {"foot_px": (760.0, 620.0), "head_px": (760.0, 440.0), "court_m": (4.0, 10.2), "bbox": (710.0, 440.0, 810.0, 620.0)},
+            "P3": {"foot_px": (560.0, 320.0), "head_px": (560.0, 220.0), "court_m": (2.4, 3.0), "bbox": (530.0, 220.0, 590.0, 320.0)},
+            "P4": {"foot_px": (780.0, 320.0), "head_px": (780.0, 220.0), "court_m": (4.4, 3.0), "bbox": (750.0, 220.0, 810.0, 320.0)},
+        }
+        tracks_s3b = [base_frame for _ in range(total_frames)]
+        prep_s3b = [
+            {"t_sec": 1.00, "timestamp_sec": 1.00, "hit_frame": 30, "player_label": "P1", "score": 3.5, "sensors": ["tracknet", "pose"], "turnaround": {"side": "near", "nearest_player": "P1", "conf": 0.90, "player_norm_d": 0.4}, "contact_posture": "underhand"},
+            {"t_sec": 2.00, "timestamp_sec": 2.00, "hit_frame": 60, "player_label": "P4", "score": 2.2, "sensors": ["audio", "pose"], "turnaround": None, "contact_posture": "mid"},
+            {"t_sec": 2.33, "timestamp_sec": 2.33, "hit_frame": 70, "player_label": "P2", "score": 3.4, "sensors": ["tracknet", "pose"], "turnaround": {"side": "far", "nearest_player": "P4", "conf": 0.90, "player_norm_d": 0.4}, "contact_posture": "underhand"},
+            {"t_sec": 3.10, "timestamp_sec": 3.10, "hit_frame": 93, "player_label": "P1", "score": 3.6, "sensors": ["tracknet", "audio", "pose"], "turnaround": {"side": "near", "nearest_player": "P1", "conf": 0.90, "player_norm_d": 0.4}, "contact_posture": "overhead"},
+        ]
+        # Stage 3b release proximity puts BOTH 2.00s and 2.33s on far side (P4) -> dedup keeps stronger 2.33s window
+        wins_s3b = [
+            {"obs": [(0.02, 500.0, 490.0, 0.9)], "source": "tracknet", "wrist_px": None},
+            {"obs": [(0.02, 780.0, 260.0, 0.9)], "source": "tracknet", "wrist_px": None},
+            {"obs": [(0.02, 782.0, 262.0, 0.9)], "source": "tracknet", "wrist_px": None},
+            {"obs": [(0.02, 502.0, 470.0, 0.9)], "source": "tracknet", "wrist_px": None},
+        ]
+        cv_res_s3b, prep_out_s3b = classify_shots_kinematics(
+            prepared_shots=prep_s3b,
+            shuttle_windows=wins_s3b,
+            player_tracks=tracks_s3b,
+            H_inv_list=[],
+            H_list=[],
+            swing_kinematics=None,
+            fps=fps,
+            total_frames=total_frames,
+            match_format="doubles",
+        )
+        self.assertEqual([s["timestamp_sec"] for s in cv_res_s3b["shots"]], [1.0, 2.33, 3.1])
+        self.assertEqual(len(prep_out_s3b), len(wins_s3b))
+        self.assertEqual(wins_s3b[1]["obs"][0][1], 782.0)
+
+        # 3) Fast downward smash with dt=0.903s (v0=203.6 km/h, theta=2.0 deg) -> Smash
+        self.assertEqual(
+            _classify_single_shot(
+                shot_idx=9,
+                posture="mid",
+                start_zone="rear",
+                land_zone="mid",
+                dist_m=8.6,
+                dt=0.903,
+                has_ode=True,
+                v0=203.6,
+                theta=2.0,
+                z_max=2.1,
+                arc={"has_arc": False},
+                d_net_start=4.6,
+                d_net_land=3.9,
+            ),
+            "Smash",
+        )
+
+        # 4) Rule T4 prunes silent non-tight-TN ultra-short trailing echo even with disp_tail >= 0.45m,
+        #    while preserving a loud (audio_peak present) or tight-TN final hit
+        dur = 20.0
+        n_f = int(dur * fps)
+        tracks_t4 = []
+        for f_i in range(n_f):
+            t_s = f_i / fps
+            p1_x = 2.0 + (0.8 * min(1.0, max(0.0, t_s - 5.0))) + (0.9 * min(1.0, max(0.0, t_s - 17.40)))
+            tracks_t4.append(
+                {
+                    "P1": {"court_m": (p1_x, 9.8)},
+                    "P2": {"court_m": (4.0, 10.2)},
+                    "P3": {"court_m": (2.2, 3.0)},
+                    "P4": {"court_m": (4.2, 3.0)},
+                }
+            )
+        swing_t4 = {
+            "fps": fps,
+            "sampled_hz": 12.0,
+            "players": {
+                "P1": [{"t_sec": 17.08, "swing_score": 1.40, "wrist_speed": 2.40, "pose_posture": "underhand"}],
+                "P3": [{"t_sec": 17.40, "swing_score": 1.05, "wrist_speed": 1.70, "pose_posture": "mid"}],
+            },
+        }
+        base_hits_t4 = [
+            {"t_sec": 5.00, "timestamp_sec": 5.00, "player_label": "P1", "audio_peak": {"t_sec": 5.00}, "sensors": ["tracknet", "audio", "pose"], "turnaround": {"nearest_player": "P1", "conf": 0.85, "player_norm_d": 0.5}},
+            {"t_sec": 17.08, "timestamp_sec": 17.08, "player_label": "P1", "audio_peak": {"t_sec": 17.08}, "sensors": ["tracknet", "audio", "pose"], "turnaround": {"nearest_player": "P1", "conf": 0.80, "player_norm_d": 0.6}},
+            {"t_sec": 17.40, "timestamp_sec": 17.40, "player_label": "P3", "audio_peak": None, "sensors": ["tracknet", "pose"], "turnaround": {"nearest_player": "P3", "conf": 0.60, "player_norm_d": 1.25}},
+        ]
+        pruned_t4 = _prune_boundary_dead_time_hits(list(base_hits_t4), tracks_t4, swing_t4, fps, dur, match_format="doubles")
+        self.assertEqual([h["timestamp_sec"] for h in pruned_t4], [5.0, 17.08])
+
+        loud_hits_t4 = [dict(base_hits_t4[0]), dict(base_hits_t4[1]), {**base_hits_t4[2], "audio_peak": {"t_sec": 17.40}}]
+        kept_loud_t4 = _prune_boundary_dead_time_hits(loud_hits_t4, tracks_t4, swing_t4, fps, dur, match_format="doubles")
+        self.assertEqual([h["timestamp_sec"] for h in kept_loud_t4], [5.0, 17.08, 17.40])
+
+        tight_hits_t4 = [dict(base_hits_t4[0]), dict(base_hits_t4[1]), {**base_hits_t4[2], "turnaround": {"nearest_player": "P3", "conf": 0.80, "player_norm_d": 0.70}}]
+        kept_tight_t4 = _prune_boundary_dead_time_hits(tight_hits_t4, tracks_t4, swing_t4, fps, dur, match_format="doubles")
+        self.assertEqual([h["timestamp_sec"] for h in kept_tight_t4], [5.0, 17.08, 17.40])
+
 
 if __name__ == "__main__":
     unittest.main()
