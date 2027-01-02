@@ -3062,6 +3062,257 @@ class TestV4DeterministicCvDetector(unittest.TestCase):
             "Smash",
         )
 
+    def test_v44_pose_skips_occluded_and_despikes_far_wrist_jitter(self) -> None:
+        import cv2
+        import numpy as np
+        from sam_tracker import _sanitize_wrist_sequence, extract_player_swing_kinematics
+
+        def _make_kp(lw, rw, ls, rs, lw_cf=0.60, rw_cf=0.60):
+            xy = np.zeros((17, 2), dtype=np.float32)
+            cf = np.zeros(17, dtype=np.float32)
+            for idx, pt, c_val in ((5, ls, 0.8), (6, rs, 0.8), (9, lw, lw_cf), (10, rw, rw_cf)):
+                if pt is not None:
+                    xy[idx] = pt
+                    cf[idx] = c_val
+            return (xy, cf)
+
+        # 1) Stationary small far-court box (h_box=95px) with 1-frame wrist teleport -> despiked
+        seq_spike = [
+            {"t_sec": 0.0, "h_box": 95.0, "kp": _make_kp((100.0, 200.0), (120.0, 200.0), (102.0, 175.0), (118.0, 175.0))},
+            {"t_sec": 0.1, "h_box": 95.0, "kp": _make_kp((100.0, 200.0), (150.0, 145.0), (102.0, 175.0), (118.0, 175.0))},
+            {"t_sec": 0.2, "h_box": 95.0, "kp": _make_kp((100.0, 200.0), (120.0, 200.0), (102.0, 175.0), (118.0, 175.0))},
+        ]
+        lw_sp, rw_sp = _sanitize_wrist_sequence(seq_spike)
+        self.assertIsNotNone(rw_sp[1])
+        self.assertAlmostEqual(rw_sp[1][0], 120.0, places=2)
+        self.assertAlmostEqual(rw_sp[1][1], 200.0, places=2)
+
+        # 2) 1-frame L/R wrist label swap -> un-swapped cleanly
+        seq_swap = [
+            {"t_sec": 0.0, "h_box": 120.0, "kp": _make_kp((100.0, 200.0), (145.0, 200.0), (110.0, 170.0), (135.0, 170.0))},
+            {"t_sec": 0.1, "h_box": 120.0, "kp": _make_kp((146.0, 201.0), (101.0, 199.0), (110.0, 170.0), (135.0, 170.0))},
+            {"t_sec": 0.2, "h_box": 120.0, "kp": _make_kp((102.0, 200.0), (144.0, 200.0), (110.0, 170.0), (135.0, 170.0))},
+        ]
+        lw_sw, rw_sw = _sanitize_wrist_sequence(seq_swap)
+        self.assertLess(abs(lw_sw[1][0] - 101.0), 1.0)
+        self.assertLess(abs(rw_sw[1][0] - 146.0), 1.0)
+
+        # 3) Anatomical out-of-reach outlier (> 0.72 * h_box from shoulder) -> rejected
+        seq_reach = [
+            {"t_sec": 0.0, "h_box": 100.0, "kp": _make_kp((100.0, 200.0), (200.0, 170.0), (105.0, 170.0), (120.0, 170.0))},
+        ]
+        lw_rc, rw_rc = _sanitize_wrist_sequence(seq_reach)
+        self.assertIsNotNone(lw_rc[0])
+        self.assertIsNone(rw_rc[0])
+
+        # 4) Real monotonic 3-frame overhead swing (h_box=220px) -> preserved untouched
+        seq_swing = [
+            {"t_sec": 0.0, "h_box": 220.0, "kp": _make_kp((100.0, 260.0), (160.0, 260.0), (115.0, 220.0), (145.0, 220.0))},
+            {"t_sec": 0.1, "h_box": 220.0, "kp": _make_kp((100.0, 260.0), (168.0, 195.0), (115.0, 220.0), (145.0, 220.0))},
+            {"t_sec": 0.2, "h_box": 220.0, "kp": _make_kp((100.0, 260.0), (176.0, 130.0), (115.0, 220.0), (145.0, 220.0))},
+        ]
+        _, rw_swg = _sanitize_wrist_sequence(seq_swing)
+        self.assertEqual(rw_swg, [(160.0, 260.0), (168.0, 195.0), (176.0, 130.0)])
+
+        # 5) Occluded slots (occluded=True or obs_alpha<=0.10) are skipped in extract_player_swing_kinematics
+        seen_crops = []
+
+        class _FakePose:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def predict(self, imgs, **kwargs):
+                seen_crops.append(len(imgs))
+                return [SimpleNamespace(keypoints=None, orig_shape=im.shape[:2]) for im in imgs]
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            vpath = Path(tmpdir) / "tiny.mp4"
+            writer = cv2.VideoWriter(str(vpath), cv2.VideoWriter_fourcc(*"mp4v"), 10.0, (320, 240))
+            for _ in range(4):
+                writer.write(np.zeros((240, 320, 3), dtype=np.uint8))
+            writer.release()
+
+            tracks = [
+                {
+                    "P1": {"bbox": (40.0, 60.0, 110.0, 220.0), "foot_px": (75.0, 220.0), "head_px": (75.0, 60.0), "observed": True, "obs_alpha": 1.0},
+                    "P3": {"bbox": (150.0, 60.0, 190.0, 160.0), "foot_px": (170.0, 160.0), "head_px": (170.0, 60.0), "observed": False, "occluded": True, "obs_alpha": 0.0},
+                    "P4": {"bbox": (210.0, 60.0, 250.0, 160.0), "foot_px": (230.0, 160.0), "head_px": (230.0, 60.0), "observed": False, "obs_alpha": 0.05},
+                }
+                for _ in range(4)
+            ]
+            with mock.patch("sam_tracker.YOLO", _FakePose):
+                out = extract_player_swing_kinematics(vpath, tracks, fps=10.0, total_frames=4, device="cpu")
+        self.assertIn("P1", out["players"])
+        self.assertNotIn("P3", out["players"])
+        self.assertNotIn("P4", out["players"])
+        self.assertGreater(sum(seen_crops), 0)
+
+    def test_v44_trailing_pruner_per_player_swing_and_frozen_court(self) -> None:
+        from cv_shot_detector import _prune_boundary_dead_time_hits
+
+        fps = 30.0
+        dur = 21.0
+        n_frames = int(dur * fps)
+
+        def _make_tracks(tail_move: bool = False):
+            tracks = []
+            for f_i in range(n_frames):
+                t_s = f_i / fps
+                if t_s < 16.0:
+                    p1_x = 2.0 + (0.9 * (t_s - 5.0) if 5.0 <= t_s < 6.2 else 0.0)
+                elif tail_move:
+                    p1_x = 2.5 + 1.2 * min(1.0, max(0.0, t_s - 18.0))
+                else:
+                    p1_x = 2.5 + (0.10 if t_s >= 18.5 else 0.0)
+                tracks.append(
+                    {
+                        "P1": {"court_m": (p1_x, 9.8)},
+                        "P2": {"court_m": (4.0, 10.2)},
+                        "P3": {"court_m": (2.2, 3.0)},
+                        "P4": {"court_m": (4.2, 3.0)},
+                    }
+                )
+            return tracks
+
+        # T1: split-player max_sc (P2=0.72, ws=0.54) & max_ws (P4=0.52, ws=1.54) must be pruned
+        swing_t1 = {
+            "fps": fps,
+            "sampled_hz": 12.0,
+            "players": {
+                "P2": [
+                    {"t_sec": 16.24, "swing_score": 2.10, "wrist_speed": 4.20, "pose_posture": "overhead"},
+                    {"t_sec": 19.56, "swing_score": 0.72, "wrist_speed": 0.54, "pose_posture": "mid"},
+                ],
+                "P3": [
+                    {"t_sec": 17.08, "swing_score": 1.35, "wrist_speed": 2.40, "pose_posture": "underhand"},
+                ],
+                "P4": [
+                    {"t_sec": 19.56, "swing_score": 0.52, "wrist_speed": 1.54, "pose_posture": "mid"},
+                ],
+            },
+        }
+        hits_t1 = [
+            {"t_sec": 5.00, "timestamp_sec": 5.00, "player_label": "P1", "sensors": ["tracknet", "pose"], "turnaround": {"nearest_player": "P1", "conf": 0.85, "player_norm_d": 0.5}},
+            {"t_sec": 16.24, "timestamp_sec": 16.24, "player_label": "P2", "sensors": ["tracknet", "pose"], "turnaround": {"nearest_player": "P2", "conf": 0.85, "player_norm_d": 0.5}},
+            {"t_sec": 17.08, "timestamp_sec": 17.08, "player_label": "P3", "sensors": ["tracknet", "pose"], "turnaround": {"nearest_player": "P3", "conf": 0.80, "player_norm_d": 0.6}},
+            {"t_sec": 19.56, "timestamp_sec": 19.56, "player_label": "P2", "sensors": ["tracknet", "audio", "pose"], "turnaround": {"nearest_player": "P2", "conf": 0.60, "player_norm_d": 1.25}},
+        ]
+        pruned_t1 = _prune_boundary_dead_time_hits(hits_t1, _make_tracks(False), swing_t1, fps, dur, match_format="doubles")
+        self.assertEqual([h["timestamp_sec"] for h in pruned_t1], [5.0, 16.24, 17.08])
+
+        # T3: frozen court (<0.45m) + no swing on credited hitter's side (near) -> pruned even if far swung
+        swing_t3 = {
+            "fps": fps,
+            "sampled_hz": 12.0,
+            "players": {
+                "P1": [
+                    {"t_sec": 16.24, "swing_score": 1.80, "wrist_speed": 3.50, "pose_posture": "overhead"},
+                    {"t_sec": 18.48, "swing_score": 0.35, "wrist_speed": 0.70, "pose_posture": "mid"},
+                ],
+                "P3": [
+                    {"t_sec": 17.08, "swing_score": 1.25, "wrist_speed": 2.10, "pose_posture": "underhand"},
+                    {"t_sec": 18.48, "swing_score": 1.15, "wrist_speed": 1.85, "pose_posture": "mid"},
+                ],
+            },
+        }
+        hits_t3 = [
+            {"t_sec": 5.00, "timestamp_sec": 5.00, "player_label": "P1", "sensors": ["tracknet", "pose"], "turnaround": {"nearest_player": "P1", "conf": 0.85, "player_norm_d": 0.5}},
+            {"t_sec": 16.24, "timestamp_sec": 16.24, "player_label": "P1", "sensors": ["tracknet", "pose"], "turnaround": {"nearest_player": "P1", "conf": 0.85, "player_norm_d": 0.5}},
+            {"t_sec": 17.08, "timestamp_sec": 17.08, "player_label": "P3", "sensors": ["tracknet", "pose"], "turnaround": {"nearest_player": "P3", "conf": 0.80, "player_norm_d": 0.6}},
+            {"t_sec": 18.48, "timestamp_sec": 18.48, "player_label": "P1", "sensors": ["tracknet", "pose"], "turnaround": {"nearest_player": "P1", "conf": 0.60, "player_norm_d": 1.25}},
+        ]
+        pruned_t3 = _prune_boundary_dead_time_hits(hits_t3, _make_tracks(False), swing_t3, fps, dur, match_format="doubles")
+        self.assertEqual([h["timestamp_sec"] for h in pruned_t3], [5.0, 16.24, 17.08])
+
+        # Keeping a real final shot when court has active movement (>= 1.0m)
+        kept_t3 = _prune_boundary_dead_time_hits(hits_t3, _make_tracks(True), swing_t3, fps, dur, match_format="doubles")
+        self.assertEqual([h["timestamp_sec"] for h in kept_t3], [5.0, 16.24, 17.08, 18.48])
+
+    def test_v44_viterbi_long_gap_decay_and_lunge_net_rear_drop(self) -> None:
+        from cv_shot_detector import _assign_hitters_viterbi_cv, _classify_single_shot
+
+        # 1) Long-gap (>1.25s) same_pen decay keeps near on #1 (1.26s) and #3 (4.15s)
+        fps = 30.0
+        total_frames = 180
+        base_frame = {
+            "P1": {"foot_px": (520.0, 620.0), "head_px": (520.0, 440.0), "court_m": (2.5, 9.2), "bbox": (470.0, 440.0, 570.0, 620.0)},
+            "P2": {"foot_px": (760.0, 620.0), "head_px": (760.0, 440.0), "court_m": (4.0, 10.6), "bbox": (710.0, 440.0, 810.0, 620.0)},
+            "P3": {"foot_px": (580.0, 320.0), "head_px": (580.0, 220.0), "court_m": (2.6, 2.2), "bbox": (550.0, 220.0, 610.0, 320.0)},
+            "P4": {"foot_px": (740.0, 320.0), "head_px": (740.0, 220.0), "court_m": (4.2, 2.2), "bbox": (710.0, 220.0, 770.0, 320.0)},
+        }
+        tracks = [base_frame for _ in range(total_frames)]
+        hits = [
+            {"t_sec": 1.26, "turnaround": {"side": "near", "nearest_player": "P1", "conf": 0.68, "player_norm_d": 0.7}},
+            {"t_sec": 2.74, "turnaround": {"side": "near", "nearest_player": "P2", "conf": 0.80, "player_norm_d": 0.6}},
+            {"t_sec": 4.15, "turnaround": {"side": "near", "nearest_player": "P1", "conf": 0.68, "player_norm_d": 0.7}},
+        ]
+        swing_kin = {
+            "fps": fps,
+            "sampled_hz": 12.0,
+            "players": {
+                "P2": [{"t_sec": 2.74, "swing_score": 2.1, "wrist_speed": 4.5, "pose_posture": "overhead"}],
+            },
+        }
+        _assign_hitters_viterbi_cv(hits, "doubles", tracks, swing_kin, fps, total_frames, shuttle_windows=None)
+        sides = [("near" if h["player_label"] in ("P1", "P2") else "far") for h in hits]
+        self.assertEqual(sides, ["near", "near", "near"])
+
+        # 2) Rally-ending front lunge -> Net
+        self.assertEqual(
+            _classify_single_shot(
+                shot_idx=10, posture="mid", start_zone="front", land_zone="rear",
+                dist_m=5.62, dt=None, has_ode=False, v0=None, theta=None, z_max=None,
+                arc={"has_arc": False}, d_net_start=0.92, d_net_land=4.57,
+            ),
+            "Net",
+        )
+        # 3) Lunging underhand net exchange -> Net
+        self.assertEqual(
+            _classify_single_shot(
+                shot_idx=11, posture="underhand", start_zone="mid", land_zone="mid",
+                dist_m=6.48, dt=0.87, has_ode=False, v0=None, theta=None, z_max=None,
+                arc={"has_arc": False}, d_net_start=3.33, d_net_land=3.10,
+            ),
+            "Net",
+        )
+        # 4) Real underhand lift -> Lift
+        self.assertEqual(
+            _classify_single_shot(
+                shot_idx=12, posture="underhand", start_zone="mid", land_zone="rear",
+                dist_m=9.41, dt=0.88, has_ode=False, v0=None, theta=None, z_max=None,
+                arc={"has_arc": False}, d_net_start=3.86, d_net_land=5.53,
+            ),
+            "Lift",
+        )
+        # 5) Rear-to-tight-front drop -> Drop (preserved by Rule 6)
+        self.assertEqual(
+            _classify_single_shot(
+                shot_idx=13, posture="underhand", start_zone="rear", land_zone="front",
+                dist_m=7.03, dt=1.20, has_ode=False, v0=None, theta=None, z_max=None,
+                arc={"has_arc": False}, d_net_start=5.52, d_net_land=0.92,
+            ),
+            "Drop",
+        )
+        shots_rule6 = [
+            {
+                "timestamp_sec": 1.0, "player_label": "P1", "shot_type": "Serve",
+                "contact_posture": "underhand", "start_x_m": 3.0, "start_y_m": 9.5,
+                "landing_x_m": 3.0, "landing_y_m": 2.0, "dt_next": 1.0, "dist_m": 7.5,
+            },
+            {
+                "timestamp_sec": 2.0, "player_label": "P3", "shot_type": "Drop",
+                "contact_posture": "underhand", "start_x_m": 3.0, "start_y_m": 1.18,
+                "landing_x_m": 3.0, "landing_y_m": 7.62, "dt_next": 1.2, "dist_m": 7.03,
+            },
+            {
+                "timestamp_sec": 3.2, "player_label": "P1", "shot_type": "Net",
+                "contact_posture": "underhand", "start_x_m": 3.0, "start_y_m": 7.62,
+                "landing_x_m": 3.0, "landing_y_m": 5.2, "dt_next": None, "dist_m": 2.42,
+            },
+        ]
+        refined_rule6 = _validate_and_refine_shot_types(shots_rule6, "doubles")
+        self.assertEqual(refined_rule6[1]["shot_type"], "Drop")
+
 
 if __name__ == "__main__":
     unittest.main()
